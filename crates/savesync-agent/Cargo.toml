@@ -12,13 +12,25 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 yaml_serde.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+mdns-sd.workspace = true
+rusqlite.workspace = true
+uuid.workspace = true
+keyring-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
 known-folders.workspace = true
+windows-native-keyring-store.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+savesync-server.workspace = true
 
 [lints]
 workspace = true

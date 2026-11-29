@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod detect;
 pub mod engine;
 pub mod restore;
+pub mod state;
 
 pub use savesync_core;
 

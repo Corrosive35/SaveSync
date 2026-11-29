@@ -6,9 +6,9 @@ Application de bureau qui **sauvegarde automatiquement les saves de vos jeux PC*
 propre serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). Elle garde leurs versions et remet
 tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamOS compris.
 
-> **État : en développement.** Ce qui fonctionne aujourd'hui : la **détection des jeux et de leurs saves**, que vous
-> pouvez essayer sur votre machine (voir [Essayer la détection](#essayer-la-détection)). La sauvegarde automatique, la
-> restauration et l'interface graphique arrivent ensuite.
+> **État : en développement.** Ce qui fonctionne aujourd'hui : la **détection des jeux et de leurs saves**, et la
+> **sauvegarde vers votre serveur depuis un terminal**, avec la commande `savesync` (voir
+> [La commande savesync](#la-commande-savesync)). La restauration et l'interface graphique arrivent ensuite.
 
 ## Ce que SaveSync détecte
 
@@ -64,7 +64,8 @@ projets/
 
 | Crate | Rôle |
 |---|---|
-| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves) ; `engine` (sauvegarde automatique) et `restore` à venir |
+| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties) ; `restore` à venir |
+| `crates/savesync-cli` | Commande `savesync`, pour essayer la sauvegarde de bout en bout avant l'interface graphique |
 
 Rust stable récent :
 
@@ -73,3 +74,26 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+Les tests de bout en bout démarrent le vrai serveur en mémoire, d'où le clone côte à côte.
+
+### La commande savesync
+
+```bash
+cargo run -p savesync-cli -- find
+```
+
+| Commande | Effet |
+|---|---|
+| `savesync find` | Cherche les serveurs SaveSync du réseau local (5 s au plus) |
+| `savesync link [adresse] [--name nom]` | Relie cet appareil au serveur : un code à 6 chiffres s'affiche, vérifiez qu'il est identique dans l'interface web du serveur, puis autorisez l'appareil. Sans adresse, le serveur est cherché sur le réseau. L'adresse peut être un nom (`tower`, `tower.local`), une IP (`192.168.1.20`, `192.168.1.20:7420`) ou une URL |
+| `savesync status` | État du serveur, sauvegardes en attente, jeux détectés |
+| `savesync backup --all` ou `savesync backup <jeu>` | Sauvegarde maintenant tous les jeux, ou un seul (nom ou identifiant, par exemple `steam:504230`) |
+| `savesync versions <jeu>` | Versions du jeu gardées sur le serveur |
+| `savesync watch` | Reste au premier plan : chaque jeu Steam est sauvegardé 10 s après sa fermeture, tous les jeux sont vérifiés toutes les 30 min, et les sauvegardes en attente partent dès le retour du serveur (Ctrl+C pour arrêter) |
+
+`--steam dossier` indique le dossier de Steam s'il n'est pas trouvé. Seuls les fichiers modifiés sont envoyés ; si le
+serveur est injoignable, la sauvegarde est gardée sur l'appareil et part plus tard. L'accès de l'appareil au serveur
+est rangé dans le trousseau du système, ou à défaut dans un fichier réservé à votre compte. Les données de l'app sont
+dans `%LOCALAPPDATA%\SaveSync` (Windows) ou `~/.local/share/savesync` (Linux) ; la variable `SAVESYNC_DATA_DIR`
+permet d'en choisir un autre, par exemple pour un essai.
