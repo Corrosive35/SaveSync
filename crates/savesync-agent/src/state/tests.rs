@@ -88,7 +88,8 @@ fn hash_cache_matches_size_and_mtime() {
     state.store_hash(&path, 7, mtime, &hash).unwrap();
     assert_eq!(state.cached_hash(&path, 7, mtime).unwrap(), Some(hash));
     assert_eq!(state.cached_hash(&path, 8, mtime).unwrap(), None);
-    let later = mtime + Duration::from_nanos(1);
+    // Windows : les dates n'ont qu'une précision de 100 ns.
+    let later = mtime + Duration::from_micros(1);
     assert_eq!(state.cached_hash(&path, 7, later).unwrap(), None);
     let other = Sha256::digest(b"autre");
     state.store_hash(&path, 5, later, &other).unwrap();
