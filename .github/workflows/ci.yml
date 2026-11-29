@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: SaveSync
+    steps:
+      # Les deux dépôts côte à côte : SaveSync dépend de ../SaveSync-Server/crates/savesync-core.
+      - uses: actions/checkout@v5
+        with:
+          path: SaveSync
+
+      - uses: actions/checkout@v5
+        with:
+          repository: Corrosive35/SaveSync-Server
+          ref: main
+          path: SaveSync-Server
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: SaveSync
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # Pas de --locked : savesync-core suit la branche main du serveur et peut changer ses dépendances.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace

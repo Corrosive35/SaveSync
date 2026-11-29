@@ -1,0 +1,123 @@
+# Écrit à la main : jamais d'extrait du vrai manifeste (données PCGamingWiki, CC BY-NC-SA 3.0).
+---
+Celeste:
+  files:
+    <winLocalAppData>/Celeste/Saves:
+      tags:
+        - save
+      when:
+        - os: windows
+    <winLocalAppData>/Celeste/Settings.celeste:
+      tags:
+        - config
+      when:
+        - os: windows
+    <xdgData>/Celeste/Saves:
+      tags:
+        - save
+      when:
+        - os: linux
+    <base>/Saves/*.celeste:
+      tags:
+        - save
+    <root>/userdata/<storeUserId>/504230/remote:
+      tags:
+        - save
+      when:
+        - store: steam
+    <winDocuments>/Celeste GOG:
+      tags:
+        - save
+      when:
+        - os: windows
+          store: gog
+  installDir:
+    Celeste: {}
+  steam:
+    id: 504230
+  id:
+    steamExtra:
+      - 999001
+  cloud:
+    steam: true
+Celeste Classic:
+  alias: Celeste
+Hollow Knight:
+  files:
+    <winLocalAppDataLow>/Team Cherry/Hollow Knight:
+      tags:
+        - save
+      when:
+        - os: windows
+    <xdgConfig>/unity3d/Team Cherry/Hollow Knight:
+      tags:
+        - save
+      when:
+        - os: linux
+  gog:
+    id: 1234
+  steam:
+    id: 367520
+Hades:
+  files:
+    <winDocuments>/Saved Games/Hades:
+      tags:
+        - save
+  steam:
+    id: 1145360
+2048:
+  files:
+    <home>/.2048/state:
+      when:
+        - os: linux
+Sans infos:
+  steam:
+    id: 5
+Unity Prefs:
+  registry:
+    HKEY_CURRENT_USER/Software/Studio/Unity Prefs:
+      tags:
+        - save
+  steam:
+    id: 6
+Entrée cassée:
+  files:
+    - pas
+    - une
+    - table
+Pokémon Fan Game:
+  files:
+    <winAppData>/PokeFan/<osUserName>/save.dat:
+      tags:
+        - save
+Ведьмак:
+  files:
+    <winDocuments>/Ведьмак/saves:
+      tags:
+        - save
+Glob Game:
+  files:
+    <winAppData>/GlobGame/slot?.sav: {}
+    <home>/Saved Games/GlobGame/**/*.sav:
+      tags:
+        - save
+    <winAppData>/../Escape/x.sav:
+      tags:
+        - save
+    <winAppData>/GlobGame/<inconnu>/x.sav:
+      tags:
+        - save
+  steam:
+    id: 7
+Game Folder Test:
+  files:
+    <winDocuments>/My Games/<game>/save.dat:
+      tags:
+        - save
+    <xdgData>/<game>/save.dat:
+      tags:
+        - save
+  installDir:
+    GameFolderX: {}
+  steam:
+    id: 8

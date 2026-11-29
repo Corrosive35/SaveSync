@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/savesync-agent"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+repository = "https://github.com/Corrosive35/SaveSync"
+
+[workspace.dependencies]
+savesync-core = { path = "../SaveSync-Server/crates/savesync-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+thiserror = "2.0.17"
+# Suite maintenue de serde_yaml.
+yaml_serde = "0.10.7"
+tempfile = "3.27"
+# API Windows sûres (unsafe_code = "forbid").
+winreg = "0.56"
+known-folders = "1.4.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

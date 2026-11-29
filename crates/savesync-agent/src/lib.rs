@@ -1,0 +1,18 @@
+#![forbid(unsafe_code)]
+
+pub mod detect;
+pub mod engine;
+pub mod restore;
+
+pub use savesync_core;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shared_contract_is_linked() {
+        assert_eq!(savesync_core::api::DEFAULT_PORT, 7420);
+        assert_eq!(savesync_core::api::MDNS_SERVICE, "_savesync._tcp");
+        let key = savesync_core::GameKey::non_steam_from_name("Celeste");
+        assert_eq!(key.to_string(), "nonsteam:celeste");
+    }
+}
