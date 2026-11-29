@@ -20,6 +20,8 @@ pub use secret::{TokenLocation, TokenStore};
 
 pub const DB_FILE: &str = "state.sqlite";
 pub const STAGING_DIR: &str = "staging";
+pub const LOCKS_DIR: &str = "locks";
+pub const SAFETY_DIR: &str = "safety";
 const SCHEMA_VERSION: i64 = 1;
 const HASH_CACHE_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 /// Un autre processus peut être en train de préparer : seul un dossier ancien est orphelin.
@@ -215,6 +217,41 @@ impl LocalState {
     pub fn clear_server_link(&self) -> Result<(), StateError> {
         self.conn().execute("DELETE FROM settings WHERE key = ?1", [LINK_KEY])?;
         Ok(())
+    }
+
+    /// Les versions en file restent : ce sont des sauvegardes, elles partiront vers le prochain serveur relié.
+    pub fn forget_server(&self) -> Result<(), StateError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", [LINK_KEY])?;
+        tx.execute("DELETE FROM heads", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn safety_root(&self) -> PathBuf {
+        self.dir.join(SAFETY_DIR)
+    }
+
+    /// Verrou partagé entre processus (sauvegarde, restauration, surveillance) : `None` si un autre le tient.
+    pub fn try_lock_game(&self, game: &GameKey) -> Result<Option<GameLock>, StateError> {
+        let dir = self.dir.join(LOCKS_DIR);
+        fs::create_dir_all(&dir).map_err(StateError::io(format!("création de {}", dir.display())))?;
+        let path = dir.join(format!("{}.lock", game_dir_name(game)));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(StateError::io(format!("ouverture de {}", path.display())))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(GameLock { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => {
+                Err(StateError::io(format!("verrouillage de {}", path.display()))(error))
+            }
+        }
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>, StateError> {
@@ -420,6 +457,16 @@ impl LocalState {
 
 pub(crate) fn remove_staging(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
+}
+
+#[derive(Debug)]
+pub struct GameLock {
+    _file: fs::File,
+}
+
+/// `:` est interdit dans un nom de fichier Windows.
+pub fn game_dir_name(game: &GameKey) -> String {
+    game.to_string().replace(':', "_")
 }
 
 fn reason_text(reason: SnapshotReason) -> String {

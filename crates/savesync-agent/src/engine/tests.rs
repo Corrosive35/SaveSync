@@ -134,3 +134,25 @@ fn offline_backup_stays_queued_without_duplicates() {
     assert!(report.waiting.as_ref().is_some_and(ClientError::is_unreachable));
     assert_eq!(report.remaining, 2);
 }
+
+#[test]
+fn a_game_being_restored_is_not_backed_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(LocalState::open(&dir.path().join("state")).unwrap());
+    let client = ServerClient::new("https://127.0.0.1:1", CertFingerprint::from_der(b"x")).unwrap();
+    let engine = Engine::new(Arc::clone(&state), client);
+    let save = dir.path().join("save.dat");
+    write_old(&save, b"slot");
+    let game = fake_game("steam:504230", &[("<home>/save.dat", &save)]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let lock = state.try_lock_game(&game.key).unwrap().unwrap();
+    let outcome = runtime.block_on(engine.backup(&game, SnapshotReason::Manual)).unwrap();
+    assert_eq!(outcome, BackupOutcome::Skipped(SkipReason::Busy));
+    assert_eq!(state.queue_len().unwrap(), 0);
+    drop(lock);
+    let outcome = runtime.block_on(engine.backup(&game, SnapshotReason::Manual)).unwrap();
+    assert!(matches!(outcome, BackupOutcome::Queued { .. }), "{outcome:?}");
+}

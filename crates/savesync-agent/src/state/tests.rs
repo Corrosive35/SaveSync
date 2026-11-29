@@ -156,3 +156,44 @@ fn newer_schema_is_refused() {
     }
     assert!(matches!(LocalState::open(dir.path()), Err(StateError::TooNew(99))));
 }
+
+#[test]
+fn a_game_lock_is_exclusive_until_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    let other = LocalState::open(dir.path()).unwrap();
+    let celeste: GameKey = "steam:504230".parse().unwrap();
+    let hades: GameKey = "nonsteam:hades".parse().unwrap();
+    let lock = state.try_lock_game(&celeste).unwrap().expect("libre");
+    assert!(other.try_lock_game(&celeste).unwrap().is_none(), "déjà pris");
+    assert!(state.try_lock_game(&celeste).unwrap().is_none(), "même processus aussi");
+    let hades_lock = other.try_lock_game(&hades).unwrap();
+    assert!(hades_lock.is_some(), "un jeu ne bloque pas les autres");
+    drop(lock);
+    assert!(other.try_lock_game(&celeste).unwrap().is_some());
+    assert!(dir.path().join("locks/steam_504230.lock").is_file());
+}
+
+#[test]
+fn forgetting_the_server_keeps_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    let game: GameKey = "steam:504230".parse().unwrap();
+    state.set_server_link(&link(ServerId::generate())).unwrap();
+    state
+        .set_head(
+            &game,
+            &KnownHead {
+                snapshot_id: SnapshotId::generate(),
+                seq: 1,
+                entries: vec![entry("<home>/a", b"a")],
+                updated_at_ms: UnixMillis(9),
+            },
+        )
+        .unwrap();
+    state.enqueue(&version(&state, "steam:504230", "Celeste")).unwrap();
+    state.forget_server().unwrap();
+    assert_eq!(state.server_link().unwrap(), None);
+    assert_eq!(state.head(&game).unwrap(), None);
+    assert_eq!(state.queue_len().unwrap(), 1);
+}

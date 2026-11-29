@@ -1,4 +1,5 @@
 use savesync_agent::engine::{BackupOutcome, SentVersion, SkipReason};
+use savesync_agent::restore::{Blocker, NewDeviceOverview, OverviewStatus};
 use savesync_core::{SnapshotReason, UnixMillis};
 
 pub fn size(bytes: u64) -> String {
@@ -83,7 +84,86 @@ pub fn outcome(name: &str, outcome: &BackupOutcome) -> String {
         BackupOutcome::Skipped(SkipReason::TooManyFiles) => {
             format!("{name} : trop de fichiers, sauvegarde non faite.")
         }
+        BackupOutcome::Skipped(SkipReason::Busy) => {
+            format!("{name} : une restauration ou une sauvegarde de ce jeu est déjà en cours, nouvel essai plus tard.")
+        }
     }
+}
+
+pub fn file_counts(added: usize, replaced: usize, same: usize) -> String {
+    let parts: Vec<(usize, &str)> = [(added, "ajouté"), (replaced, "remplacé"), (same, "identique")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .collect();
+    if parts.is_empty() {
+        return "aucun fichier".into();
+    }
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, (count, word))| {
+            let ending = if *count > 1 { "s" } else { "" };
+            if index == 0 {
+                format!("{} {word}{ending}", plural(*count, "fichier", "fichiers"))
+            } else {
+                format!("{count} {word}{ending}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    };
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+pub fn overview_headline(server: &str, overview: &NewDeviceOverview) -> String {
+    let count = |wanted: &dyn Fn(&OverviewStatus) -> bool| overview.count(wanted);
+    let mut parts = vec![format!(
+        "{} maintenant",
+        agreed_word(overview.restorable(), "restaurable")
+    )];
+    let not_installed = count(&|s| matches!(s, OverviewStatus::Waiting(Blocker::NotInstalled)));
+    let first_launch = count(&|s| matches!(s, OverviewStatus::Waiting(b) if *b != Blocker::NotInstalled));
+    let cloud = count(&|s| matches!(s, OverviewStatus::SteamCloud));
+    let up_to_date = count(&|s| matches!(s, OverviewStatus::UpToDate));
+    let blocked = count(&|s| matches!(s, OverviewStatus::Blocked(_) | OverviewStatus::Unavailable(_)));
+    if not_installed > 0 {
+        parts.push(format!("{} pas encore installé{}", not_installed, s(not_installed)));
+    }
+    if first_launch > 0 {
+        parts.push(format!("{first_launch} à lancer une première fois"));
+    }
+    if cloud > 0 {
+        parts.push(format!("{cloud} suivi{} par Steam Cloud (exclu{})", s(cloud), s(cloud)));
+    }
+    if up_to_date > 0 {
+        parts.push(format!("{up_to_date} déjà à jour"));
+    }
+    if blocked > 0 {
+        parts.push(format!("{blocked} impossible{} pour l'instant", s(blocked)));
+    }
+    format!(
+        "Le serveur « {server} » a les sauvegardes de {} : {}.",
+        plural(overview.games.len(), "jeu", "jeux"),
+        parts.join(", ")
+    )
+}
+
+fn agreed_word(count: usize, word: &str) -> String {
+    format!("{count} {word}{}", s(count))
+}
+
+fn s(count: usize) -> &'static str {
+    if count > 1 { "s" } else { "" }
 }
 
 pub const NOT_FOUND_HELP: &str = "Aucun serveur trouvé. Vérifiez que :
@@ -115,5 +195,19 @@ mod tests {
         assert_eq!(plural(3, "jeu", "jeux"), "3 jeux");
         assert_eq!(agreed(1, "jeu", "jeux", "détecté"), "1 jeu détecté");
         assert_eq!(agreed(2, "jeu", "jeux", "détecté"), "2 jeux détectés");
+    }
+
+    #[test]
+    fn restore_wording() {
+        assert_eq!(file_counts(1, 2, 3), "1 fichier ajouté, 2 remplacés, 3 identiques");
+        assert_eq!(file_counts(0, 1, 0), "1 fichier remplacé");
+        assert_eq!(file_counts(0, 0, 2), "2 fichiers identiques");
+        assert_eq!(file_counts(0, 0, 0), "aucun fichier");
+        assert_eq!(sentence("le jeu est ouvert"), "Le jeu est ouvert.");
+        assert_eq!(sentence("écrit ?"), "Écrit ?");
+        assert_eq!(
+            overview_headline("Tower", &NewDeviceOverview::default()),
+            "Le serveur « Tower » a les sauvegardes de 0 jeu : 0 restaurable maintenant."
+        );
     }
 }

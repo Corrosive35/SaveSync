@@ -1,1 +1,818 @@
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use savesync_core::api::{GameSummary, ListSnapshotsQuery, SnapshotSummary};
+use savesync_core::logical_path::{CaseCollision, WindowsIssue};
+use savesync_core::snapshot::{Entry, SnapshotManifest};
+use savesync_core::{GameKey, LogicalPath, Sha256, SnapshotId, SnapshotReason, UnixMillis};
+use thiserror::Error;
+
+use crate::client::{ClientError, ServerClient};
+use crate::detect::{DetectedGame, Host};
+use crate::engine::watch::GameProbe;
+use crate::engine::{BackupOutcome, Engine, EngineError, SkipReason};
+use crate::state::{GameLock, KnownHead, LocalState, StateError};
+
+mod apply;
+mod files;
+mod plan;
+mod safety;
+#[cfg(test)]
+mod tests;
+
+use apply::{Staged, StagedWrite, io_error};
+use files::TargetState;
+use safety::{Header, Touched};
+
+pub use safety::{SafetyCause, SafetyCopy};
+
+pub const SAFETY_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
+pub const LOCK_WAIT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionChoice {
+    Latest,
+    Seq(u64),
+    Id(SnapshotId),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoreOptions {
+    /// Demande explicite : un jeu suivi par Steam Cloud n'est jamais restauré sans elle.
+    pub steam_cloud: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAction {
+    Add,
+    Same,
+    Replace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFile {
+    pub entry: Entry,
+    pub target: Option<PathBuf>,
+    pub action: FileAction,
+    pub(crate) existing: Option<TargetState>,
+    pub(crate) jail: Option<PathBuf>,
+}
+
+impl PlannedFile {
+    fn unresolved(entry: Entry) -> Self {
+        Self {
+            entry,
+            target: None,
+            action: FileAction::Add,
+            existing: None,
+            jail: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocker {
+    GameRunning,
+    RunningUnknown(String),
+    NotInstalled,
+    PrefixMissing,
+    SteamCloud,
+    KeyCollision,
+    Unresolvable(LogicalPath),
+    WindowsName { path: LogicalPath, issue: WindowsIssue },
+    CaseCollision(CaseCollision),
+    SameTarget { first: LogicalPath, second: LogicalPath },
+    Symlink(PathBuf),
+    NotAFile(PathBuf),
+    Unreadable { path: PathBuf, error: String },
+}
+
+impl Blocker {
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, Self::NotInstalled | Self::PrefixMissing)
+    }
+}
+
+impl fmt::Display for Blocker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GameRunning => f.write_str("le jeu est ouvert : fermez-le, puis relancez la restauration"),
+            Self::RunningUnknown(error) => write!(f, "impossible de vérifier que le jeu est fermé ({error})"),
+            Self::NotInstalled => f.write_str("le jeu n'est pas installé sur cet appareil"),
+            Self::PrefixMissing => f.write_str(
+                "le jeu n'a encore jamais été lancé sur cet appareil : lancez-le une fois, quittez-le, puis relancez \
+                 la restauration",
+            ),
+            Self::SteamCloud => f.write_str("Steam Cloud suit déjà ce jeu et remet lui-même ses sauvegardes en place"),
+            Self::KeyCollision => {
+                f.write_str("deux jeux de cet appareil portent ce nom : choisissez d'abord celui à suivre")
+            }
+            Self::Unresolvable(path) => write!(f, "emplacement inconnu sur cet appareil : {path}"),
+            Self::WindowsName { path, .. } => write!(f, "nom de fichier refusé par Windows : {path}"),
+            Self::CaseCollision(collision) => write!(
+                f,
+                "deux fichiers ne diffèrent que par les majuscules, ce que Windows ne permet pas : {} et {}",
+                collision.first, collision.second
+            ),
+            Self::SameTarget { first, second } => {
+                write!(
+                    f,
+                    "deux fichiers de la version iraient au même endroit : {first} et {second}"
+                )
+            }
+            Self::Symlink(path) => write!(
+                f,
+                "lien symbolique sur le chemin, restauration refusée par sécurité : {}",
+                path.display()
+            ),
+            Self::NotAFile(path) => write!(
+                f,
+                "un dossier ou un autre élément occupe la place de {}",
+                path.display()
+            ),
+            Self::Unreadable { path, error } => write!(f, "{} illisible ({error})", path.display()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSaves {
+    None,
+    OnServer,
+    NotOnServer,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestorePlan {
+    pub game: GameKey,
+    pub game_name: String,
+    pub version: SnapshotSummary,
+    pub server_head: Option<SnapshotSummary>,
+    pub files: Vec<PlannedFile>,
+    /// Jamais retirées par une restauration : rien ne se perd.
+    pub kept: Vec<PathBuf>,
+    pub local_saves: LocalSaves,
+    pub blockers: Vec<Blocker>,
+    pub options: RestoreOptions,
+    detected: DetectedGame,
+    head_entries: Option<Vec<Entry>>,
+    entries: Vec<Entry>,
+}
+
+impl RestorePlan {
+    pub fn is_ready(&self) -> bool {
+        self.blockers.is_empty()
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.blockers.iter().any(Blocker::is_waiting)
+    }
+
+    pub fn count(&self, action: FileAction) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.target.is_some() && f.action == action)
+            .count()
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.files.iter().any(|f| f.action != FileAction::Same)
+    }
+
+    pub fn saves_local_first(&self) -> bool {
+        self.local_saves == LocalSaves::NotOnServer && self.count(FileAction::Replace) > 0
+    }
+
+    pub fn is_latest(&self) -> bool {
+        self.server_head.as_ref().is_some_and(|h| h.id == self.version.id)
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn detected(&self) -> &DetectedGame {
+        &self.detected
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub game: GameKey,
+    pub game_name: String,
+    pub version: SnapshotSummary,
+    pub added: usize,
+    pub replaced: usize,
+    pub unchanged: usize,
+    pub saved_first: Option<SnapshotSummary>,
+    pub safety_copy: Option<SafetyCopy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoReport {
+    pub game: GameKey,
+    pub game_name: String,
+    pub from: SafetyCopy,
+    pub restored_files: usize,
+    pub removed_files: usize,
+    pub safety_copy: Option<SafetyCopy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverviewStatus {
+    Ready,
+    LocalDiffers,
+    UpToDate,
+    Waiting(Blocker),
+    SteamCloud,
+    Blocked(Vec<Blocker>),
+    Unavailable(String),
+}
+
+impl OverviewStatus {
+    pub fn is_restorable(&self) -> bool {
+        matches!(self, Self::Ready | Self::LocalDiffers)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OverviewEntry {
+    pub key: GameKey,
+    pub name: String,
+    pub version: SnapshotSummary,
+    pub status: OverviewStatus,
+    pub plan: Option<RestorePlan>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewDeviceOverview {
+    pub games: Vec<OverviewEntry>,
+}
+
+impl NewDeviceOverview {
+    pub fn count(&self, wanted: impl Fn(&OverviewStatus) -> bool) -> usize {
+        self.games.iter().filter(|g| wanted(&g.status)).count()
+    }
+
+    pub fn restorable(&self) -> usize {
+        self.count(OverviewStatus::is_restorable)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RestoreAllReport {
+    pub restored: Vec<RestoreReport>,
+    pub failed: Vec<(GameKey, String, RestoreError)>,
+}
+
+#[derive(Debug, Error)]
+pub enum RestoreError {
+    #[error("restauration impossible : {}", list(.0))]
+    Blocked(Vec<Blocker>),
+    #[error("le serveur n'a encore aucune version de ce jeu")]
+    NotOnServer,
+    #[error("la version n° {0} n'existe pas, ou plus, sur le serveur")]
+    VersionNotFound(u64),
+    #[error("la liste des fichiers de la version n° {0} reçue du serveur est abîmée")]
+    BadVersion(u64),
+    #[error("une sauvegarde ou une restauration de ce jeu est déjà en cours : réessayez dans un instant")]
+    Busy,
+    #[error(
+        "les sauvegardes actuelles de cet appareil n'ont pas pu être envoyées au serveur ({0}) : restauration annulée \
+         pour ne rien perdre"
+    )]
+    NotSavedFirst(String),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("téléchargement de {path} impossible : {source}")]
+    Download {
+        path: LogicalPath,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    #[error(transparent)]
+    State(#[from] StateError),
+    #[error("{context} : {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{} a changé pendant l'opération", .0.display())]
+    Changed(PathBuf),
+    #[error("{} : le contenu écrit ne correspond pas à la version", .0.display())]
+    Integrity(PathBuf),
+    #[error("{0}. Rien n'a changé : vos fichiers sont revenus à leur état d'avant")]
+    RolledBack(Box<RestoreError>),
+    #[error(
+        "{cause}. La remise en place automatique est incomplète : vos fichiers d'avant sont gardés dans {}, et \
+         l'annulation les remet en place",
+        .safety_copy.display()
+    )]
+    RollbackFailed {
+        cause: Box<RestoreError>,
+        safety_copy: PathBuf,
+    },
+    #[error("aucune restauration à annuler pour ce jeu")]
+    NothingToUndo,
+    #[error("copie de sécurité abîmée : {}", .0.display())]
+    SafetyCopyDamaged(PathBuf),
+    #[error("tâche interrompue : {0}")]
+    Task(String),
+}
+
+fn list(blockers: &[Blocker]) -> String {
+    blockers.iter().map(Blocker::to_string).collect::<Vec<_>>().join(" ; ")
+}
+
+pub struct Restorer<'a> {
+    engine: &'a Engine,
+    host: Host,
+    probe: Mutex<Box<dyn GameProbe>>,
+    retention: Duration,
+    lock_wait: Duration,
+}
+
+impl<'a> Restorer<'a> {
+    pub fn new(engine: &'a Engine, host: Host, probe: Box<dyn GameProbe>) -> Self {
+        Self {
+            engine,
+            host,
+            probe: Mutex::new(probe),
+            retention: SAFETY_RETENTION,
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
+    fn state(&self) -> &Arc<LocalState> {
+        self.engine.state()
+    }
+
+    pub fn client(&self) -> &ServerClient {
+        self.engine.client()
+    }
+
+    fn is_running(&self, appid: Option<u32>) -> Result<bool, String> {
+        let Some(appid) = appid else {
+            return Ok(false);
+        };
+        let mut probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+        probe
+            .running()
+            .map(|running| running.contains(&appid))
+            .map_err(|e| e.to_string())
+    }
+
+    async fn lock(&self, game: &GameKey) -> Result<GameLock, RestoreError> {
+        lock_game(self.state(), game, self.lock_wait).await
+    }
+
+    pub async fn plan_restore(
+        &self,
+        game: &DetectedGame,
+        version: VersionChoice,
+        options: RestoreOptions,
+    ) -> Result<RestorePlan, RestoreError> {
+        let summary = self
+            .engine
+            .client()
+            .game(&game.key)
+            .await?
+            .ok_or(RestoreError::NotOnServer)?;
+        self.plan_from(game, &summary, version, options).await
+    }
+
+    async fn plan_from(
+        &self,
+        game: &DetectedGame,
+        summary: &GameSummary,
+        choice: VersionChoice,
+        options: RestoreOptions,
+    ) -> Result<RestorePlan, RestoreError> {
+        let client = self.engine.client();
+        let head = summary.head.clone();
+        let version = match choice {
+            VersionChoice::Latest => head.clone().ok_or(RestoreError::NotOnServer)?,
+            VersionChoice::Seq(seq) => {
+                let query = ListSnapshotsQuery {
+                    limit: Some(1),
+                    before_seq: seq.checked_add(1),
+                };
+                let list = client.snapshots(&summary.key, &query).await?;
+                list.snapshots
+                    .into_iter()
+                    .find(|s| s.seq == seq)
+                    .ok_or(RestoreError::VersionNotFound(seq))?
+            }
+            VersionChoice::Id(id) => client.snapshot(&summary.key, &id).await?.snapshot,
+        };
+        let entries = self.version_entries(&version).await?;
+        let head_entries = match &head {
+            Some(h) if h.id == version.id => Some(entries.clone()),
+            Some(h) => Some(self.version_entries(h).await?),
+            None => None,
+        };
+        self.build(game.clone(), version, head, entries, head_entries, options)
+            .await
+    }
+
+    /// Lu dans le blob du manifeste : son empreinte est vérifiée, la liste des fichiers aussi.
+    async fn version_entries(&self, version: &SnapshotSummary) -> Result<Vec<Entry>, RestoreError> {
+        let bytes = self.engine.client().fetch_blob(&version.manifest_sha256).await?;
+        let manifest =
+            SnapshotManifest::from_canonical_json(&bytes).map_err(|_| RestoreError::BadVersion(version.seq))?;
+        if manifest.id != version.id {
+            return Err(RestoreError::BadVersion(version.seq));
+        }
+        Ok(manifest.entries)
+    }
+
+    async fn build(
+        &self,
+        game: DetectedGame,
+        version: SnapshotSummary,
+        server_head: Option<SnapshotSummary>,
+        entries: Vec<Entry>,
+        head_entries: Option<Vec<Entry>>,
+        options: RestoreOptions,
+    ) -> Result<RestorePlan, RestoreError> {
+        let running = self.is_running(game.steam_appid);
+        let state = Arc::clone(self.state());
+        let known_head = state.head(&game.key)?.map(|h| h.entries);
+        let input = plan::PlanInput {
+            game,
+            host: self.host.clone(),
+            version,
+            server_head,
+            entries,
+            head_entries,
+            known_head,
+            running,
+            options,
+        };
+        blocking(move || plan::build(&state, input)).await
+    }
+
+    /// Le plan est refait verrou pris : l'aperçu a pu vieillir pendant la confirmation.
+    pub async fn apply(&self, plan: &RestorePlan) -> Result<RestoreReport, RestoreError> {
+        let lock = self.lock(&plan.game).await?;
+        let fresh = self
+            .build(
+                plan.detected.clone(),
+                plan.version.clone(),
+                plan.server_head.clone(),
+                plan.entries.clone(),
+                plan.head_entries.clone(),
+                plan.options,
+            )
+            .await?;
+        if !fresh.blockers.is_empty() {
+            return Err(RestoreError::Blocked(fresh.blockers));
+        }
+        let mut report = RestoreReport {
+            game: fresh.game.clone(),
+            game_name: fresh.game_name.clone(),
+            version: fresh.version.clone(),
+            added: fresh.count(FileAction::Add),
+            replaced: fresh.count(FileAction::Replace),
+            unchanged: fresh.count(FileAction::Same),
+            saved_first: None,
+            safety_copy: None,
+        };
+        if fresh.saves_local_first() {
+            report.saved_first = self.save_first(&fresh, &lock).await?;
+        } else if let Some(error) = self.engine.flush_game_locked(&fresh.game, &lock).await? {
+            return Err(RestoreError::NotSavedFirst(error.to_string()));
+        }
+        if fresh.has_changes() {
+            report.safety_copy = Some(self.write_version(&fresh).await?);
+        }
+
+        let state = Arc::clone(self.state());
+        let written: Vec<(PathBuf, Sha256)> = fresh
+            .files
+            .iter()
+            .filter_map(|f| Some((f.target.clone()?, f.entry.sha256)))
+            .collect();
+        blocking(move || apply::remember_hashes(&state, &written)).await?;
+        let head = match self.engine.client().game(&fresh.game).await {
+            Ok(Some(game)) => game.head,
+            _ => None,
+        }
+        .or_else(|| fresh.server_head.clone())
+        .unwrap_or_else(|| fresh.version.clone());
+        self.state().set_head(
+            &fresh.game,
+            &KnownHead {
+                snapshot_id: head.id,
+                seq: head.seq,
+                entries: fresh.entries.clone(),
+                updated_at_ms: UnixMillis::now(),
+            },
+        )?;
+        self.purge().await;
+        drop(lock);
+        Ok(report)
+    }
+
+    async fn save_first(&self, plan: &RestorePlan, lock: &GameLock) -> Result<Option<SnapshotSummary>, RestoreError> {
+        let outcome = self
+            .engine
+            .backup_locked(&plan.detected, SnapshotReason::PreRestore, lock)
+            .await?;
+        match outcome {
+            BackupOutcome::Sent(sent) => Ok(Some(sent.snapshot)),
+            BackupOutcome::UpToDate | BackupOutcome::Skipped(SkipReason::NoSaves) => Ok(None),
+            BackupOutcome::Queued { reason, .. } => Err(RestoreError::NotSavedFirst(reason)),
+            BackupOutcome::Skipped(SkipReason::TooManyFiles) => {
+                Err(RestoreError::NotSavedFirst("trop de fichiers".into()))
+            }
+            BackupOutcome::Skipped(SkipReason::KeyCollision) => Err(RestoreError::Blocked(vec![Blocker::KeyCollision])),
+            BackupOutcome::Skipped(SkipReason::Busy) => Err(RestoreError::Busy),
+        }
+    }
+
+    async fn write_version(&self, plan: &RestorePlan) -> Result<SafetyCopy, RestoreError> {
+        let touched: Vec<Touched> = plan
+            .files
+            .iter()
+            .filter(|f| f.action != FileAction::Same)
+            .filter_map(|f| {
+                Some(Touched {
+                    path: f.target.clone()?,
+                    logical: f.entry.path.clone(),
+                    jail: f.jail.clone(),
+                    state: f.existing.unwrap_or(TargetState::Absent),
+                    new_sha256: Some(f.entry.sha256),
+                })
+            })
+            .collect();
+        let header = Header {
+            game: plan.game.clone(),
+            game_name: plan.game_name.clone(),
+            steam_appid: plan.detected.steam_appid,
+            cause: SafetyCause::Restore {
+                version_id: plan.version.id,
+                version_seq: plan.version.seq,
+            },
+        };
+        let state = Arc::clone(self.state());
+        let mut pending = blocking(move || safety::create(&state, header, &touched)).await?;
+
+        let mut staged = Staged::default();
+        if let Err(error) = self.download(plan, &mut staged).await {
+            blocking(move || {
+                staged.discard();
+                pending.discard();
+                Ok(())
+            })
+            .await?;
+            return Err(error);
+        }
+        pending.record.created_dirs = staged.created_dirs.clone();
+        blocking(move || {
+            if let Err(error) = pending.write() {
+                staged.discard();
+                pending.discard();
+                return Err(error);
+            }
+            match apply::commit(&staged, &pending, &apply::no_hook) {
+                Ok(()) => {
+                    let _ = pending.finish();
+                    Ok(pending.info())
+                }
+                Err(error @ RestoreError::RolledBack(_)) => {
+                    pending.discard();
+                    Err(error)
+                }
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+
+    async fn download(&self, plan: &RestorePlan, staged: &mut Staged) -> Result<(), RestoreError> {
+        let client = self.engine.client();
+        for file in plan.files.iter().filter(|f| f.action != FileAction::Same) {
+            let Some(target) = file.target.clone() else {
+                return Err(RestoreError::Blocked(vec![Blocker::Unresolvable(
+                    file.entry.path.clone(),
+                )]));
+            };
+            let parent = target
+                .parent()
+                .ok_or_else(|| RestoreError::Blocked(vec![Blocker::NotAFile(target.clone())]))?;
+            files::ensure_dir(parent, file.jail.as_deref(), &mut staged.created_dirs)
+                .map_err(io_error(format!("création de {}", parent.display())))?;
+            let temp = files::temp_path(parent);
+            let size = client
+                .download_blob(&file.entry.sha256, &temp)
+                .await
+                .map_err(|source| RestoreError::Download {
+                    path: file.entry.path.clone(),
+                    source: Box::new(source),
+                })?;
+            staged.writes.push(StagedWrite {
+                target,
+                temp: temp.clone(),
+                sha256: file.entry.sha256,
+                size: file.entry.size,
+                expect: file.existing.unwrap_or(TargetState::Absent),
+            });
+            if size != file.entry.size {
+                return Err(RestoreError::Integrity(temp));
+            }
+            files::set_mtime_and_sync(&temp, file.entry.mtime_ms.to_system_time())
+                .map_err(io_error(format!("écriture de {}", temp.display())))?;
+        }
+        Ok(())
+    }
+
+    pub async fn undo_last_restore(&self, game: &GameKey) -> Result<UndoReport, RestoreError> {
+        undo_with(
+            self.state(),
+            game,
+            |appid| self.is_running(appid),
+            self.lock_wait,
+            self.retention,
+        )
+        .await
+    }
+
+    pub fn safety_copies(&self) -> Vec<SafetyCopy> {
+        safety_copies(self.state())
+    }
+
+    pub async fn new_device_overview(&self, games: &[DetectedGame]) -> Result<NewDeviceOverview, RestoreError> {
+        let list = self.engine.client().games().await?;
+        let mut overview = NewDeviceOverview::default();
+        for summary in list.games {
+            let Some(version) = summary.head.clone() else {
+                continue;
+            };
+            let (status, plan) = match local_game(games, &summary) {
+                None => (OverviewStatus::Waiting(Blocker::NotInstalled), None),
+                Some(game) => {
+                    match self
+                        .plan_from(game, &summary, VersionChoice::Latest, RestoreOptions::default())
+                        .await
+                    {
+                        Ok(plan) => (status_of(&plan), Some(plan)),
+                        Err(RestoreError::Client(error)) if error.is_unreachable() || error.needs_user() => {
+                            return Err(error.into());
+                        }
+                        Err(error) => (OverviewStatus::Unavailable(error.to_string()), None),
+                    }
+                }
+            };
+            overview.games.push(OverviewEntry {
+                key: summary.key,
+                name: summary.name,
+                version,
+                status,
+                plan,
+            });
+        }
+        overview
+            .games
+            .sort_by(|a, b| (a.name.to_lowercase(), &a.key).cmp(&(b.name.to_lowercase(), &b.key)));
+        Ok(overview)
+    }
+
+    pub async fn restore_all(
+        &self,
+        overview: &NewDeviceOverview,
+        mut on_done: impl FnMut(&OverviewEntry, &Result<RestoreReport, RestoreError>),
+    ) -> RestoreAllReport {
+        let mut report = RestoreAllReport::default();
+        for entry in &overview.games {
+            let Some(plan) = entry.plan.as_ref().filter(|_| entry.status.is_restorable()) else {
+                continue;
+            };
+            let result = self.apply(plan).await;
+            on_done(entry, &result);
+            match result {
+                Ok(done) => report.restored.push(done),
+                Err(error) => report.failed.push((entry.key.clone(), entry.name.clone(), error)),
+            }
+        }
+        report
+    }
+
+    async fn purge(&self) {
+        purge(self.state(), self.retention).await;
+    }
+}
+
+/// L'état actuel est gardé à son tour : l'annulation s'annule aussi.
+pub async fn undo_last_restore(
+    state: &Arc<LocalState>,
+    game: &GameKey,
+    probe: &mut dyn GameProbe,
+) -> Result<UndoReport, RestoreError> {
+    let running = |appid: Option<u32>| match appid {
+        Some(appid) => probe
+            .running()
+            .map(|running| running.contains(&appid))
+            .map_err(|e| e.to_string()),
+        None => Ok(false),
+    };
+    undo_with(state, game, running, LOCK_WAIT, SAFETY_RETENTION).await
+}
+
+async fn undo_with(
+    state: &Arc<LocalState>,
+    game: &GameKey,
+    running: impl FnOnce(Option<u32>) -> Result<bool, String>,
+    lock_wait: Duration,
+    retention: Duration,
+) -> Result<UndoReport, RestoreError> {
+    let _lock = lock_game(state, game, lock_wait).await?;
+    let (shared, key) = (Arc::clone(state), game.clone());
+    let (dir, record) = blocking(move || Ok(safety::latest(&shared, &key)))
+        .await?
+        .ok_or(RestoreError::NothingToUndo)?;
+    match running(record.steam_appid) {
+        Ok(false) => {}
+        Ok(true) => return Err(RestoreError::Blocked(vec![Blocker::GameRunning])),
+        Err(error) => return Err(RestoreError::Blocked(vec![Blocker::RunningUnknown(error)])),
+    }
+    let shared = Arc::clone(state);
+    let report = blocking(move || apply::undo(&shared, &dir, record, &apply::no_hook)).await?;
+    purge(state, retention).await;
+    Ok(report)
+}
+
+async fn lock_game(state: &LocalState, game: &GameKey, wait: Duration) -> Result<GameLock, RestoreError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(lock) = state.try_lock_game(game)? {
+            return Ok(lock);
+        }
+        if Instant::now() >= deadline {
+            return Err(RestoreError::Busy);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn purge(state: &Arc<LocalState>, retention: Duration) {
+    let state = Arc::clone(state);
+    let _ = blocking(move || Ok(safety::purge(&state, retention))).await;
+}
+
+pub fn safety_copies(state: &LocalState) -> Vec<SafetyCopy> {
+    safety::all(state)
+        .iter()
+        .map(|(dir, record)| safety::info(dir, record))
+        .collect()
+}
+
+fn local_game<'g>(games: &'g [DetectedGame], summary: &GameSummary) -> Option<&'g DetectedGame> {
+    let matching: Vec<&DetectedGame> = games
+        .iter()
+        .filter(|g| g.key == summary.key || summary.aliases.contains(&g.key))
+        .collect();
+    matching
+        .iter()
+        .find(|g| g.installed)
+        .or_else(|| matching.first())
+        .copied()
+}
+
+fn status_of(plan: &RestorePlan) -> OverviewStatus {
+    if plan.blockers.contains(&Blocker::SteamCloud) {
+        return OverviewStatus::SteamCloud;
+    }
+    if let Some(waiting) = plan.blockers.iter().find(|b| b.is_waiting()) {
+        return OverviewStatus::Waiting(waiting.clone());
+    }
+    if !plan.blockers.is_empty() {
+        return OverviewStatus::Blocked(plan.blockers.clone());
+    }
+    if !plan.has_changes() {
+        OverviewStatus::UpToDate
+    } else if plan.saves_local_first() {
+        OverviewStatus::LocalDiffers
+    } else {
+        OverviewStatus::Ready
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, RestoreError> + Send + 'static,
+) -> Result<T, RestoreError> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|e| RestoreError::Task(e.to_string()))?
+}

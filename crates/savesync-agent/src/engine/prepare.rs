@@ -151,7 +151,7 @@ fn collect(
     Ok((entries, sources))
 }
 
-fn is_racy(modified: SystemTime, window: Duration) -> bool {
+pub(crate) fn is_racy(modified: SystemTime, window: Duration) -> bool {
     SystemTime::now()
         .duration_since(modified)
         .map_or(true, |age| age < window)

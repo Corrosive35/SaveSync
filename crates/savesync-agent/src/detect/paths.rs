@@ -122,6 +122,10 @@ impl Environment {
         &self.os_user_name
     }
 
+    pub fn jail(&self) -> Option<&Path> {
+        self.jail.as_deref()
+    }
+
     pub fn root_dir(&self, token: &RootToken) -> Option<&Path> {
         let candidates = self.candidates(token)?;
         candidates

@@ -331,7 +331,7 @@ impl SteamInstall {
     }
 }
 
-fn packaging_of(root: &Path, home: &Path) -> (Packaging, Option<PathBuf>) {
+pub(crate) fn packaging_of(root: &Path, home: &Path) -> (Packaging, Option<PathBuf>) {
     let home = real_path(home).unwrap_or_else(|_| home.to_path_buf());
     for (packaging, sandbox) in [
         (

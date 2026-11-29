@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,6 +16,10 @@ use savesync_agent::detect::{
 };
 use savesync_agent::engine::watch::{self, WatchConfig, WatchEvent};
 use savesync_agent::engine::{BackupOutcome, Engine, SkipReason};
+use savesync_agent::restore::{
+    self, Blocker, FileAction, LocalSaves, NewDeviceOverview, OverviewStatus, RestoreError, RestoreOptions,
+    RestorePlan, Restorer, SafetyCause, VersionChoice,
+};
 use savesync_agent::state::{LocalState, ServerLink, TokenLocation, TokenStore, default_data_dir};
 use savesync_core::api::{ErrorCode, ListSnapshotsQuery};
 use savesync_core::{GameKey, SnapshotReason, UnixMillis};
@@ -30,9 +35,18 @@ Utilisation :
   savesync backup --all | <jeu>        Sauvegarde maintenant tous les jeux, ou un seul (nom ou identifiant)
   savesync versions <jeu>              Versions d'un jeu gardées sur le serveur
   savesync watch                       Sauvegarde chaque jeu à sa fermeture (Ctrl+C pour arrêter)
+  savesync restore <jeu> [--version n°] [--dry-run] [--yes]
+                                       Restaure la dernière version d'un jeu, ou la version indiquée
+  savesync restore --all [--dry-run] [--yes]
+                                       Nouvel appareil : restaure tous les jeux installés ici
+  savesync undo <jeu>                  Annule la dernière restauration d'un jeu
+  savesync unlink                      Délie cet appareil du serveur (rien n'est supprimé sur le serveur)
 
 Options :
   --steam <dossier>                    Dossier de Steam, s'il n'est pas trouvé tout seul
+  --dry-run                            Montre ce que la restauration ferait, sans rien écrire
+  --yes                                Restaure sans demander de confirmation
+  --steam-cloud                        Restaure aussi un jeu suivi par Steam Cloud
 
 L'adresse peut être un nom (tower, tower.local), une adresse IP (192.168.1.20, 192.168.1.20:7420) ou une URL.";
 
@@ -62,6 +76,22 @@ enum Command {
         game: String,
     },
     Watch,
+    Restore {
+        game: Option<String>,
+        version: Option<u64>,
+        flags: RestoreFlags,
+    },
+    Undo {
+        game: String,
+    },
+    Unlink,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RestoreFlags {
+    dry_run: bool,
+    yes: bool,
+    steam_cloud: bool,
 }
 
 struct Args {
@@ -74,11 +104,25 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut name = None;
     let mut all = false;
+    let mut version = None;
+    let mut flags = RestoreFlags::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--steam" => steam.push(PathBuf::from(args.next().ok_or("--steam : dossier attendu")?)),
             "--name" => name = Some(args.next().ok_or("--name : nom attendu")?),
             "--all" => all = true,
+            "--version" => {
+                let text = args.next().ok_or("--version : numéro de version attendu")?;
+                let number = text.trim().trim_start_matches("n°").trim();
+                version = Some(
+                    number
+                        .parse::<u64>()
+                        .map_err(|_| format!("--version : « {text} » n'est pas un numéro de version"))?,
+                );
+            }
+            "--dry-run" => flags.dry_run = true,
+            "--yes" | "-y" => flags.yes = true,
+            "--steam-cloud" => flags.steam_cloud = true,
             "-h" | "--help" | "help" => return Err(String::new()),
             other if other.starts_with("--") => return Err(format!("option inconnue : {other}")),
             _ => positional.push(arg),
@@ -87,6 +131,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut positional = positional.into_iter();
     let verb = positional.next().ok_or_else(String::new)?;
     let rest: Vec<String> = positional.collect();
+    if verb != "restore" && (version.is_some() || flags != RestoreFlags::default()) {
+        return Err(format!(
+            "{verb} : --version, --dry-run, --yes et --steam-cloud ne servent qu'à restore"
+        ));
+    }
     let one = |rest: &[String], what: &str| -> Result<String, String> {
         match rest {
             [single] => Ok(single.clone()),
@@ -111,7 +160,26 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             game: one(&rest, "jeu")?,
         },
         "watch" if rest.is_empty() => Command::Watch,
-        "find" | "link" | "status" | "backup" | "watch" => return Err(format!("{verb} : arguments en trop")),
+        "restore" if all && rest.is_empty() && version.is_none() => Command::Restore {
+            game: None,
+            version: None,
+            flags,
+        },
+        "restore" if all && rest.is_empty() => {
+            return Err("restore : --version ne sert que pour un seul jeu".into());
+        }
+        "restore" if !all => Command::Restore {
+            game: Some(one(&rest, "jeu")?),
+            version,
+            flags,
+        },
+        "undo" => Command::Undo {
+            game: one(&rest, "jeu")?,
+        },
+        "unlink" if rest.is_empty() => Command::Unlink,
+        "find" | "link" | "status" | "backup" | "watch" | "restore" | "unlink" => {
+            return Err(format!("{verb} : arguments en trop"));
+        }
         other => return Err(format!("commande inconnue : {other}")),
     };
     Ok(Args { command, steam })
@@ -141,6 +209,9 @@ async fn main() -> ExitCode {
             Command::Backup { game } => app.backup(game).await,
             Command::Versions { game } => app.versions(&game).await,
             Command::Watch => app.watch().await,
+            Command::Restore { game, version, flags } => app.restore(game, version, flags).await,
+            Command::Undo { game } => app.undo(&game).await,
+            Command::Unlink => app.unlink().await,
         },
         Err(error) => Err(error),
     };
@@ -366,6 +437,18 @@ impl App {
                 text::plural(queued.len(), "sauvegarde", "sauvegardes")
             );
         }
+        let mut latest: HashMap<GameKey, restore::SafetyCopy> = HashMap::new();
+        for copy in restore::safety_copies(&self.state) {
+            latest.insert(copy.game.clone(), copy);
+        }
+        for copy in latest.values().filter(|c| !c.finished) {
+            println!(
+                "⚠ « {} » : une restauration a été interrompue {}. « savesync undo {} » remet l'état d'avant.",
+                copy.game_name,
+                text::ago(copy.created_at_ms),
+                copy.game
+            );
+        }
         let (games, manifest_used) = self.scan().await?;
         let with_saves = games.iter().filter(|g| !g.files.is_empty()).count();
         println!();
@@ -444,18 +527,28 @@ impl App {
                 }
             }
         }
+        let mut busy = 0;
         if waiting == 0 {
             let report = engine.flush_queue().await?;
             for (_, name, sent) in &report.sent {
                 println!("{}", text::sent(name, sent));
             }
-            waiting = report.remaining;
+            if report.waiting.is_some() {
+                waiting = report.remaining;
+            } else {
+                busy = report.remaining;
+            }
         }
         println!();
         if waiting > 0 {
             println!(
                 "Serveur injoignable : {} dès son retour.",
                 text::plural(waiting, "sauvegarde partira", "sauvegardes partiront")
+            );
+        } else if busy > 0 {
+            println!(
+                "{} après la restauration en cours.",
+                text::plural(busy, "sauvegarde partira", "sauvegardes partiront")
             );
         } else if problems == 0 {
             println!("Tout est sauvegardé ✓");
@@ -593,6 +686,200 @@ impl App {
         Ok(ExitCode::SUCCESS)
     }
 
+    async fn restore(&self, query: Option<String>, version: Option<u64>, flags: RestoreFlags) -> CliResult {
+        let (link, client) = self.linked()?;
+        let engine = Engine::new(Arc::clone(&self.state), client);
+        let restorer = Restorer::new(&engine, self.host.clone(), watch::system_probe());
+        let (games, _) = self.scan().await?;
+        match query {
+            Some(query) => self.restore_one(&restorer, &games, &query, version, flags).await,
+            None => restore_everything(&restorer, &link, &games, flags).await,
+        }
+    }
+
+    async fn restore_one(
+        &self,
+        restorer: &Restorer<'_>,
+        games: &[DetectedGame],
+        query: &str,
+        version: Option<u64>,
+        flags: RestoreFlags,
+    ) -> CliResult {
+        let game = match pick_game(games, query) {
+            Ok(game) => game,
+            Err(local) => {
+                let list = restorer_client_games(restorer).await;
+                let wanted = query.trim().to_lowercase();
+                if let Some(server) = list.iter().find(|(key, name)| {
+                    name.to_lowercase() == wanted || query.parse::<GameKey>().is_ok_and(|k| &k == key)
+                }) {
+                    println!(
+                        "« {} » a des sauvegardes sur le serveur, mais ce jeu n'est pas installé sur cet appareil. \
+                         Installez-le, lancez-le une fois, puis relancez la restauration.",
+                        server.1
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Err(local);
+            }
+        };
+        let choice = version.map_or(VersionChoice::Latest, VersionChoice::Seq);
+        let options = RestoreOptions {
+            steam_cloud: flags.steam_cloud,
+        };
+        let plan = match restorer.plan_restore(game, choice, options).await {
+            Ok(plan) => plan,
+            Err(RestoreError::NotOnServer) => {
+                println!("Le serveur n'a encore aucune version de « {} ».", game.name);
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        print_plan(&plan, flags.dry_run);
+        if !plan.is_ready() {
+            println!();
+            println!("Restauration impossible pour l'instant :");
+            for blocker in &plan.blockers {
+                println!("  • {}", text::sentence(&blocker.to_string()));
+            }
+            if plan.blockers.contains(&Blocker::SteamCloud) {
+                println!(
+                    "Pour restaurer quand même : savesync restore {} --steam-cloud",
+                    plan.game
+                );
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+        if !plan.has_changes() {
+            println!("Les fichiers de cet appareil sont déjà ceux de cette version : rien à restaurer.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if flags.dry_run {
+            println!("Simulation : aucun fichier n'a été modifié.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if !flags.yes && !confirm("Restaurer cette version ?") {
+            println!("Restauration annulée : rien n'a changé.");
+            return Ok(ExitCode::FAILURE);
+        }
+        let report = restorer.apply(&plan).await?;
+        if let Some(saved) = &report.saved_first {
+            println!(
+                "Les fichiers d'avant sont gardés sur le serveur : version n° {} « avant restauration ».",
+                saved.seq
+            );
+        }
+        println!(
+            "Restauré ✓ : « {} », version n° {} ({}).",
+            report.game_name,
+            report.version.seq,
+            text::file_counts(report.added, report.replaced, 0)
+        );
+        println!("Pour annuler : savesync undo {}", report.game);
+        Ok(ExitCode::SUCCESS)
+    }
+
+    async fn undo(&self, query: &str) -> CliResult {
+        let copies = restore::safety_copies(&self.state);
+        let wanted = query.trim().to_lowercase();
+        let key = match query.parse::<GameKey>() {
+            Ok(key) => key,
+            Err(_) => {
+                let mut keys: Vec<(GameKey, String)> = copies
+                    .iter()
+                    .filter(|c| c.game_name.to_lowercase() == wanted)
+                    .map(|c| (c.game.clone(), c.game_name.clone()))
+                    .collect();
+                if keys.is_empty() {
+                    keys = copies
+                        .iter()
+                        .filter(|c| c.game_name.to_lowercase().contains(&wanted))
+                        .map(|c| (c.game.clone(), c.game_name.clone()))
+                        .collect();
+                }
+                keys.sort();
+                keys.dedup();
+                match keys.as_slice() {
+                    [(key, _)] => key.clone(),
+                    [] => {
+                        println!("Aucune restauration de « {query} » à annuler sur cet appareil.");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    several => {
+                        return Err(Fail(format!(
+                            "plusieurs jeux correspondent à « {query} » : {}. Précisez le nom.",
+                            several
+                                .iter()
+                                .map(|(key, name)| format!("{name} ({key})"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                }
+            }
+        };
+        let mut probe = watch::system_probe();
+        let report = match restore::undo_last_restore(&self.state, &key, probe.as_mut()).await {
+            Ok(report) => report,
+            Err(RestoreError::NothingToUndo) => {
+                println!("Aucune restauration de « {query} » à annuler sur cet appareil.");
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let what = match report.from.cause {
+            SafetyCause::Restore { version_seq, .. } => {
+                format!("l'état d'avant la restauration de la version n° {version_seq}")
+            }
+            SafetyCause::Undo => "l'état d'avant la dernière annulation".to_owned(),
+        };
+        if report.restored_files == 0 && report.removed_files == 0 {
+            println!("« {} » : {what} est déjà en place, rien à changer.", report.game_name);
+            return Ok(ExitCode::SUCCESS);
+        }
+        let mut done = Vec::new();
+        if report.restored_files > 0 {
+            done.push(text::agreed(report.restored_files, "fichier", "fichiers", "remis"));
+        }
+        if report.removed_files > 0 {
+            done.push(text::agreed(report.removed_files, "fichier", "fichiers", "retiré"));
+        }
+        println!(
+            "Annulé ✓ : « {} » retrouve {what} ({}, copie de sécurité {}).",
+            report.game_name,
+            done.join(", "),
+            text::ago(report.from.created_at_ms)
+        );
+        println!(
+            "L'état d'avant cette annulation est gardé lui aussi : « savesync undo {} » l'annule à son tour.",
+            report.game
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+
+    async fn unlink(&self) -> CliResult {
+        let Some(link) = self.state.server_link()? else {
+            println!("Cet appareil n'est relié à aucun serveur.");
+            return Ok(ExitCode::SUCCESS);
+        };
+        self.tokens.delete(&link.device_id)?;
+        self.state.forget_server()?;
+        println!("Cet appareil n'est plus relié à « {} ».", link.server_name);
+        println!(
+            "Rien n'a été supprimé sur le serveur : vos versions y restent. L'appareil reste affiché dans l'interface \
+             web du serveur, où vous pouvez le retirer."
+        );
+        let queued = self.state.queue_len()?;
+        if queued > 0 {
+            println!(
+                "{} sur cet appareil partira vers le prochain serveur relié.",
+                text::plural(queued, "sauvegarde en attente", "sauvegardes en attente")
+            );
+        }
+        println!("Pour relier un serveur : savesync link");
+        Ok(ExitCode::SUCCESS)
+    }
+
     async fn manifest(&self) -> Option<Manifest> {
         let cache = ManifestCache::new(self.host.cache_dir());
         let fresh = std::fs::metadata(cache.path())
@@ -629,6 +916,204 @@ impl App {
         let (host, steam) = (self.host.clone(), self.steam.clone());
         let games = tokio::task::spawn_blocking(move || scan_with(&host, &steam, manifest.as_ref())).await?;
         Ok((games, used))
+    }
+}
+
+async fn restorer_client_games(restorer: &Restorer<'_>) -> Vec<(GameKey, String)> {
+    match restorer.client().games().await {
+        Ok(list) => list.games.into_iter().map(|g| (g.key, g.name)).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn restore_everything(
+    restorer: &Restorer<'_>,
+    link: &ServerLink,
+    games: &[DetectedGame],
+    flags: RestoreFlags,
+) -> CliResult {
+    let overview = restorer.new_device_overview(games).await?;
+    if overview.games.is_empty() {
+        println!("Le serveur « {} » n'a encore aucune sauvegarde.", link.server_name);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("{}", text::overview_headline(&link.server_name, &overview));
+    print_overview(&overview);
+    let count = overview.restorable();
+    if count == 0 {
+        println!();
+        println!("Rien à restaurer maintenant.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!();
+    if flags.dry_run {
+        println!("Simulation : aucun fichier n'a été modifié.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let question = format!("Tout restaurer ({}) ?", text::plural(count, "jeu", "jeux"));
+    if !flags.yes && !confirm(&question) {
+        println!("Restauration annulée : rien n'a changé.");
+        return Ok(ExitCode::FAILURE);
+    }
+    let report = restorer
+        .restore_all(&overview, |entry, result| match result {
+            Ok(done) => println!(
+                "{} : restauré ✓ (version n° {}, {}).",
+                entry.name,
+                done.version.seq,
+                text::file_counts(done.added, done.replaced, 0)
+            ),
+            Err(error) => println!("{} : échec, {error}", entry.name),
+        })
+        .await;
+    println!();
+    println!("{}.", text::agreed(report.restored.len(), "jeu", "jeux", "restauré"));
+    if !report.failed.is_empty() {
+        println!(
+            "{} : relancez « savesync restore --all » une fois le problème réglé.",
+            text::plural(report.failed.len(), "échec", "échecs")
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_plan(plan: &RestorePlan, all_files: bool) {
+    let version = &plan.version;
+    let mut line = format!(
+        "« {} » : version n° {}, {}",
+        plan.game_name,
+        version.seq,
+        text::ago(version.created_at_ms)
+    );
+    if let Some(device) = &version.device_name {
+        line.push_str(&format!(" ({device})"));
+    }
+    if plan.is_latest() {
+        line.push_str(", la plus récente");
+    } else if version.reason != savesync_core::SnapshotReason::Auto {
+        line.push_str(&format!(", {}", text::reason(version.reason)));
+    }
+    println!("{line}");
+    let (added, replaced, same) = (
+        plan.count(FileAction::Add),
+        plan.count(FileAction::Replace),
+        plan.count(FileAction::Same),
+    );
+    println!("  {}.", text::file_counts(added, replaced, same));
+    let changed: Vec<_> = plan
+        .files
+        .iter()
+        .filter(|f| f.action != FileAction::Same)
+        .filter_map(|f| Some((f.action, f.target.as_ref()?)))
+        .collect();
+    let shown = if all_files { changed.len() } else { 10 };
+    for (action, path) in changed.iter().take(shown) {
+        let mark = if *action == FileAction::Add { "+" } else { "~" };
+        println!("    {mark} {}", path.display());
+    }
+    if changed.len() > shown {
+        println!(
+            "    … et {} (--dry-run les liste tous)",
+            text::plural(changed.len() - shown, "autre", "autres")
+        );
+    }
+    if !plan.kept.is_empty() {
+        println!(
+            "  {} de cet appareil, absent{} de cette version, reste{} en place.",
+            text::plural(plan.kept.len(), "fichier", "fichiers"),
+            if plan.kept.len() > 1 { "s" } else { "" },
+            if plan.kept.len() > 1 { "nt" } else { "" }
+        );
+    }
+    if plan.saves_local_first() {
+        println!(
+            "  Les sauvegardes actuelles de cet appareil ne sont pas encore sur le serveur : elles y seront d'abord \
+             envoyées, comme une version « avant restauration »."
+        );
+    } else if plan.local_saves == LocalSaves::OnServer && replaced > 0 {
+        println!("  Les sauvegardes actuelles de cet appareil sont déjà sur le serveur.");
+    }
+    if !plan.is_latest()
+        && let Some(head) = &plan.server_head
+    {
+        println!("  La version actuelle (n° {}) reste gardée sur le serveur.", head.seq);
+    }
+    if replaced > 0 {
+        println!(
+            "  Les fichiers remplacés sont aussi copiés sur cet appareil pendant 30 jours : « savesync undo {} » les \
+             remet en place.",
+            plan.game
+        );
+    }
+}
+
+fn print_overview(overview: &NewDeviceOverview) {
+    let section = |title: &str, wanted: &dyn Fn(&OverviewStatus) -> bool| {
+        let games: Vec<_> = overview.games.iter().filter(|g| wanted(&g.status)).collect();
+        if games.is_empty() {
+            return;
+        }
+        println!();
+        println!("{title} :");
+        for game in games {
+            let mut notes = vec![format!(
+                "version n° {}, {}",
+                game.version.seq,
+                text::ago(game.version.created_at_ms)
+            )];
+            match &game.status {
+                OverviewStatus::LocalDiffers => {
+                    notes.push("les sauvegardes actuelles de cet appareil seront d'abord envoyées au serveur".into())
+                }
+                OverviewStatus::Ready => {
+                    if let Some(plan) = &game.plan {
+                        notes.push(text::file_counts(
+                            plan.count(FileAction::Add),
+                            plan.count(FileAction::Replace),
+                            0,
+                        ));
+                    }
+                }
+                OverviewStatus::Waiting(blocker @ Blocker::PrefixMissing) => notes.push(blocker.to_string()),
+                OverviewStatus::Blocked(blockers) => {
+                    notes.extend(blockers.iter().map(Blocker::to_string));
+                }
+                OverviewStatus::Unavailable(error) => notes.push(error.clone()),
+                _ => {}
+            }
+            println!("  {:<32} {}", game.name, notes.join(" · "));
+        }
+    };
+    section("Restaurables maintenant", &OverviewStatus::is_restorable);
+    section(
+        "Pas encore installés ici (relancez « savesync restore --all » après leur installation)",
+        &|s| matches!(s, OverviewStatus::Waiting(Blocker::NotInstalled)),
+    );
+    section(
+        "À lancer une première fois sur cet appareil",
+        &|s| matches!(s, OverviewStatus::Waiting(blocker) if *blocker != Blocker::NotInstalled),
+    );
+    section("Suivis par Steam Cloud (exclus)", &|s| {
+        matches!(s, OverviewStatus::SteamCloud)
+    });
+    section("Déjà à jour", &|s| matches!(s, OverviewStatus::UpToDate));
+    section("Impossible pour l'instant", &|s| {
+        matches!(s, OverviewStatus::Blocked(_) | OverviewStatus::Unavailable(_))
+    });
+}
+
+fn confirm(question: &str) -> bool {
+    print!("{question} [o/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => {
+            println!();
+            println!("Aucune réponse : ajoutez --yes pour confirmer sans question.");
+            false
+        }
+        Ok(_) => matches!(line.trim().to_lowercase().as_str(), "o" | "oui" | "y" | "yes"),
     }
 }
 
@@ -707,6 +1192,31 @@ mod tests {
         assert!(parse("versions hades celeste").is_err());
         assert!(parse("push").is_err());
         assert!(parse("status --vite").is_err());
+        assert!(matches!(
+            parse("restore celeste --version 3 --dry-run").unwrap().command,
+            Command::Restore { game: Some(g), version: Some(3), flags }
+                if g == "celeste" && flags.dry_run && !flags.yes && !flags.steam_cloud
+        ));
+        assert!(matches!(
+            parse("restore --all --yes").unwrap().command,
+            Command::Restore { game: None, version: None, flags } if flags.yes
+        ));
+        assert!(matches!(
+            parse("restore portal --steam-cloud -y").unwrap().command,
+            Command::Restore { flags, .. } if flags.steam_cloud && flags.yes
+        ));
+        assert!(parse("restore").is_err());
+        assert!(parse("restore --all --version 2").is_err());
+        assert!(parse("restore celeste --version deux").is_err());
+        assert!(parse("restore --all celeste").is_err());
+        assert!(matches!(
+            parse("undo celeste").unwrap().command,
+            Command::Undo { game } if game == "celeste"
+        ));
+        assert!(parse("undo").is_err());
+        assert!(matches!(parse("unlink").unwrap().command, Command::Unlink));
+        assert!(parse("unlink maintenant").is_err());
+        assert!(parse("backup --all --yes").is_err(), "option réservée à restore");
         assert_eq!(parse("--help").err(), Some(String::new()));
         assert_eq!(parse("").err(), Some(String::new()));
     }

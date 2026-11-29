@@ -120,6 +120,20 @@ impl DetectedGame {
     pub fn folder_labels(&self, limit: usize) -> Vec<String> {
         heuristic::save_folder_labels(self.files.iter().map(|f| &f.logical), limit)
     }
+
+    pub fn environments(&self, host: &Host) -> Vec<Environment> {
+        let sandbox = match host {
+            Host::Linux(dirs) if self.steam_root.is_absolute() => steam::packaging_of(&self.steam_root, &dirs.home).1,
+            _ => None,
+        };
+        game_environments(
+            host,
+            &self.steam_root,
+            sandbox.as_deref(),
+            self.install_dir.as_deref(),
+            self.proton_prefix.as_deref(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,14 +377,31 @@ fn scan_install(
 }
 
 fn environments(ctx: &GameContext<'_>, host: &Host) -> Vec<Environment> {
+    game_environments(
+        host,
+        &ctx.install.root,
+        ctx.install.sandbox_home.as_deref(),
+        ctx.base.as_deref(),
+        ctx.prefix.as_deref(),
+    )
+}
+
+/// Ordre de préférence : prefix Proton, puis environnement natif.
+fn game_environments(
+    host: &Host,
+    steam_root: &Path,
+    sandbox_home: Option<&Path>,
+    base: Option<&Path>,
+    prefix: Option<&Path>,
+) -> Vec<Environment> {
     let mut envs = Vec::new();
     match host {
         Host::Windows(dirs) => envs.push(Environment::windows_native(dirs)),
         Host::Linux(dirs) => {
-            if let Some(prefix) = &ctx.prefix {
+            if let Some(prefix) = prefix {
                 envs.push(Environment::proton(prefix));
             }
-            let dirs = match &ctx.install.sandbox_home {
+            let dirs = match sandbox_home {
                 Some(home) => dirs.sandboxed(home),
                 None => dirs.clone(),
             };
@@ -379,10 +410,14 @@ fn environments(ctx: &GameContext<'_>, host: &Host) -> Vec<Environment> {
     }
     envs.into_iter()
         .map(|env| {
-            let env = env.with_root(RootToken::Root, ctx.install.root.clone());
-            match &ctx.base {
-                Some(base) => env.with_root(RootToken::Base, base.clone()),
-                None => env,
+            let env = if steam_root.is_absolute() {
+                env.with_root(RootToken::Root, steam_root.to_path_buf())
+            } else {
+                env
+            };
+            match base {
+                Some(base) if base.is_absolute() => env.with_root(RootToken::Base, base.to_path_buf()),
+                _ => env,
             }
         })
         .collect()

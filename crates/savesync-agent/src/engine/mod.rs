@@ -10,9 +10,9 @@ use tokio::sync::Mutex;
 
 use crate::client::{ClientError, ServerClient};
 use crate::detect::DetectedGame;
-use crate::state::{KnownHead, LocalState, QueuedVersion, StateError, remove_staging};
+use crate::state::{GameLock, KnownHead, LocalState, QueuedVersion, StateError, remove_staging};
 
-mod prepare;
+pub(crate) mod prepare;
 pub mod watch;
 
 pub use prepare::{Preparation, PrepareOptions};
@@ -52,6 +52,7 @@ pub enum SkipReason {
     NoSaves,
     /// Jamais de version partielle.
     TooManyFiles,
+    Busy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +145,18 @@ impl Engine {
 
     /// Les jeux sous Steam Cloud sont sauvegardés aussi (archive) : seule leur restauration automatique est exclue.
     pub async fn backup(&self, game: &DetectedGame, reason: SnapshotReason) -> Result<BackupOutcome, EngineError> {
+        let Some(lock) = self.state.try_lock_game(&game.key)? else {
+            return Ok(BackupOutcome::Skipped(SkipReason::Busy));
+        };
+        self.backup_locked(game, reason, &lock).await
+    }
+
+    pub(crate) async fn backup_locked(
+        &self,
+        game: &DetectedGame,
+        reason: SnapshotReason,
+        _lock: &GameLock,
+    ) -> Result<BackupOutcome, EngineError> {
         if game.key_collision {
             return Ok(BackupOutcome::Skipped(SkipReason::KeyCollision));
         }
@@ -205,6 +218,9 @@ impl Engine {
             }
         }
         for (key, name) in games {
+            let Some(_lock) = self.state.try_lock_game(&key)? else {
+                continue;
+            };
             loop {
                 match self.flush_one(&key).await? {
                     GameFlush::Nothing => break,
@@ -221,6 +237,19 @@ impl Engine {
         }
         report.remaining = self.state.queue_len()?;
         Ok(report)
+    }
+
+    pub(crate) async fn flush_game_locked(
+        &self,
+        key: &GameKey,
+        _lock: &GameLock,
+    ) -> Result<Option<ClientError>, EngineError> {
+        let _busy = self.busy.lock().await;
+        match self.flush_game(key).await? {
+            GameFlush::Waiting(error) => Ok(Some(error)),
+            GameFlush::Dropped(error) => Err(error),
+            _ => Ok(None),
+        }
     }
 
     async fn flush_game(&self, key: &GameKey) -> Result<GameFlush, EngineError> {
