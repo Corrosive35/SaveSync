@@ -387,7 +387,7 @@ impl Engine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AfterHeadMoved {
     Adopt,
-    /// ADR 0002 : l'autre partie reste une version, la nôtre devient l'actuelle et le jeu passe « À vérifier ».
+    /// L'autre partie reste une version, la nôtre devient l'actuelle et le jeu passe « À vérifier ».
     Conflict,
     GiveUp,
 }
