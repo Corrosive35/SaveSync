@@ -13,6 +13,11 @@ fn key(text: &str) -> GameKey {
     text.parse().unwrap()
 }
 
+fn case_insensitive_fs(dir: &Path) -> bool {
+    std::fs::write(dir.join("CaseProbe"), b"").unwrap();
+    dir.join("caseprobe").exists()
+}
+
 fn linux_options<'a>(tree: &SteamTree, manifest: Option<&'a Manifest>) -> ScanOptions<'a> {
     let mut options = ScanOptions::new(Host::Linux(tree.linux_dirs()));
     options.steam_roots = Some(vec![tree.root.clone()]);
@@ -243,14 +248,21 @@ fn manifest_locations_on_linux_proton_and_native() {
     assert_eq!(logical(witcher), ["<winDocuments>/Ведьмак/saves/1.sav"]);
     assert_eq!(witcher.name, "Ведьмак");
 
-    assert_eq!(
-        logical(game(&report, "steam:7")),
-        [
+    let expected: &[&str] = if case_insensitive_fs(&tree.root) {
+        // NTFS : `globgame` et `GlobGame` sont un seul et même dossier.
+        &[
+            "<home>/Saved Games/GlobGame/a/b/c.sav",
+            "<winAppData>/globgame/slot1.sav",
+            "<winAppData>/globgame/slot2.sav",
+        ]
+    } else {
+        &[
             "<home>/Saved Games/GlobGame/a/b/c.sav",
             "<winAppData>/GlobGame/slot2.sav",
             "<winAppData>/globgame/slot1.sav",
         ]
-    );
+    };
+    assert_eq!(logical(game(&report, "steam:7")), expected);
     assert_eq!(
         logical(game(&report, "steam:8")),
         ["<winDocuments>/My Games/GameFolderX/save.dat"]
