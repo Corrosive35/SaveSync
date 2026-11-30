@@ -6,10 +6,10 @@ Desktop app that **automatically backs up the saves of your PC games**, Steam an
 [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). It keeps their versions and puts everything back
 in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 
-> **Status: in development, no release published yet.** The app and its graphical interface work end to end:
+> **Status: version 0.1.0, first published release, being tried out.** The app and its graphical interface work end to end:
 > finding and linking your server, backing up each game when it closes, browsing its versions, restoring and undoing,
-> and restoring everything on a new device. Installers are built by continuous integration but have not been tried
-> on a real Windows PC or a real Steam Deck yet. The `savesync` command (see [The savesync command](#the-savesync-command))
+> and restoring everything on a new device. It has not been tried on a real Windows PC or a real
+> Steam Deck yet. The `savesync` command (see [The savesync command](#the-savesync-command))
 > does the same from a terminal.
 
 ## The app
@@ -39,11 +39,12 @@ targets and a light or dark theme following the system.
 
 ## Installing the app
 
-Installers are continuous integration artifacts (repository *Actions* tab, "Installeurs" job):
+Download the installer of the latest version from the
+[Releases](https://github.com/Corrosive35/SaveSync/releases):
 
-- **Windows**: `SaveSync-windows`, an NSIS installer that installs for your account only, without administrator
+- **Windows**: `SaveSync_<version>_x64-setup.exe`, an installer that installs for your account only, without administrator
   rights. WebView2, present on up-to-date Windows 10 and 11, is installed when missing.
-- **Linux and SteamOS**: `SaveSync-linux`, an AppImage (make it executable, then run it; on the Steam Deck, in Desktop
+- **Linux and SteamOS**: `SaveSync_<version>_amd64.AppImage`, an AppImage (make it executable, then run it; on the Steam Deck, in Desktop
   mode) and a `.deb` package.
 
 ## What SaveSync detects

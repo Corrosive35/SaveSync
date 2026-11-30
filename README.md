@@ -6,10 +6,10 @@ Application de bureau qui **sauvegarde automatiquement les saves de vos jeux PC*
 propre serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). Elle garde leurs versions et remet
 tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamOS compris.
 
-> **État : en développement, pas encore de version publiée.** L'application avec son interface graphique fonctionne
+> **État : version 0.1.0, première version publiée, à l'essai.** L'application avec son interface graphique fonctionne
 > de bout en bout : trouver et relier votre serveur, sauvegarder chaque jeu à sa fermeture, consulter ses versions,
-> restaurer et annuler, et tout restaurer sur un nouvel appareil. Les installeurs sont construits par l'intégration
-> continue, mais n'ont pas encore été essayés sur un vrai PC Windows ni sur un vrai Steam Deck. La commande `savesync`
+> restaurer et annuler, et tout restaurer sur un nouvel appareil. Elle n'a pas encore été essayée sur un vrai PC
+> Windows ni sur un vrai Steam Deck. La commande `savesync`
 > (voir [La commande savesync](#la-commande-savesync)) fait la même chose depuis un terminal.
 
 ## L'application
@@ -39,11 +39,12 @@ cibles larges et un thème clair ou sombre selon le système.
 
 ## Installer l'application
 
-Les installeurs sont les artefacts de l'intégration continue (onglet *Actions* du dépôt, job « Installeurs ») :
+Téléchargez l'installeur de la dernière version dans les
+[Releases](https://github.com/Corrosive35/SaveSync/releases) :
 
-- **Windows** : `SaveSync-windows`, un installeur NSIS qui s'installe pour votre compte seulement, sans droits
+- **Windows** : `SaveSync_<version>_x64-setup.exe`, un installeur qui s'installe pour votre compte seulement, sans droits
   d'administrateur. WebView2, présent sur Windows 10 et 11 à jour, est installé au besoin.
-- **Linux et SteamOS** : `SaveSync-linux`, une AppImage (rendez-la exécutable, puis lancez-la ; sur le Steam Deck, en
+- **Linux et SteamOS** : `SaveSync_<version>_amd64.AppImage`, une AppImage (rendez-la exécutable, puis lancez-la ; sur le Steam Deck, en
   mode Bureau) et un paquet `.deb`.
 
 ## Ce que SaveSync détecte
