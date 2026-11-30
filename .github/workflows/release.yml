@@ -93,18 +93,19 @@ jobs:
           merge-multiple: true
 
       - name: Création de la release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ls -l dist
           cat > notes.md <<EOF
-          **Windows 10/11** : \`SaveSync_*_x64-setup.exe\` (installation sans droits d'administrateur).
-          **Linux, Steam Deck** : \`SaveSync_*.AppImage\` (ou \`.deb\` pour Debian / Ubuntu).
+          - **Windows 10/11** : \`SaveSync_*_x64-setup.exe\` (installation sans droits d'administrateur).
+          - **Linux, Steam Deck** : \`SaveSync_*.AppImage\` (ou \`.deb\` pour Debian / Ubuntu).
 
           SaveSync a besoin d'un serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server) ${GITHUB_REF_NAME} :
           image Docker \`ghcr.io/corrosive35/savesync-server:${GITHUB_REF_NAME#v}\`.
           EOF
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          mapfile -t files < <(find dist -type f | sort)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "SaveSync $GITHUB_REF_NAME" \
             --notes-file notes.md
