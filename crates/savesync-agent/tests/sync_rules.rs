@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 

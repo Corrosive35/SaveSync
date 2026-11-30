@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use savesync_agent::detect::{
 };
 use savesync_agent::engine::BackupOutcome;
 use savesync_agent::engine::watch::GameProbe;
+#[cfg(unix)]
 use savesync_agent::launch::{self, LaunchRequest, Launcher};
 use savesync_agent::restore::{self, Blocker, RestoreError};
 use savesync_agent::sync::{CheckReport, Checker, Hold, SyncMode, SyncOutcome, Syncer};
