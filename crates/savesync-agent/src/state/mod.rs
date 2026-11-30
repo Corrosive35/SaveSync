@@ -22,6 +22,8 @@ pub use secret::{TokenLocation, TokenStore};
 pub const DB_FILE: &str = "state.sqlite";
 pub const STAGING_DIR: &str = "staging";
 pub const LOCKS_DIR: &str = "locks";
+/// Un processus lancé au même moment hérite un instant du verrou et le garde après sa libération.
+pub const BRIEF_LOCK_WAIT: Duration = Duration::from_secs(1);
 pub const SAFETY_DIR: &str = "safety";
 const SCHEMA_VERSION: i64 = 1;
 const HASH_CACHE_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
@@ -251,6 +253,20 @@ impl LocalState {
 
     pub fn safety_root(&self) -> PathBuf {
         self.dir.join(SAFETY_DIR)
+    }
+
+    /// Comme `try_lock_game`, en réessayant jusqu'à `wait`.
+    pub async fn lock_game_within(&self, game: &GameKey, wait: Duration) -> Result<Option<GameLock>, StateError> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            if let Some(lock) = self.try_lock_game(game)? {
+                return Ok(Some(lock));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Verrou partagé entre processus (sauvegarde, restauration, surveillance) : `None` si un autre le tient.

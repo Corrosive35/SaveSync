@@ -175,6 +175,28 @@ fn a_game_lock_is_exclusive_until_dropped() {
 }
 
 #[test]
+fn a_briefly_held_game_lock_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    let celeste: GameKey = "steam:504230".parse().unwrap();
+    let held = state.try_lock_game(&celeste).unwrap().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let released = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+    let lock = runtime.block_on(state.lock_game_within(&celeste, Duration::from_secs(5)));
+    assert!(lock.unwrap().is_some());
+    released.join().unwrap();
+    let _kept = state.try_lock_game(&celeste).unwrap();
+    let busy = runtime.block_on(state.lock_game_within(&celeste, Duration::from_millis(100)));
+    assert!(busy.unwrap().is_none());
+}
+
+#[test]
 fn forgetting_the_server_keeps_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let state = LocalState::open(dir.path()).unwrap();

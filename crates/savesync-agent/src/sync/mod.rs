@@ -15,7 +15,7 @@ use crate::restore::plan::hash_with_cache;
 use crate::restore::{
     Blocker, PreparedRestore, RestoreError, RestoreOptions, RestorePlan, RestoreReport, Restorer, VersionChoice,
 };
-use crate::state::{KnownHead, LocalState, Retrieval, StateError};
+use crate::state::{BRIEF_LOCK_WAIT, KnownHead, LocalState, Retrieval, StateError};
 
 mod check;
 pub mod decide;
@@ -253,7 +253,7 @@ impl<'a> Syncer<'a> {
         let (Some(head), Some(entries)) = (evaluation.head, evaluation.head_entries) else {
             return Ok(SyncOutcome::UpToDate);
         };
-        let Some(_lock) = self.state().try_lock_game(&game.key)? else {
+        let Some(_lock) = self.state().lock_game_within(&game.key, BRIEF_LOCK_WAIT).await? else {
             return Ok(SyncOutcome::Held(Hold::Busy));
         };
         self.state().set_head(
@@ -281,7 +281,7 @@ impl<'a> Syncer<'a> {
             return Ok(Step::Done(SyncOutcome::Blocked(plan.blockers)));
         }
         if !plan.has_changes() {
-            let Some(_lock) = self.state().try_lock_game(&game.key)? else {
+            let Some(_lock) = self.state().lock_game_within(&game.key, BRIEF_LOCK_WAIT).await? else {
                 return Ok(Step::Done(SyncOutcome::Held(Hold::Busy)));
             };
             self.state().set_head(

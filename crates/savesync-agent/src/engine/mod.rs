@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use crate::client::{ClientError, ServerClient};
 use crate::detect::DetectedGame;
 use crate::retry::RetryBook;
-use crate::state::{GameLock, KnownHead, LocalState, QueuedVersion, StateError, remove_staging};
+use crate::state::{BRIEF_LOCK_WAIT, GameLock, KnownHead, LocalState, QueuedVersion, StateError, remove_staging};
 
 pub(crate) mod prepare;
 pub mod watch;
@@ -162,7 +162,7 @@ impl Engine {
 
     /// Les jeux sous Steam Cloud sont sauvegardés aussi (archive) : seule leur restauration automatique est exclue.
     pub async fn backup(&self, game: &DetectedGame, reason: SnapshotReason) -> Result<BackupOutcome, EngineError> {
-        let Some(lock) = self.state.try_lock_game(&game.key)? else {
+        let Some(lock) = self.state.lock_game_within(&game.key, BRIEF_LOCK_WAIT).await? else {
             return Ok(BackupOutcome::Skipped(SkipReason::Busy));
         };
         self.backup_locked(game, reason, &lock).await
@@ -239,7 +239,7 @@ impl Engine {
             if !self.refusals().is_due(&key, Instant::now()) {
                 continue;
             }
-            let Some(_lock) = self.state.try_lock_game(&key)? else {
+            let Some(_lock) = self.state.lock_game_within(&key, BRIEF_LOCK_WAIT).await? else {
                 continue;
             };
             loop {

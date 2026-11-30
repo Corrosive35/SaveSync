@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use savesync_core::api::{GameSummary, ListSnapshotsQuery, SnapshotSummary};
 use savesync_core::logical_path::{CaseCollision, WindowsIssue};
@@ -16,7 +16,7 @@ use crate::detect::{DetectedGame, Host};
 use crate::engine::prepare::copy_and_hash;
 use crate::engine::watch::GameProbe;
 use crate::engine::{BackupOutcome, Engine, EngineError, SkipReason};
-use crate::state::{GameLock, KnownHead, LocalState, StateError};
+use crate::state::{BRIEF_LOCK_WAIT, GameLock, KnownHead, LocalState, StateError};
 
 mod apply;
 mod files;
@@ -914,16 +914,10 @@ async fn undo_with(
 }
 
 async fn lock_game(state: &LocalState, game: &GameKey, wait: Duration) -> Result<GameLock, RestoreError> {
-    let deadline = Instant::now() + wait;
-    loop {
-        if let Some(lock) = state.try_lock_game(game)? {
-            return Ok(lock);
-        }
-        if Instant::now() >= deadline {
-            return Err(RestoreError::Busy);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    state
+        .lock_game_within(game, wait.max(BRIEF_LOCK_WAIT))
+        .await?
+        .ok_or(RestoreError::Busy)
 }
 
 async fn purge(state: &Arc<LocalState>, retention: Duration) {
