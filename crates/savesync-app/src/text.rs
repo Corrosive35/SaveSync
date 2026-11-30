@@ -10,6 +10,7 @@ pub const STATUS_UNLINKED: &str = "Pas encore relié à un serveur";
 pub const STATUS_SETUP: &str = "Configuration à terminer";
 pub const STATUS_UP_TO_DATE: &str = "Tout est sauvegardé";
 pub const STATUS_BUSY: &str = "Sauvegarde en cours…";
+pub const STATUS_RETRIEVING: &str = "Récupération en cours…";
 pub const STATUS_OFFLINE: &str = "Serveur injoignable";
 pub const STATUS_NEEDS_LINK: &str = "Le serveur ne reconnaît plus cet appareil";
 
@@ -23,6 +24,26 @@ pub const NOTHING_TO_RESTORE: &str = "Affichez d'abord la liste des jeux à rest
 pub const ALREADY_RUNNING: &str = "Une sauvegarde de tous les jeux est déjà en cours.";
 pub const NO_FOLDER: &str = "Aucun dossier de sauvegarde connu pour ce jeu.";
 pub const NOT_A_FOLDER: &str = "Ce dossier n'existe pas sur cet appareil.";
+
+pub const VERSION_GONE: &str = "Cette version n'existe plus sur le serveur.";
+pub const HEAD_MOVED: &str =
+    "Une autre partie vient d'être sauvegardée pour ce jeu : affichez à nouveau la comparaison avant de choisir.";
+pub const KEPT: &str = "Partie gardée : c'est maintenant la version actuelle.";
+pub const KEPT_AND_PUT_BACK: &str = "Partie gardée et remise en place sur cet appareil.";
+pub const KEPT_TO_CHECK: &str = "Partie gardée. Elle contient des fichiers inhabituels pour une sauvegarde : \
+     vérifiez-la dans l'aperçu avant de la restaurer sur cet appareil.";
+pub const KEPT_ELSEWHERE: &str = "Partie gardée : elle sera mise en place sur cet appareil quand le jeu y sera prêt.";
+pub const LABEL_MAX: usize = 80;
+
+/// La nouvelle version actuelle porte le nom de cet appareil : l'étiquette dit d'où vient la partie.
+pub fn kept_label(device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!("Partie de {} gardée", device.chars().take(50).collect::<String>()),
+        None => "Autre partie gardée".into(),
+    }
+}
+pub const LABEL_TOO_LONG: &str = "Étiquette trop longue : 80 caractères au plus.";
+pub const LABEL_INVALID: &str = "Cette étiquette n'est pas acceptée par le serveur.";
 
 pub const REASON_NO_SAVES: &str = "Aucune sauvegarde trouvée";
 pub const REASON_COLLISION: &str = "Deux jeux portent ce nom";
@@ -79,6 +100,21 @@ pub fn notify_saved(game: &str) -> String {
     format!("« {game} » est sauvegardé.")
 }
 
+pub fn notify_retrieved(game: &str, device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!("« {game} » : partie récupérée depuis {device}."),
+        None => format!("« {game} » : partie la plus récente récupérée."),
+    }
+}
+
+pub fn notify_retrieve_failed(game: &str, error: &str) -> String {
+    format!("« {game} » n'a pas pu être récupéré : {error}")
+}
+
+pub fn notify_conflict(game: &str) -> String {
+    format!("Deux parties différentes de « {game} » sont gardées : ouvrez SaveSync pour choisir laquelle garder.")
+}
+
 pub const NOTIFY_NEEDS_LINK: &str =
     "Le serveur ne reconnaît plus cet appareil : ouvrez SaveSync pour le relier à nouveau.";
 
@@ -98,9 +134,15 @@ pub fn contact_error(address: &str, error: &ClientError) -> String {
     }
 }
 
+pub const FORBIDDEN: &str =
+    "Seul l'administrateur du serveur peut faire ce changement, depuis l'interface web du serveur.";
+pub const UNPIN_FORBIDDEN: &str = "Seul l'administrateur du serveur peut retirer une épingle posée par un autre \
+     appareil, depuis l'interface web du serveur.";
+
 pub fn client_error(error: &ClientError) -> String {
     match error {
         ClientError::Unreachable(_) => "Serveur injoignable : réessayez dans un instant.".into(),
+        other if other.is_forbidden() => FORBIDDEN.into(),
         other => sentence(&other.to_string()),
     }
 }
@@ -124,6 +166,14 @@ pub fn blocker(blocker: &Blocker) -> String {
         Blocker::KeyCollision => {
             "Deux jeux de cet appareil portent ce nom : impossible de savoir lequel restaurer.".into()
         }
+        Blocker::UnusualFiles(_) => {
+            "Cette version contient des fichiers inhabituels pour une sauvegarde : elle n'est mise en place qu'après \
+             votre vérification."
+                .into()
+        }
+        Blocker::UnknownLocations => {
+            "Les dossiers de sauvegarde de ce jeu sont à confirmer : restaurez-le vous-même depuis ses versions.".into()
+        }
         other => sentence(&other.to_string()),
     }
 }
@@ -142,6 +192,8 @@ mod tests {
         assert_eq!(waiting(2), "2 jeux seront sauvegardés dès son retour");
         assert_eq!(tooltip("Tout est sauvegardé", None), "SaveSync · Tout est sauvegardé");
         assert_eq!(blocker(&Blocker::GameRunning), "Fermez le jeu avant de restaurer.");
+        assert_eq!(kept_label(Some("PC Salon")), "Partie de PC Salon gardée");
+        assert!(kept_label(Some(&"x".repeat(300))).chars().count() <= LABEL_MAX);
         assert_eq!(
             notify_offline("Hollow Knight"),
             "« Hollow Knight » n'a pas pu être sauvegardé : serveur injoignable, nouvel essai automatique."

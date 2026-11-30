@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use savesync_core::Sha256;
 
 use super::files::{self, TargetState};
-use super::plan::hash_with_cache;
+use super::plan::{RACY_WINDOW, hash_with_cache};
 use super::safety::{self, Header, Pending, Record, SafetyCause, SavedFile, Touched};
 use super::{Blocker, RestoreError, UndoReport};
-use crate::engine::prepare::copy_and_hash;
+use crate::engine::prepare::{copy_and_hash, is_racy};
 use crate::state::LocalState;
 
 #[derive(Debug)]
@@ -157,15 +157,18 @@ pub(crate) fn put_back(safety_dir: &Path, saved: &SavedFile) -> io::Result<()> {
     result
 }
 
-pub(crate) fn remember_hashes(state: &LocalState, files: &[(PathBuf, Sha256)]) -> Result<(), RestoreError> {
-    for (path, sha256) in files {
+/// Une date récente peut être celle d'une écriture du jeu après la nôtre : l'empreinte ne serait plus la bonne.
+pub(crate) fn remember_hashes(state: &LocalState, files: &[(PathBuf, Sha256, u64)]) -> Result<(), RestoreError> {
+    for (path, sha256, size) in files {
         let Ok(metadata) = fs::metadata(path) else {
             continue;
         };
         let modified = metadata
             .modified()
             .map_err(io_error(format!("date de {}", path.display())))?;
-        state.store_hash(path, metadata.len(), modified, sha256)?;
+        if metadata.len() == *size && !is_racy(modified, RACY_WINDOW) {
+            state.store_hash(path, metadata.len(), modified, sha256)?;
+        }
     }
     Ok(())
 }
@@ -247,7 +250,11 @@ pub(crate) fn undo(state: &LocalState, dir: &Path, record: Record, hook: Hook<'_
     }
     let _ = pending.finish();
     files::remove_dirs(&record.created_dirs);
-    let written: Vec<(PathBuf, Sha256)> = staged.writes.iter().map(|w| (w.target.clone(), w.sha256)).collect();
+    let written: Vec<(PathBuf, Sha256, u64)> = staged
+        .writes
+        .iter()
+        .map(|w| (w.target.clone(), w.sha256, w.size))
+        .collect();
     remember_hashes(state, &written)?;
     report.restored_files = staged.writes.len();
     report.removed_files = staged.removes.len();

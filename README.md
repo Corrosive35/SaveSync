@@ -11,6 +11,9 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
 > restaurer et annuler, et tout restaurer sur un nouvel appareil. Elle n'a pas encore été essayée sur un vrai PC
 > Windows ni sur un vrai Steam Deck. La commande `savesync`
 > (voir [La commande savesync](#la-commande-savesync)) fait la même chose depuis un terminal.
+>
+> La branche principale prépare la V1 : **récupération automatique entre appareils** (PC ↔ Steam Deck), décrite
+> ci-dessous. Elle n'est pas dans la v0.1.0 et n'a pas encore été essayée sur un vrai Deck.
 
 ## L'application
 
@@ -25,14 +28,45 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   injoignable, jeu à vérifier) et la liste des jeux. Les jeux sans sauvegarde trouvée sont repliés à part.
 - **Fiche d'un jeu** : ses versions jour par jour (appareil, actuelle, gardée lors d'un conflit, avant restauration),
   **Sauvegarder maintenant**, **Restaurer** avec un aperçu des fichiers ajoutés et remplacés, puis **Annuler**.
-  La section « Avancé » ouvre le dossier des sauvegardes et liste les emplacements des fichiers.
+  Chaque version peut recevoir une **étiquette** (« avant le boss final ») et être **épinglée** : une version
+  épinglée n'est jamais supprimée automatiquement. La section « Avancé » ouvre le dossier des sauvegardes et liste
+  les emplacements des fichiers.
+- **Récupération automatique** : quand un autre appareil a sauvegardé une partie plus récente, SaveSync la met en
+  place sur celui-ci, jeu fermé, si vous n'y avez pas joué entre-temps (« Récupéré depuis Steam Deck · il y a
+  2 min »). Le serveur est interrogé toutes les 2 min (une réponse vide la plupart du temps), au démarrage et dès son
+  retour. Un jeu tout juste installé, sans sauvegarde sur cet appareil, retrouve sa partie avant son premier
+  lancement, et un jeu réinstallé dont les saves sont parties avec lui les retrouve ; un jeu Windows lancé avec Proton
+  doit d'abord avoir été lancé une fois. Seules des saves, dans les dossiers de sauvegarde connus du jeu, sont mises
+  en place sans vous : une version qui contient un programme, un raccourci ou un fichier ailleurs attend que vous la
+  vérifiiez dans l'aperçu de restauration. Les fichiers remplacés sont toujours copiés avant (30 jours, bouton
+  **Annuler**). Les jeux suivis par Steam Cloud ne sont jamais récupérés ainsi : Steam s'en charge.
+- **Deux parties différentes** : si vous avez joué sur deux appareils sans que le second ait reçu la partie du
+  premier (hors ligne, par exemple), les deux parties sont gardées sur le serveur, aucun fichier n'est remplacé et le
+  jeu passe « ⚠ À vérifier ». Toucher le badge ouvre la comparaison : appareil, heure, taille et nombre de fichiers
+  de chaque partie, et **Garder celle-ci**. L'autre partie reste dans les versions ; rien n'est supprimé.
 - **Au quotidien** : rien à faire. Chaque jeu est sauvegardé 10 s après sa fermeture, tous les jeux sont vérifiés
   toutes les 30 min, et les sauvegardes en attente partent dès le retour du serveur. Fermer la fenêtre range l'app
   dans la zone de notification ; son icône indique l'état (à jour, sauvegarde en cours, à vérifier, serveur
   injoignable) et son menu propose « Ouvrir SaveSync », « Sauvegarder maintenant » et « Quitter ».
 - **Réglages** : serveur (changer de serveur délie l'appareil, rien n'est supprimé sur le serveur), nom de l'appareil,
-  démarrage avec l'ordinateur (activé par défaut, l'app démarre alors cachée), notifications (problèmes seulement par
-  défaut, toutes ou aucune) et thème. « Avancé » : dossier de Steam, dossier des données de l'app, version.
+  démarrage avec l'ordinateur (activé par défaut, l'app démarre alors cachée), « Récupérer automatiquement les
+  sauvegardes de vos autres appareils » (activé par défaut), notifications (problèmes seulement par défaut, toutes ou
+  aucune ; une récupération réussie n'est annoncée qu'en mode « Toutes ») et thème. « Avancé » : dossier de Steam,
+  option de lancement Steam, dossier des données de l'app, version.
+
+### Récupérer juste avant de jouer (option de lancement Steam)
+
+Pour qu'un jeu Steam retrouve la dernière partie même si SaveSync était fermé, ajoutez SaveSync à ses options de
+lancement : dans Steam, **Propriétés du jeu › Options de lancement**, collez la ligne affichée dans les réglages de
+SaveSync (« Avancé »), par exemple :
+
+```
+"/home/deck/Applications/SaveSync.AppImage" run -- %command%
+```
+
+Au lancement, SaveSync récupère la partie si besoin, lance le jeu, attend sa fin puis le sauvegarde. Il n'empêche
+jamais le jeu de démarrer : si le serveur ne répond pas dans les 15 s, le jeu démarre quand même. Ce qui s'est passé
+est noté dans `launch.log`, dans le dossier des données de l'app. Le code de sortie du jeu est rendu à Steam.
 
 L'interface est en français, utilisable au clavier et à la manette du Steam Deck (flèches, Entrée, Échap), avec des
 cibles larges et un thème clair ou sombre selon le système.
@@ -101,7 +135,7 @@ projets/
 
 | Crate | Rôle |
 |---|---|
-| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties), `restore` (restauration, copies de sécurité, annulation) |
+| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties), `restore` (restauration, copies de sécurité, annulation), `sync` (récupération depuis les autres appareils, deux parties différentes), `launch` (option de lancement Steam) |
 | `crates/savesync-cli` | Commande `savesync` : sauvegarde et restauration depuis un terminal |
 | `crates/savesync-app` | Application Tauri 2 (binaire `SaveSync`) : agent en arrière-plan, icône de notification, commandes appelées par l'interface |
 | `ui/` | Interface en Svelte 5, Vite et TypeScript, construite dans `ui/dist` |
@@ -147,7 +181,9 @@ cargo run -p savesync-cli -- find
 | `savesync status` | État du serveur, sauvegardes en attente, jeux détectés |
 | `savesync backup --all` ou `savesync backup <jeu>` | Sauvegarde maintenant tous les jeux, ou un seul (nom ou identifiant, par exemple `steam:504230`) |
 | `savesync versions <jeu>` | Versions du jeu gardées sur le serveur |
-| `savesync watch` | Reste au premier plan : chaque jeu Steam est sauvegardé 10 s après sa fermeture, tous les jeux sont vérifiés toutes les 30 min, et les sauvegardes en attente partent dès le retour du serveur (Ctrl+C pour arrêter) |
+| `savesync watch` | Reste au premier plan : chaque jeu Steam est sauvegardé 10 s après sa fermeture, tous les jeux sont vérifiés toutes les 30 min, les sauvegardes en attente partent dès le retour du serveur, et les parties plus récentes de vos autres appareils sont récupérées, jeu fermé (Ctrl+C pour arrêter) |
+| `savesync sync --all` ou `savesync sync <jeu>` | Récupère les parties plus récentes de vos autres appareils et envoie celles de cet appareil ; deux parties différentes sont toutes deux gardées |
+| `savesync run [jeu] -- <commande>` | Récupère le jeu si besoin, lance la commande, attend sa fin, puis sauvegarde. En option de lancement Steam : `savesync run -- %command%` |
 | `savesync restore <jeu> [--version n°]` | Restaure la dernière version du jeu, ou la version indiquée (numéro affiché par `savesync versions`). Un aperçu indique les fichiers ajoutés et remplacés, puis une confirmation est demandée |
 | `savesync restore --all` | Nouvel appareil : restaure la dernière version de chaque jeu installé ici. Les jeux pas encore installés, ou jamais lancés sur cet appareil, attendent : relancez la commande après leur installation |
 | `savesync undo <jeu>` | Annule la dernière restauration du jeu : ses fichiers d'avant sont remis en place. L'annulation peut elle-même être annulée |

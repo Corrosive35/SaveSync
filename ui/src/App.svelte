@@ -4,6 +4,7 @@
   import Dashboard from './components/Dashboard.svelte';
   import FirstRun from './components/FirstRun.svelte';
   import GamePage from './components/GamePage.svelte';
+  import Review from './components/Review.svelte';
   import Settings from './components/Settings.svelte';
   import Setup from './components/Setup.svelte';
   import Toast from './components/Toast.svelte';
@@ -18,6 +19,7 @@
     | { name: 'first-run' }
     | { name: 'dashboard' }
     | { name: 'game'; key: string }
+    | { name: 'review'; key: string; from: Route }
     | { name: 'settings'; from: Route };
 
   let status = $state<StatusView | null>(null);
@@ -37,7 +39,7 @@
 
   function back() {
     if (route.name === 'game') go({ name: 'dashboard' });
-    else if (route.name === 'settings') go(route.from);
+    else if (route.name === 'settings' || route.name === 'review') go(route.from);
   }
 
   async function relink() {
@@ -81,12 +83,19 @@
   <Dashboard
     {status}
     onOpenGame={(key) => go({ name: 'game', key })}
+    onOpenReview={(key) => go({ name: 'review', key, from: { name: 'dashboard' } })}
     onSettings={() => go({ name: 'settings', from: { name: 'dashboard' } })}
     onRelink={relink}
   />
 {:else if route.name === 'game'}
-  {#key route.key}
-    <GamePage key={route.key} onBack={back} />
+  {@const game = route}
+  {#key game.key}
+    <GamePage key={game.key} onBack={back} onReview={() => go({ name: 'review', key: game.key, from: game })} />
+  {/key}
+{:else if route.name === 'review'}
+  {@const review = route}
+  {#key review.key}
+    <Review key={review.key} onBack={back} onDone={() => go({ name: 'game', key: review.key })} />
   {/key}
 {:else if route.name === 'settings'}
   <Settings onBack={back} onUnlinked={() => go({ name: 'setup' })} />

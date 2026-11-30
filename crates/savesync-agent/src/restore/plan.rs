@@ -8,12 +8,15 @@ use savesync_core::snapshot::Entry;
 use savesync_core::{LogicalPath, RootToken, Sha256, UnixMillis};
 
 use super::files::{self, TargetState};
-use super::{Blocker, FileAction, LocalSaves, PlannedFile, RestoreError, RestoreOptions, RestorePlan};
+use super::{
+    Blocker, FileAction, LocalSaves, PlannedFile, PlannedRemoval, RestoreError, RestoreOptions, RestorePlan,
+    UnusualFile, UnusualReason, is_program_name,
+};
 use crate::detect::{DetectedGame, EnvKind, Environment, Host};
 use crate::engine::prepare::{is_racy, same_content};
 use crate::state::LocalState;
 
-const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub(crate) struct PlanInput {
     pub game: DetectedGame,
@@ -122,17 +125,81 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
     }
 
     let version_paths: BTreeSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-    let kept = game
-        .files
-        .iter()
-        .filter(|f| !version_paths.contains(f.logical.as_str()) && f.path.is_file())
-        .map(|f| f.path.clone())
-        .collect();
-    let local_saves = local_saves(
+    let (local_saves, local) = local_saves(
         &game,
         &mut hashes,
         [Some(&entries), head_entries.as_ref(), known_head.as_ref()],
     )?;
+    let mut removals = Vec::new();
+    let base = known_head.as_deref().unwrap_or_default();
+    if options.retrieval {
+        let mut changed = !(local.is_empty() || same_content(base, &local)) || !state.queued_for(&game.key)?.is_empty();
+        // Le scan peut manquer des fichiers : un fichier remplacé doit avoir un contenu que le serveur garde déjà.
+        let in_base: BTreeSet<Sha256> = base.iter().map(|e| e.sha256).collect();
+        for file in planned.iter().filter(|f| f.action == FileAction::Replace) {
+            if changed {
+                break;
+            }
+            if let Some(target) = &file.target {
+                changed = hashes.get(target)?.is_none_or(|hash| !in_base.contains(&hash));
+            }
+        }
+        if changed {
+            blockers.push(Blocker::LocalChanged);
+        }
+    }
+    if options.retrieval || options.prune {
+        for entry in base.iter().filter(|e| !version_paths.contains(e.path.as_str())) {
+            let Some((env, target)) = resolve(&envs, &entry.path) else {
+                continue;
+            };
+            // Même fichier sous une autre casse (Windows, exFAT) : la version vient de le remplacer.
+            let folded = target.to_string_lossy().to_lowercase();
+            if planned.iter().any(|f| {
+                f.existing.is_some()
+                    && f.target
+                        .as_ref()
+                        .is_some_and(|t| t.to_string_lossy().to_lowercase() == folded)
+            }) {
+                continue;
+            }
+            let jail = env
+                .jail()
+                .filter(|jail| target.starts_with(jail))
+                .map(Path::to_path_buf);
+            match files::inspect_target(&target, jail.as_deref()) {
+                Ok(TargetState::Absent) => {}
+                Ok(existing @ TargetState::File { .. }) => {
+                    if hashes.get(&target)? == Some(entry.sha256) {
+                        removals.push(PlannedRemoval {
+                            entry: entry.clone(),
+                            target,
+                            existing,
+                            jail,
+                        });
+                    } else if options.retrieval && !blockers.contains(&Blocker::LocalChanged) {
+                        blockers.push(Blocker::LocalChanged);
+                    }
+                }
+                Err(blocker) => blockers.push(blocker),
+            }
+        }
+    }
+    let kept = game
+        .files
+        .iter()
+        .filter(|f| !version_paths.contains(f.logical.as_str()) && f.path.is_file())
+        .filter(|f| !removals.iter().any(|r| r.target == f.path))
+        .map(|f| f.path.clone())
+        .collect();
+    let unusual = unusual_files(&game, &planned, &removals);
+    if options.retrieval || options.guarded {
+        if game.save_locations.is_empty() {
+            blockers.push(Blocker::UnknownLocations);
+        } else if !unusual.is_empty() {
+            blockers.push(Blocker::UnusualFiles(unusual.len()));
+        }
+    }
 
     Ok(RestorePlan {
         game: game.key.clone(),
@@ -140,6 +207,8 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         version,
         server_head,
         files: planned,
+        removals,
+        unusual,
         kept,
         local_saves,
         blockers,
@@ -148,6 +217,41 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         head_entries,
         entries,
     })
+}
+
+/// Sans dossiers connus (jeu trouvé par déduction), seuls les programmes sont signalés : tout le reste serait suspect.
+fn unusual_files(game: &DetectedGame, planned: &[PlannedFile], removals: &[PlannedRemoval]) -> Vec<UnusualFile> {
+    let known = !game.save_locations.is_empty();
+    planned
+        .iter()
+        .filter_map(|f| Some((&f.entry.path, f.target.as_ref()?)))
+        .chain(removals.iter().map(|r| (&r.entry.path, &r.target)))
+        .filter_map(|(path, target)| {
+            let reason = if is_program_name(path.file_name()) || executable_bit(target) {
+                UnusualReason::Program
+            } else if known && !game.save_locations.iter().any(|l| l.contains(target)) {
+                UnusualReason::OutsideSaves
+            } else {
+                return None;
+            };
+            Some(UnusualFile {
+                path: path.clone(),
+                target: target.clone(),
+                reason,
+            })
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn executable_bit(target: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable_bit(_: &Path) -> bool {
+    false
 }
 
 fn resolve<'e>(envs: &'e [Environment], path: &LogicalPath) -> Option<(&'e Environment, PathBuf)> {
@@ -174,7 +278,7 @@ fn local_saves(
     game: &DetectedGame,
     hashes: &mut Hashes<'_>,
     known: [Option<&Vec<Entry>>; 3],
-) -> Result<LocalSaves, RestoreError> {
+) -> Result<(LocalSaves, Vec<Entry>), RestoreError> {
     let mut local = Vec::new();
     for file in &game.files {
         let Ok(metadata) = fs::metadata(&file.path) else {
@@ -194,14 +298,15 @@ fn local_saves(
         });
     }
     if local.is_empty() {
-        return Ok(LocalSaves::None);
+        return Ok((LocalSaves::None, local));
     }
     let on_server = known.into_iter().flatten().any(|entries| same_content(entries, &local));
-    Ok(if on_server {
+    let saves = if on_server {
         LocalSaves::OnServer
     } else {
         LocalSaves::NotOnServer
-    })
+    };
+    Ok((saves, local))
 }
 
 struct Hashes<'s> {

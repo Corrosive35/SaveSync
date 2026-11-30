@@ -88,6 +88,64 @@ pub struct SaveFile {
     pub env: EnvKind,
 }
 
+/// Dossier connu des saves d'un jeu sur cet appareil : racine résolue ici, puis motif à suivre (`*`, `**`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveLocation {
+    pub root: PathBuf,
+    pub pattern: Vec<String>,
+    pub case_insensitive: bool,
+}
+
+impl SaveLocation {
+    pub fn dir(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            pattern: Vec::new(),
+            case_insensitive: false,
+        }
+    }
+
+    /// Le motif peut désigner un dossier : tout ce qu'il contient en fait partie.
+    pub fn contains(&self, path: &Path) -> bool {
+        let mut rest = path.components();
+        for root in self.root.components() {
+            let Some(part) = rest.next() else {
+                return false;
+            };
+            if !same_name(root.as_os_str(), part.as_os_str(), self.case_insensitive) {
+                return false;
+            }
+        }
+        let mut names = Vec::new();
+        for part in rest {
+            match part {
+                std::path::Component::Normal(name) => match name.to_str() {
+                    Some(name) => names.push(name),
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+        pattern_prefix(&self.pattern, &names, self.case_insensitive)
+    }
+}
+
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr, case_insensitive: bool) -> bool {
+    a == b || case_insensitive && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+fn pattern_prefix(pattern: &[String], names: &[&str], case_insensitive: bool) -> bool {
+    match pattern.split_first() {
+        None => true,
+        Some((first, rest)) if first == "**" => {
+            (0..=names.len()).any(|skip| pattern_prefix(rest, &names[skip..], case_insensitive))
+        }
+        Some((first, rest)) => names.split_first().is_some_and(|(name, more)| {
+            glob::component_matches(first, name, case_insensitive) && pattern_prefix(rest, more, case_insensitive)
+        }),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedGame {
     pub key: GameKey,
@@ -103,6 +161,8 @@ pub struct DetectedGame {
     pub registry_ignored: bool,
     pub confidence: Confidence,
     pub files: Vec<SaveFile>,
+    /// Vide pour un jeu trouvé par déduction : aucune écriture automatique ne le vise.
+    pub save_locations: Vec<SaveLocation>,
     pub truncated: bool,
     pub key_collision: bool,
     pub suggested_key: Option<GameKey>,
@@ -195,6 +255,51 @@ impl ScanReport {
     pub fn game(&self, key: &GameKey) -> Option<&DetectedGame> {
         self.games.iter().find(|g| &g.key == key)
     }
+}
+
+/// Change quand un jeu est installé ou retiré, ou qu'un prefix Proton apparaît : bien moins cher qu'un scan.
+pub fn install_fingerprint(host: &Host, steam_roots: Option<&[PathBuf]>) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let home = host.home();
+    let candidates = steam_roots.map_or_else(|| steam::default_roots(home), <[PathBuf]>::to_vec);
+    let installs = steam::find_installs(&candidates, home, &mut Vec::new());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    for install in &installs {
+        install.root.hash(&mut hasher);
+        for library in &install.libraries {
+            let apps = library.join("steamapps");
+            for name in names(&apps).iter().filter(|n| n.starts_with("appmanifest_")) {
+                name.hash(&mut hasher);
+            }
+            let compat = apps.join("compatdata");
+            for name in names(&compat) {
+                (steam::prefix_ready(&compat.join(&name)), name).hash(&mut hasher);
+            }
+        }
+        for user in &install.users {
+            let shortcuts = install
+                .root
+                .join("userdata")
+                .join(user.account_id.to_string())
+                .join("config")
+                .join("shortcuts.vdf");
+            if let Ok(metadata) = std::fs::metadata(&shortcuts) {
+                (metadata.len(), metadata.modified().ok()).hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 pub fn scan(options: &ScanOptions<'_>) -> ScanReport {
@@ -491,11 +596,13 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
     let remaining = |set: &FileSet| limit.saturating_sub(set.files.len());
 
     let mut applicable_rules = 0;
+    let mut save_locations = Vec::new();
     for game in &ctx.candidates {
         for env in &envs {
             let mut collector = Collector::new(remaining(&set));
             for rule in game.rules(env.kind().manifest_os(), ctx.store, options.include_config) {
                 applicable_rules += 1;
+                save_locations.extend(rule_location(&rule.path, env, &ctx));
                 for path in expand_rule(&rule.path, env, &ctx, &mut collector) {
                     glob::collect_files(&path, &|_, _| true, &mut collector);
                 }
@@ -517,6 +624,20 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
     }
 
     let mut remote_used = false;
+    if ctx.steam_remote
+        && let Some(appid) = ctx.steam_appid
+    {
+        save_locations.extend(ctx.install.users.iter().map(|user| {
+            SaveLocation::dir(
+                ctx.install
+                    .root
+                    .join("userdata")
+                    .join(user.account_id.to_string())
+                    .join(appid.to_string())
+                    .join("remote"),
+            )
+        }));
+    }
     if ctx.steam_remote
         && let (Some(appid), Some(env)) = (ctx.steam_appid, envs.first())
     {
@@ -561,10 +682,33 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
         registry_ignored: ctx.candidates.iter().any(|g| g.has_registry),
         confidence,
         files: set.files.into_values().collect(),
+        save_locations,
         truncated: set.truncated,
         key_collision: false,
         suggested_key: None,
     }
+}
+
+/// Comme `expand_rule`, sans lire le disque : sur un appareil neuf, le dossier n'existe pas encore.
+fn rule_location(rule: &str, env: &Environment, ctx: &GameContext<'_>) -> Option<SaveLocation> {
+    let text = rule.replace('\\', "/");
+    let (token, after) = text.strip_prefix('<')?.split_once('>')?;
+    let root = RootToken::from_name(token).ok()?;
+    if !(after.is_empty() || after.starts_with('/')) {
+        return None;
+    }
+    let mut pattern = Vec::new();
+    for part in after.split('/').filter(|p| !p.is_empty()) {
+        if part.trim_end_matches(['.', ' ']).is_empty() {
+            return None;
+        }
+        pattern.push(substitute(part, env, ctx)?);
+    }
+    Some(SaveLocation {
+        root: env.root_dir(&root)?.to_path_buf(),
+        pattern,
+        case_insensitive: env.kind().case_insensitive(),
+    })
 }
 
 fn expand_rule(rule: &str, env: &Environment, ctx: &GameContext<'_>, collector: &mut Collector) -> Vec<PathBuf> {

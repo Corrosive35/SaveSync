@@ -12,7 +12,10 @@
     | 'clock'
     | 'undo'
     | 'link'
-    | 'search';
+    | 'search'
+    | 'pin'
+    | 'more'
+    | 'device';
 
   let { name, size = 20 }: { name: Name; size?: number } = $props();
 </script>
@@ -70,5 +73,15 @@
   {:else if name === 'search'}
     <circle cx="11" cy="11" r="7" />
     <path d="M20 20l-3.5-3.5" />
+  {:else if name === 'pin'}
+    <path d="M9 4h6l-1 6 3 3H7l3-3z" />
+    <path d="M12 13v7" />
+  {:else if name === 'more'}
+    <circle cx="5.5" cy="12" r="1.2" fill="currentColor" />
+    <circle cx="12" cy="12" r="1.2" fill="currentColor" />
+    <circle cx="18.5" cy="12" r="1.2" fill="currentColor" />
+  {:else if name === 'device'}
+    <rect x="3" y="5" width="18" height="12" rx="2" />
+    <path d="M8 20h8" />
   {/if}
 </svg>

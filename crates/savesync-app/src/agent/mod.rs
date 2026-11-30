@@ -6,14 +6,17 @@ use std::time::{Duration, Instant};
 
 use savesync_agent::client::manifest::HttpManifestFetcher;
 use savesync_agent::client::{ClientError, DiscoveredServer, Probe, ServerClient};
-use savesync_agent::detect::{DetectedGame, Host, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, scan};
-use savesync_agent::engine::watch::{self, GameProbe, WatchConfig, WatchEvent};
-use savesync_agent::engine::{BackupOutcome, Engine, FlushReport};
-use savesync_agent::restore::{NewDeviceOverview, RestorePlan};
+use savesync_agent::detect::{
+    DetectedGame, Host, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, install_fingerprint, scan,
+};
+use savesync_agent::engine::watch::{self, GameProbe, SyncSetup, Watch, WatchConfig, WatchEvent};
+use savesync_agent::engine::{BackupOutcome, Engine, FlushReport, SentVersion};
+use savesync_agent::restore::{Blocker, NewDeviceOverview, RestoreError, RestorePlan};
 use savesync_agent::state::{LocalState, ServerLink, TokenStore};
+use savesync_agent::sync::{CheckReport, SyncOutcome};
 use savesync_core::api::GameSummary;
 use savesync_core::pairing::DeviceToken;
-use savesync_core::{GameKey, UnixMillis};
+use savesync_core::{GameKey, SnapshotId, SnapshotReason, UnixMillis};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -73,9 +76,11 @@ struct Inner {
     reachable: Option<bool>,
     needs_user: Option<String>,
     busy: BTreeMap<GameKey, String>,
+    retrieving: BTreeMap<GameKey, String>,
     stopped: BTreeMap<u32, Instant>,
     restoring: Option<String>,
     errors: BTreeMap<GameKey, String>,
+    manual_waiting: BTreeMap<GameKey, SnapshotId>,
     notified_offline: BTreeSet<GameKey>,
     notified_error: BTreeSet<GameKey>,
     plans: HashMap<u64, RestorePlan>,
@@ -242,14 +247,24 @@ impl Agent {
         let agent = Arc::clone(self);
         let scanner = Arc::clone(self);
         let scan: watch::Scan = Arc::new(move || scanner.scan_now());
-        let probe = (self.probe)();
-        let config = self.watch_config.clone();
+        let printer = Arc::clone(self);
+        let fingerprint: watch::Fingerprint = Arc::new(move || printer.install_fingerprint());
+        let setup = Watch {
+            probe: (self.probe)(),
+            scan,
+            config: self.watch_config.clone(),
+            sync: Some(SyncSetup {
+                host: self.host.clone(),
+                probe: self.probe,
+                fingerprint,
+            }),
+        };
         let handle = self.rt.spawn(async move {
             agent.ensure_manifest().await;
             let stop = async move {
                 let _ = stopped.await;
             };
-            watch::run(&engine, probe, scan, config, |event| agent.on_watch_event(event), stop).await;
+            watch::run(&engine, setup, |event| agent.on_watch_event(event), stop).await;
         });
         if let Some((previous, _)) = self.lock().watch.replace((stop, handle)) {
             let _ = previous.send(());
@@ -309,6 +324,11 @@ impl Agent {
         self.steam_env
             .clone()
             .or_else(|| settings::get::<Option<PathBuf>>(&self.state, settings::STEAM_DIR).filter(|p| p.is_absolute()))
+    }
+
+    fn install_fingerprint(&self) -> u64 {
+        let root = self.steam_override().map(|root| vec![root]);
+        install_fingerprint(&self.host, root.as_deref())
     }
 
     pub fn steam_roots(&self) -> Vec<PathBuf> {
@@ -401,6 +421,7 @@ impl Agent {
         let result = engine.client().games().await;
         match result {
             Ok(list) => {
+                self.forget_resolved_reviews(&list.games);
                 let mut inner = self.lock();
                 inner.server = Some((list.games, Instant::now()));
                 inner.server_stale = false;
@@ -476,6 +497,7 @@ impl Agent {
         busy.extend(inner.restoring.clone());
         busy.sort();
         busy.dedup();
+        let retrieving: Vec<String> = inner.retrieving.values().cloned().collect();
         let last_backup_ms = last_backup.or_else(|| {
             server
                 .iter()
@@ -489,6 +511,7 @@ impl Agent {
             reachable: inner.reachable,
             needs_user: inner.needs_user.clone(),
             busy,
+            retrieving,
             queued_games,
             review,
             problems: inner.errors.len(),
@@ -541,6 +564,14 @@ impl Agent {
                 self.record_backup(&game, &name, result, Origin::Auto);
             }
             WatchEvent::Flushed(report) => self.record_flush(&report),
+            WatchEvent::Retrieving { game, name } => {
+                self.lock().retrieving.insert(game, name);
+            }
+            WatchEvent::Checked(report) => {
+                if !self.record_check(report) {
+                    return;
+                }
+            }
             WatchEvent::ProbeFailed(error) => eprintln!("Surveillance des parties impossible : {error}"),
             WatchEvent::ScanFailed(error) => eprintln!("Recherche des jeux impossible : {error}"),
         }
@@ -556,7 +587,10 @@ impl Agent {
         origin: Origin,
     ) {
         match result {
-            Ok(BackupOutcome::Sent(_)) => self.record_sent(game, name, origin),
+            Ok(BackupOutcome::Sent(sent)) => {
+                self.record_sent(game, name, origin);
+                self.record_conflict(game, name, &sent);
+            }
             Ok(BackupOutcome::UpToDate) => {
                 let mut inner = self.lock();
                 inner.errors.remove(game);
@@ -611,12 +645,112 @@ impl Agent {
         }
     }
 
+    /// Seul cas où le choix revient à l'utilisateur : sa partie vient d'être gardée à côté d'une autre.
+    fn record_conflict(&self, game: &GameKey, name: &str, sent: &SentVersion) {
+        if !(sent.needs_review && sent.snapshot.reason == SnapshotReason::Conflict) {
+            return;
+        }
+        self.lock().server_stale = true;
+        let mut notified: BTreeSet<String> = settings::get(&self.state, settings::REVIEW_NOTIFIED);
+        if notified.insert(game.to_string()) {
+            let _ = settings::set(&self.state, settings::REVIEW_NOTIFIED, &notified);
+            self.notify(Notice::Problem, text::notify_conflict(name));
+        }
+    }
+
+    fn forget_resolved_reviews(&self, list: &[GameSummary]) {
+        let notified: BTreeSet<String> = settings::get(&self.state, settings::REVIEW_NOTIFIED);
+        let still: BTreeSet<String> = notified
+            .iter()
+            .filter(|key| list.iter().any(|g| g.needs_review && &g.key.to_string() == *key))
+            .cloned()
+            .collect();
+        if still != notified {
+            let _ = settings::set(&self.state, settings::REVIEW_NOTIFIED, &still);
+        }
+    }
+
+    pub(crate) fn manual_waiting(&self, game: &GameKey) -> Option<SnapshotId> {
+        self.lock().manual_waiting.get(game).copied()
+    }
+
+    /// Faux quand rien n'a bougé : la plupart des vérifications ne doivent pas faire recharger l'interface.
+    pub(crate) fn record_check(&self, report: CheckReport) -> bool {
+        let was_reachable = self.lock().reachable;
+        match &report.error {
+            Some(error) => self.client_failed(error),
+            None => {
+                if let Some(list) = &report.list {
+                    self.forget_resolved_reviews(list);
+                }
+                let mut inner = self.lock();
+                inner.reachable = Some(true);
+                inner.needs_user = None;
+                match report.list.clone() {
+                    Some(list) => {
+                        inner.server = Some((list, Instant::now()));
+                        inner.server_stale = false;
+                    }
+                    None => {
+                        if let Some((_, at)) = &mut inner.server {
+                            *at = Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+        let quiet = report.list.is_none() && report.outcomes.is_empty() && self.lock().reachable == was_reachable;
+        let mut retrieved = false;
+        for (key, name, result) in &report.outcomes {
+            {
+                let mut inner = self.lock();
+                inner.retrieving.remove(key);
+                let manual = matches!(result, Ok(SyncOutcome::Blocked(blockers))
+                    if blockers.iter().any(|b| matches!(b, Blocker::UnusualFiles(_) | Blocker::UnknownLocations)));
+                let head = inner
+                    .server
+                    .as_ref()
+                    .and_then(|(games, _)| games.iter().find(|g| &g.key == key))
+                    .and_then(|g| g.head.as_ref())
+                    .map(|h| h.id);
+                match head.filter(|_| manual) {
+                    Some(head) => inner.manual_waiting.insert(key.clone(), head),
+                    None => inner.manual_waiting.remove(key),
+                };
+            }
+            match result {
+                Ok(SyncOutcome::Retrieved(done)) => {
+                    retrieved = true;
+                    self.notify(Notice::Saved, text::notify_retrieved(name, done.from_device.as_deref()));
+                }
+                Err(error @ (RestoreError::RollbackFailed { .. } | RestoreError::SafetyCopyDamaged(_))) => {
+                    let message = text::restore_error(error);
+                    self.lock().errors.insert(key.clone(), message.clone());
+                    self.notify(Notice::Problem, text::notify_retrieve_failed(name, &message));
+                }
+                Err(error) => eprintln!("Récupération de « {name} » impossible pour l'instant : {error}"),
+                Ok(_) => {}
+            }
+        }
+        self.lock().retrieving.clear();
+        if retrieved {
+            let mut inner = self.lock();
+            inner.games = None;
+            inner.server_stale = true;
+        }
+        !quiet
+    }
+
     pub(crate) fn record_flush(&self, report: &FlushReport) {
-        for (key, name, _) in &report.sent {
+        for (key, name, sent) in &report.sent {
             self.record_sent(key, name, Origin::Auto);
+            self.record_conflict(key, name, sent);
         }
         for (key, name, error) in &report.failed {
             self.record_backup(key, name, Err(error.to_string()), Origin::Auto);
+        }
+        for (key, name, error) in &report.refused {
+            self.record_backup(key, name, Err(text::client_error(error)), Origin::Auto);
         }
         if let Some(error) = &report.waiting {
             self.client_failed(error);

@@ -69,10 +69,15 @@ impl ClientError {
         }
     }
 
+    /// Un refus de droits (403) ne demande jamais de relier l'appareil.
     pub fn needs_user(&self) -> bool {
         matches!(
             self,
             Self::FingerprintMismatch { .. } | Self::IncompatibleApi(_) | Self::NotLinked
-        ) || matches!(self.code(), Some(ErrorCode::Unauthorized | ErrorCode::Forbidden))
+        ) || self.code() == Some(ErrorCode::Unauthorized)
+    }
+
+    pub fn is_forbidden(&self) -> bool {
+        self.code() == Some(ErrorCode::Forbidden)
     }
 }

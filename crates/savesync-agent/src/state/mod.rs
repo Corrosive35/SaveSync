@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -60,9 +61,18 @@ CREATE TABLE IF NOT EXISTS queue (
     created_at_ms INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS queue_game ON queue (game, id);
+CREATE TABLE IF NOT EXISTS retrievals (
+    game TEXT PRIMARY KEY,
+    snapshot_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    device_name TEXT,
+    at_ms INTEGER NOT NULL
+) STRICT;
 ";
 
 const LINK_KEY: &str = "server_link";
+const AUTO_RETRIEVE_KEY: &str = "sync.auto_retrieve";
+const INSTALLED_KEY: &str = "sync.installed";
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -111,6 +121,14 @@ pub struct KnownHead {
     pub seq: u64,
     pub entries: Vec<Entry>,
     pub updated_at_ms: UnixMillis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retrieval {
+    pub snapshot_id: SnapshotId,
+    pub seq: u64,
+    pub device_name: Option<String>,
+    pub at_ms: UnixMillis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +223,7 @@ impl LocalState {
         let tx = conn.transaction()?;
         if previous.is_some_and(|p| p.server_id != link.server_id) {
             tx.execute("DELETE FROM heads", [])?;
+            tx.execute("DELETE FROM retrievals", [])?;
         }
         tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -225,6 +244,7 @@ impl LocalState {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM settings WHERE key = ?1", [LINK_KEY])?;
         tx.execute("DELETE FROM heads", [])?;
+        tx.execute("DELETE FROM retrievals", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -267,6 +287,64 @@ impl LocalState {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn auto_retrieve(&self) -> Result<bool, StateError> {
+        Ok(self.setting(AUTO_RETRIEVE_KEY)?.as_deref() != Some("false"))
+    }
+
+    pub fn set_auto_retrieve(&self, enabled: bool) -> Result<(), StateError> {
+        self.set_setting(AUTO_RETRIEVE_KEY, if enabled { "true" } else { "false" })
+    }
+
+    /// `None` tant qu'aucun scan n'a été noté : sans point de comparaison, aucun jeu n'est « réapparu ».
+    pub fn installed_games(&self) -> Result<Option<BTreeSet<GameKey>>, StateError> {
+        let Some(text) = self.setting(INSTALLED_KEY)? else {
+            return Ok(None);
+        };
+        let keys: Vec<String> = serde_json::from_str(&text).map_err(|e| StateError::Corrupt(e.to_string()))?;
+        Ok(Some(keys.iter().filter_map(|k| k.parse().ok()).collect()))
+    }
+
+    pub fn set_installed_games(&self, games: &BTreeSet<GameKey>) -> Result<(), StateError> {
+        let keys: Vec<String> = games.iter().map(ToString::to_string).collect();
+        self.set_setting(INSTALLED_KEY, &to_json(&keys)?)
+    }
+
+    pub fn record_retrieval(&self, game: &GameKey, retrieval: &Retrieval) -> Result<(), StateError> {
+        self.conn().execute(
+            "INSERT INTO retrievals (game, snapshot_id, seq, device_name, at_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (game) DO UPDATE SET snapshot_id = excluded.snapshot_id, seq = excluded.seq, \
+             device_name = excluded.device_name, at_ms = excluded.at_ms",
+            params![
+                game.to_string(),
+                retrieval.snapshot_id.to_string(),
+                to_i64(retrieval.seq),
+                retrieval.device_name,
+                retrieval.at_ms.0
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_retrieval(&self, game: &GameKey) -> Result<Option<Retrieval>, StateError> {
+        let row: Option<(String, i64, Option<String>, i64)> = self
+            .conn()
+            .query_row(
+                "SELECT snapshot_id, seq, device_name, at_ms FROM retrievals WHERE game = ?1",
+                [game.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        row.map(|(id, seq, device_name, at)| {
+            Ok(Retrieval {
+                snapshot_id: id.parse().map_err(|_| StateError::Corrupt(format!("version {id}")))?,
+                seq: u64::try_from(seq).unwrap_or_default(),
+                device_name,
+                at_ms: UnixMillis(at),
+            })
+        })
+        .transpose()
     }
 
     pub fn cached_hash(&self, path: &Path, size: u64, mtime: SystemTime) -> Result<Option<Sha256>, StateError> {

@@ -9,6 +9,8 @@ pub const AUTOSTART_SET: &str = "app.autostart_set";
 pub const FIRST_RUN_DONE: &str = "app.first_run_done";
 pub const FIRST_BACKUP_DONE: &str = "app.first_backup_done";
 pub const LAST_BACKUP_MS: &str = "app.last_backup_ms";
+/// Jeux déjà signalés « Deux parties différentes » : une seule notification tant que le choix n'est pas fait.
+pub const REVIEW_NOTIFIED: &str = "app.review_notified";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

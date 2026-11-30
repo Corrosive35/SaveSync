@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
+use std::time::Instant;
 
 use savesync_core::api::{CreateSnapshotRequest, ErrorCode, SnapshotSummary};
 use savesync_core::{GameKey, Sha256, SnapshotReason, UnixMillis};
@@ -10,6 +11,7 @@ use tokio::sync::Mutex;
 
 use crate::client::{ClientError, ServerClient};
 use crate::detect::DetectedGame;
+use crate::retry::RetryBook;
 use crate::state::{GameLock, KnownHead, LocalState, QueuedVersion, StateError, remove_staging};
 
 pub(crate) mod prepare;
@@ -75,6 +77,8 @@ pub enum BackupOutcome {
 pub struct FlushReport {
     pub sent: Vec<(GameKey, String, SentVersion)>,
     pub failed: Vec<(GameKey, String, EngineError)>,
+    /// Refusées par le serveur : gardées en file, réessayées plus tard sans retenir les autres jeux.
+    pub refused: Vec<(GameKey, String, ClientError)>,
     pub waiting: Option<ClientError>,
     pub remaining: usize,
 }
@@ -86,6 +90,8 @@ enum Sent {
 
 enum Failure {
     Wait(ClientError),
+    /// Refus propre à cette version (droits, contenu) : elle reste en file, les autres jeux continuent.
+    Refused(ClientError),
     /// La version quitte la file ; les fichiers d'origine restent, la prochaine sauvegarde les reprendra.
     Drop(EngineError),
 }
@@ -94,6 +100,10 @@ impl From<ClientError> for Failure {
     fn from(error: ClientError) -> Self {
         if error.is_temporary() || error.needs_user() {
             Self::Wait(error)
+        } else if matches!(&error, ClientError::Api { body, .. }
+            if !matches!(body.code, ErrorCode::HashMismatch | ErrorCode::MissingBlobs))
+        {
+            Self::Refused(error)
         } else {
             Self::Drop(error.into())
         }
@@ -111,6 +121,7 @@ enum GameFlush {
     Sent(Box<SentVersion>),
     AlreadyThere,
     Waiting(ClientError),
+    Refused(ClientError),
     Dropped(EngineError),
 }
 
@@ -119,6 +130,7 @@ pub struct Engine {
     client: ServerClient,
     options: PrepareOptions,
     busy: Mutex<()>,
+    refusals: SyncMutex<RetryBook<GameKey>>,
 }
 
 impl Engine {
@@ -132,6 +144,7 @@ impl Engine {
             client,
             options,
             busy: Mutex::new(()),
+            refusals: SyncMutex::new(RetryBook::default()),
         }
     }
 
@@ -141,6 +154,10 @@ impl Engine {
 
     pub fn client(&self) -> &ServerClient {
         &self.client
+    }
+
+    fn refusals(&self) -> std::sync::MutexGuard<'_, RetryBook<GameKey>> {
+        self.refusals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Les jeux sous Steam Cloud sont sauvegardés aussi (archive) : seule leur restauration automatique est exclue.
@@ -181,12 +198,13 @@ impl Engine {
                 }
                 Preparation::Ready(version) => {
                     self.state.enqueue(&version)?;
+                    self.refusals().reset(&game.key);
                 }
             }
             match self.flush_game(&game.key).await? {
                 GameFlush::Sent(sent) => return Ok(BackupOutcome::Sent(sent)),
                 GameFlush::AlreadyThere | GameFlush::Nothing => return Ok(BackupOutcome::UpToDate),
-                GameFlush::Waiting(error) => {
+                GameFlush::Waiting(error) | GameFlush::Refused(error) => {
                     return Ok(BackupOutcome::Queued {
                         server_unreachable: error.is_unreachable(),
                         reason: error.to_string(),
@@ -218,6 +236,9 @@ impl Engine {
             }
         }
         for (key, name) in games {
+            if !self.refusals().is_due(&key, Instant::now()) {
+                continue;
+            }
             let Some(_lock) = self.state.try_lock_game(&key)? else {
                 continue;
             };
@@ -227,6 +248,10 @@ impl Engine {
                     GameFlush::Sent(sent) => report.sent.push((key.clone(), name.clone(), *sent)),
                     GameFlush::AlreadyThere => {}
                     GameFlush::Dropped(error) => report.failed.push((key.clone(), name.clone(), error)),
+                    GameFlush::Refused(error) => {
+                        report.refused.push((key.clone(), name.clone(), error));
+                        break;
+                    }
                     GameFlush::Waiting(error) => {
                         report.waiting = Some(error);
                         report.remaining = self.state.queue_len()?;
@@ -246,7 +271,7 @@ impl Engine {
     ) -> Result<Option<ClientError>, EngineError> {
         let _busy = self.busy.lock().await;
         match self.flush_game(key).await? {
-            GameFlush::Waiting(error) => Ok(Some(error)),
+            GameFlush::Waiting(error) | GameFlush::Refused(error) => Ok(Some(error)),
             GameFlush::Dropped(error) => Err(error),
             _ => Ok(None),
         }
@@ -257,7 +282,9 @@ impl Engine {
         loop {
             match self.flush_one(key).await? {
                 GameFlush::Nothing => return Ok(last),
-                outcome @ (GameFlush::Waiting(_) | GameFlush::Dropped(_)) => return Ok(outcome),
+                outcome @ (GameFlush::Waiting(_) | GameFlush::Refused(_) | GameFlush::Dropped(_)) => {
+                    return Ok(outcome);
+                }
                 outcome => last = outcome,
             }
         }
@@ -269,6 +296,7 @@ impl Engine {
         };
         match self.send(&queued).await {
             Ok(sent) => {
+                self.refusals().reset(key);
                 self.state.remove_queued(&queued)?;
                 Ok(match sent {
                     Sent::Version(version) => GameFlush::Sent(version),
@@ -278,6 +306,11 @@ impl Engine {
             Err(Failure::Wait(error)) => {
                 self.state.record_attempt(queued.id, &error.to_string())?;
                 Ok(GameFlush::Waiting(error))
+            }
+            Err(Failure::Refused(error)) => {
+                self.state.record_attempt(queued.id, &error.to_string())?;
+                self.refusals().failed(key, Instant::now());
+                Ok(GameFlush::Refused(error))
             }
             Err(Failure::Drop(error)) => {
                 self.state.remove_queued(&queued)?;

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use savesync_core::{GameKey, SnapshotReason};
 
 use super::{BackupOutcome, Engine, FlushReport};
-use crate::detect::DetectedGame;
+use crate::detect::{DetectedGame, Host};
+use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Syncer};
 
 /// Observe seulement : jamais de mise en pause de processus (anti-triche).
 pub trait GameProbe: Send {
@@ -20,6 +21,7 @@ pub struct WatchConfig {
     pub quiet: Duration,
     pub catch_up: Duration,
     pub retry: Duration,
+    pub check: Duration,
 }
 
 impl Default for WatchConfig {
@@ -29,6 +31,7 @@ impl Default for WatchConfig {
             quiet: Duration::from_secs(10),
             catch_up: Duration::from_secs(30 * 60),
             retry: Duration::from_secs(60),
+            check: CHECK_INTERVAL,
         }
     }
 }
@@ -38,6 +41,7 @@ pub enum WatchAction {
     Started(u32),
     Stopped(u32),
     Backup(u32),
+    Check,
     CatchUp,
     Flush,
 }
@@ -49,6 +53,7 @@ pub struct Scheduler {
     due: BTreeMap<u32, Instant>,
     next_catch_up: Instant,
     next_flush: Option<Instant>,
+    next_check: Instant,
 }
 
 impl Scheduler {
@@ -59,6 +64,7 @@ impl Scheduler {
             due: BTreeMap::new(),
             next_catch_up: now,
             next_flush: None,
+            next_check: now,
         }
     }
 
@@ -68,6 +74,10 @@ impl Scheduler {
 
     pub fn is_pending(&self, appid: u32) -> bool {
         self.running.contains(&appid) || self.due.contains_key(&appid)
+    }
+
+    pub fn pending(&self) -> BTreeSet<u32> {
+        self.running.iter().chain(self.due.keys()).copied().collect()
     }
 
     pub fn observe(&mut self, now: Instant, running: BTreeSet<u32>) -> Vec<WatchAction> {
@@ -91,6 +101,10 @@ impl Scheduler {
             self.due.remove(&appid);
             actions.push(WatchAction::Backup(appid));
         }
+        if now >= self.next_check {
+            self.next_check = now + self.config.check;
+            actions.push(WatchAction::Check);
+        }
         if now >= self.next_catch_up {
             self.next_catch_up = now + self.config.catch_up;
             self.next_flush = None;
@@ -100,6 +114,16 @@ impl Scheduler {
             actions.push(WatchAction::Flush);
         }
         actions
+    }
+
+    pub fn checked(&mut self, now: Instant, reachable: bool) {
+        if !reachable {
+            self.next_check = self.next_check.min(now + self.config.retry);
+        }
+    }
+
+    pub fn check_soon(&mut self, now: Instant) {
+        self.next_check = now;
     }
 
     pub fn set_waiting(&mut self, now: Instant, waiting: bool) {
@@ -121,21 +145,42 @@ pub enum WatchEvent {
         result: Result<BackupOutcome, String>,
     },
     Flushed(FlushReport),
+    Retrieving {
+        game: GameKey,
+        name: String,
+    },
+    Checked(CheckReport),
     ProbeFailed(String),
     ScanFailed(String),
 }
 
 pub type Scan = Arc<dyn Fn() -> Vec<DetectedGame> + Send + Sync>;
+pub type Fingerprint = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-pub async fn run(
-    engine: &Engine,
-    mut probe: Box<dyn GameProbe>,
-    scan: Scan,
-    config: WatchConfig,
-    mut on_event: impl FnMut(WatchEvent),
-    stop: impl Future<Output = ()>,
-) {
+pub struct SyncSetup {
+    pub host: Host,
+    pub probe: fn() -> Box<dyn GameProbe>,
+    pub fingerprint: Fingerprint,
+}
+
+pub struct Watch {
+    pub probe: Box<dyn GameProbe>,
+    pub scan: Scan,
+    pub config: WatchConfig,
+    pub sync: Option<SyncSetup>,
+}
+
+const RETRIEVE_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEvent), stop: impl Future<Output = ()>) {
+    let Watch {
+        mut probe,
+        scan,
+        config,
+        sync,
+    } = watch;
     let mut scheduler = Scheduler::new(config.clone(), Instant::now());
+    let mut checker = Checker::new();
     let mut probe_failed = false;
     tokio::pin!(stop);
     loop {
@@ -164,6 +209,32 @@ pub async fn run(
                         backup(engine, game, &mut on_event).await;
                     }
                 }
+                WatchAction::Check => {
+                    let Some(sync) = &sync else {
+                        continue;
+                    };
+                    let fingerprint = Arc::clone(&sync.fingerprint);
+                    let fingerprint = tokio::task::spawn_blocking(move || fingerprint()).await.ok();
+                    let syncer =
+                        Syncer::new(engine, sync.host.clone(), (sync.probe)()).with_lock_wait(RETRIEVE_LOCK_WAIT);
+                    let pending = scheduler.pending();
+                    let report = checker
+                        .check(
+                            &syncer,
+                            fingerprint,
+                            || scan_quietly(&scan),
+                            |game| game.steam_appid.is_some_and(|id| pending.contains(&id)),
+                            |game| {
+                                on_event(WatchEvent::Retrieving {
+                                    game: game.key.clone(),
+                                    name: game.name.clone(),
+                                })
+                            },
+                        )
+                        .await;
+                    scheduler.checked(Instant::now(), report.reachable());
+                    on_event(WatchEvent::Checked(report));
+                }
                 WatchAction::CatchUp => {
                     if let Some(games) = scan_games(&scan, &mut on_event).await {
                         for game in &games {
@@ -173,9 +244,15 @@ pub async fn run(
                             }
                         }
                     }
-                    flush(engine, &mut on_event).await;
+                    if flush(engine, &mut on_event).await {
+                        scheduler.check_soon(Instant::now());
+                    }
                 }
-                WatchAction::Flush => flush(engine, &mut on_event).await,
+                WatchAction::Flush => {
+                    if flush(engine, &mut on_event).await {
+                        scheduler.check_soon(Instant::now());
+                    }
+                }
             }
         }
         let waiting = engine.state().queue_len().map(|n| n > 0).unwrap_or(false);
@@ -198,6 +275,11 @@ async fn scan_games(scan: &Scan, on_event: &mut impl FnMut(WatchEvent)) -> Optio
     }
 }
 
+async fn scan_quietly(scan: &Scan) -> Option<Vec<DetectedGame>> {
+    let scan = Arc::clone(scan);
+    tokio::task::spawn_blocking(move || scan()).await.ok()
+}
+
 async fn backup(engine: &Engine, game: &DetectedGame, on_event: &mut impl FnMut(WatchEvent)) {
     let result = engine
         .backup(game, SnapshotReason::Auto)
@@ -210,13 +292,21 @@ async fn backup(engine: &Engine, game: &DetectedGame, on_event: &mut impl FnMut(
     });
 }
 
-async fn flush(engine: &Engine, on_event: &mut impl FnMut(WatchEvent)) {
+/// Vrai quand le serveur vient de revenir.
+async fn flush(engine: &Engine, on_event: &mut impl FnMut(WatchEvent)) -> bool {
     if engine.state().queue_len().unwrap_or(0) == 0 {
-        return;
+        return false;
     }
     match engine.flush_queue().await {
-        Ok(report) => on_event(WatchEvent::Flushed(report)),
-        Err(error) => on_event(WatchEvent::ScanFailed(error.to_string())),
+        Ok(report) => {
+            let back = !report.sent.is_empty() && report.waiting.is_none();
+            on_event(WatchEvent::Flushed(report));
+            back
+        }
+        Err(error) => {
+            on_event(WatchEvent::ScanFailed(error.to_string()));
+            false
+        }
     }
 }
 
@@ -383,7 +473,10 @@ mod tests {
         let start = Instant::now();
         let config = WatchConfig::default();
         let mut scheduler = Scheduler::new(config, start);
-        assert_eq!(scheduler.observe(start, set(&[])), [WatchAction::CatchUp]);
+        assert_eq!(
+            scheduler.observe(start, set(&[])),
+            [WatchAction::Check, WatchAction::CatchUp]
+        );
         let t = |s: u64| start + Duration::from_secs(s);
         assert_eq!(scheduler.observe(t(2), set(&[504230])), [WatchAction::Started(504230)]);
         assert!(scheduler.observe(t(4), set(&[504230])).is_empty());
@@ -409,9 +502,16 @@ mod tests {
     #[test]
     fn catch_up_every_half_hour_and_retry_while_waiting() {
         let start = Instant::now();
-        let mut scheduler = Scheduler::new(WatchConfig::default(), start);
+        let config = WatchConfig {
+            check: Duration::from_secs(3600),
+            ..WatchConfig::default()
+        };
+        let mut scheduler = Scheduler::new(config, start);
         let t = |s: u64| start + Duration::from_secs(s);
-        assert_eq!(scheduler.observe(t(0), set(&[])), [WatchAction::CatchUp]);
+        assert_eq!(
+            scheduler.observe(t(0), set(&[])),
+            [WatchAction::Check, WatchAction::CatchUp]
+        );
         scheduler.set_waiting(t(0), true);
         assert!(scheduler.observe(t(30), set(&[])).is_empty());
         scheduler.set_waiting(t(30), true);
@@ -419,6 +519,52 @@ mod tests {
         scheduler.set_waiting(t(60), false);
         assert!(scheduler.observe(t(200), set(&[])).is_empty());
         assert_eq!(scheduler.observe(t(1800), set(&[])), [WatchAction::CatchUp]);
+    }
+
+    #[test]
+    fn server_checked_every_two_minutes_sooner_when_unreachable() {
+        let start = Instant::now();
+        let config = WatchConfig {
+            catch_up: Duration::from_secs(24 * 3600),
+            ..WatchConfig::default()
+        };
+        let mut scheduler = Scheduler::new(config, start);
+        let t = |s: u64| start + Duration::from_secs(s);
+        assert_eq!(
+            scheduler.observe(t(0), set(&[])),
+            [WatchAction::Check, WatchAction::CatchUp]
+        );
+        scheduler.checked(t(0), true);
+        assert!(scheduler.observe(t(60), set(&[])).is_empty());
+        assert_eq!(scheduler.observe(t(120), set(&[])), [WatchAction::Check]);
+        scheduler.checked(t(121), false);
+        assert!(scheduler.observe(t(150), set(&[])).is_empty());
+        assert_eq!(
+            scheduler.observe(t(181), set(&[])),
+            [WatchAction::Check],
+            "injoignable : nouvel essai après une minute"
+        );
+        scheduler.checked(t(181), true);
+        scheduler.check_soon(t(190));
+        assert_eq!(
+            scheduler.observe(t(190), set(&[])),
+            [WatchAction::Check],
+            "retour du réseau"
+        );
+    }
+
+    #[test]
+    fn pending_games_include_the_quiet_delay() {
+        let start = Instant::now();
+        let mut scheduler = Scheduler::new(WatchConfig::default(), start);
+        let t = |s: u64| start + Duration::from_secs(s);
+        scheduler.observe(t(0), set(&[7, 9]));
+        scheduler.observe(t(2), set(&[9]));
+        assert_eq!(scheduler.pending(), set(&[7, 9]));
+        scheduler.observe(t(20), set(&[]));
+        assert_eq!(scheduler.pending(), set(&[9]), "fermé il y a moins de 10 s");
+        scheduler.observe(t(40), set(&[]));
+        assert!(scheduler.pending().is_empty());
     }
 
     #[test]

@@ -3743,6 +3743,7 @@ dependencies = [
  "hex",
  "mdns-sd",
  "rcgen",
+ "reqwest",
  "rusqlite",
  "rustls",
  "savesync-core",
@@ -3755,6 +3756,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-root-certs",
  "zip",
  "zstd",
 ]

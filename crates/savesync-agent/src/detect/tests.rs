@@ -461,3 +461,42 @@ fn symlinks_in_a_prefix_are_never_followed_during_a_scan() {
     let report = scan(&linux_options(&tree, None));
     assert_eq!(logical(game(&report, "steam:10")), ["<winDocuments>/save.dat"]);
 }
+
+#[test]
+fn save_locations_follow_the_manifest_patterns_even_before_the_first_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = SteamTree::linux(tmp.path());
+    let manifest = mini();
+    tree.login_user(12_345, "Ana", true);
+    tree.game(367_520, "Hollow Knight", None);
+    let report = scan(&linux_options(&tree, Some(&manifest)));
+    let knight = game(&report, "steam:367520");
+    assert!(knight.files.is_empty(), "pas encore de save");
+    let saves = tree.home.join(".config/unity3d/Team Cherry/Hollow Knight");
+    let found = |path: &Path| knight.save_locations.iter().any(|l| l.contains(path));
+    assert!(found(&saves.join("user1.dat")), "{:?}", knight.save_locations);
+    assert!(!found(&tree.home.join(".config/unity3d/Team Cherry/Autre/user1.dat")));
+    assert!(!found(&tree.home.join(".config/autostart/x.desktop")));
+}
+
+#[test]
+fn save_location_patterns() {
+    let location = |pattern: &[&str], case_insensitive| SaveLocation {
+        root: PathBuf::from("/jeux/racine"),
+        pattern: pattern.iter().map(|p| (*p).to_owned()).collect(),
+        case_insensitive,
+    };
+    let path = |rel: &str| PathBuf::from("/jeux/racine").join(rel);
+    let saves = location(&["Saves", "*.sav"], false);
+    assert!(saves.contains(&path("Saves/1.sav")));
+    assert!(!saves.contains(&path("Saves/1.exe")));
+    assert!(!saves.contains(&path("saves/1.sav")), "sensible à la casse sous Linux");
+    assert!(location(&["Saves", "*.sav"], true).contains(&path("saves/1.SAV")));
+    let deep = location(&["**", "profile"], false);
+    assert!(deep.contains(&path("profile/a.dat")));
+    assert!(deep.contains(&path("x/y/profile/a.dat")));
+    assert!(!deep.contains(&path("x/y/autre/a.dat")));
+    assert!(SaveLocation::dir("/jeux/racine").contains(&path("n'importe/quoi")));
+    assert!(!saves.contains(Path::new("/jeux/autre/Saves/1.sav")));
+    assert!(!saves.contains(&path("Saves/../../x.sav")), "jamais de remontée");
+}

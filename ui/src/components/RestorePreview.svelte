@@ -29,7 +29,7 @@
     preview = null;
     error = '';
     try {
-      preview = await api.planRestore(gameKey, version.seq, steamCloud);
+      preview = await api.planRestore(gameKey, version.id, steamCloud);
     } catch (e) {
       error = errorText(e);
     }
@@ -102,6 +102,20 @@
       <button class="primary" data-autofocus onclick={() => onClose(false)}>{t.back}</button>
     </div>
   {:else}
+    {#if preview.unusual.length > 0}
+      <section class="notice warn stack unusual" role="alert">
+        <p class="row"><Icon name="alert" /> <strong>{t.unusualTitle}</strong></p>
+        <p>{t.unusualHelp}</p>
+        <ul>
+          {#each preview.unusual as file (file.path)}
+            <li>
+              <span class="mono">{file.path}</span>
+              <span class="muted small">{file.reason === 'program' ? t.unusualProgram : t.unusualOutside}</span>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
     <section class="card stack">
       <p class="counts">{fileCounts(preview.added, preview.replaced)}</p>
       <ul class="promises">
@@ -134,8 +148,13 @@
       </details>
     </section>
     <div class="actions">
-      <button class="primary" data-autofocus onclick={apply}>{t.restore}</button>
-      <button onclick={() => onClose(false)}>{t.cancel}</button>
+      {#if preview.unusual.length > 0}
+        <button class="primary" data-autofocus onclick={() => onClose(false)}>{t.cancel}</button>
+        <button onclick={apply}>{t.restoreAnyway}</button>
+      {:else}
+        <button class="primary" data-autofocus onclick={apply}>{t.restore}</button>
+        <button onclick={() => onClose(false)}>{t.cancel}</button>
+      {/if}
     </div>
   {/if}
 </main>
@@ -149,6 +168,20 @@
   .counts {
     font-size: 18px;
     font-weight: 650;
+  }
+
+  .unusual ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .unusual li {
+    display: flex;
+    flex-direction: column;
   }
 
   .promises,

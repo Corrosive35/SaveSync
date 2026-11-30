@@ -16,6 +16,7 @@
   let steamInput = $state('');
   let steamError = $state('');
   let steamBusy = $state(false);
+  let copied = $state(false);
 
   const notifyOptions: { value: NotifyMode; label: string }[] = [
     { value: 'problems', label: t.notifyProblems },
@@ -45,6 +46,23 @@
   function setAutostart(event: Event) {
     const enabled = (event.currentTarget as HTMLInputElement).checked;
     save(() => api.setAutostart(enabled));
+  }
+
+  function setAutoRetrieve(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    save(() => api.setAutoRetrieve(enabled));
+  }
+
+  async function copyLaunchOption(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const field = document.querySelector<HTMLTextAreaElement>('#launch-option');
+      field?.select();
+      document.execCommand('copy');
+    }
+    copied = true;
+    setTimeout(() => (copied = false), 2500);
   }
 
   function setNotifications(mode: NotifyMode) {
@@ -127,6 +145,23 @@
       </span>
     </section>
 
+    <section class="card setting">
+      <label class="label" for="auto-retrieve">
+        <h2>{t.autoRetrieve}</h2>
+        <p class="muted small">{t.autoRetrieveHelp}</p>
+      </label>
+      <span class="switch">
+        <input
+          id="auto-retrieve"
+          type="checkbox"
+          role="switch"
+          checked={settings.autoRetrieve}
+          onchange={setAutoRetrieve}
+        />
+        <span class="track" aria-hidden="true"></span>
+      </span>
+    </section>
+
     <section class="card setting column">
       <h2 id="notifications-label">{t.notifications}</h2>
       <div class="options" role="radiogroup" aria-labelledby="notifications-label">
@@ -194,6 +229,25 @@
             </div>
           </form>
         </div>
+        {#if settings.launchOption}
+          {@const option = settings.launchOption}
+          <div class="stack tight">
+            <h3><label for="launch-option">{t.launchOption}</label></h3>
+            <p class="muted small">{t.launchOptionHelp}</p>
+            <div class="copy-row">
+              <textarea
+                id="launch-option"
+                class="mono"
+                rows="2"
+                readonly
+                spellcheck="false"
+                value={option}
+                onfocus={(event) => event.currentTarget.select()}
+              ></textarea>
+              <button type="button" onclick={() => copyLaunchOption(option)}>{copied ? t.copied : t.copy}</button>
+            </div>
+          </div>
+        {/if}
         <button onclick={() => api.openDataFolder().catch((e) => showToast({ message: errorText(e), error: true }))}>
           <Icon name="folder" />
           {t.openDataFolder}
@@ -360,5 +414,32 @@
 
   .tight {
     gap: 6px;
+  }
+
+  h3 label {
+    font-weight: inherit;
+  }
+
+  .copy-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .copy-row textarea {
+    flex: 1;
+    min-width: 0;
+    min-height: 48px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    color: var(--text);
+    resize: none;
+    line-height: 1.5;
+  }
+
+  .copy-row button {
+    flex: none;
   }
 </style>

@@ -33,6 +33,7 @@ pub(crate) fn fake_game(key: &str, files: &[(&str, &Path)]) -> DetectedGame {
                 env: EnvKind::LinuxNative,
             })
             .collect(),
+        save_locations: Vec::new(),
         truncated: false,
         key_collision: false,
         suggested_key: None,
@@ -155,4 +156,32 @@ fn a_game_being_restored_is_not_backed_up() {
     drop(lock);
     let outcome = runtime.block_on(engine.backup(&game, SnapshotReason::Manual)).unwrap();
     assert!(matches!(outcome, BackupOutcome::Queued { .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_refusal_of_rights_keeps_the_version_waiting_and_the_device_linked() {
+    let api = |status: u16, code: ErrorCode| ClientError::Api {
+        status,
+        body: savesync_core::api::ErrorBody::new(code, "refus"),
+    };
+    let forbidden = api(403, ErrorCode::Forbidden);
+    assert!(!forbidden.needs_user(), "un 403 ne délie pas l'appareil");
+    assert!(
+        matches!(Failure::from(forbidden), Failure::Refused(_)),
+        "la version reste en file, sans retenir les autres jeux"
+    );
+    assert!(matches!(
+        Failure::from(api(422, ErrorCode::InvalidManifest)),
+        Failure::Refused(_)
+    ));
+    assert!(api(401, ErrorCode::Unauthorized).needs_user());
+    assert!(matches!(
+        Failure::from(api(401, ErrorCode::Unauthorized)),
+        Failure::Wait(_)
+    ));
+    assert!(matches!(Failure::from(api(503, ErrorCode::Internal)), Failure::Wait(_)));
+    assert!(
+        matches!(Failure::from(api(422, ErrorCode::HashMismatch)), Failure::Drop(_)),
+        "copie abîmée en préparation : la prochaine sauvegarde la refait"
+    );
 }

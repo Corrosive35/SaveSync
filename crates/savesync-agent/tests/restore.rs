@@ -1,178 +1,20 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
-use savesync_agent::detect::{
-    Confidence, DetectedGame, EnvKind, GameSource, Host, LinuxDirs, Manifest, SaveFile, ScanOptions, scan,
-};
+use savesync_agent::detect::{EnvKind, Host, LinuxDirs};
 use savesync_agent::engine::BackupOutcome;
-use savesync_agent::engine::watch::GameProbe;
 use savesync_agent::restore::{
     self, Blocker, FileAction, LocalSaves, OverviewStatus, RestoreError, RestoreOptions, Restorer, SafetyCause,
     VersionChoice,
 };
-use savesync_core::api::ListSnapshotsQuery;
-use savesync_core::{GameKey, LogicalPath, Sha256, SnapshotReason, UnixMillis};
-use savesync_server::RunningServer;
+use savesync_core::{Sha256, SnapshotReason, UnixMillis};
 
 mod common;
 
-use common::{Linked, link, sent, start_server};
-
-const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
-const ACCOUNT: u32 = 12_345;
-
-struct Probe(BTreeSet<u32>);
-
-impl GameProbe for Probe {
-    fn running(&mut self) -> io::Result<BTreeSet<u32>> {
-        Ok(self.0.clone())
-    }
-}
-
-fn idle() -> Box<dyn GameProbe> {
-    Box::new(Probe(BTreeSet::new()))
-}
-
-fn manifest() -> Manifest {
-    Manifest::from_yaml(include_bytes!("../testdata/ludusavi-mini.yaml"))
-        .unwrap()
-        .manifest
-}
-
-/// Date ancienne : comme une vraie save, elle peut aller dans le cache des empreintes.
-fn write_old(path: &Path, content: &[u8]) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, content).unwrap();
-    let file = fs::File::options().write(true).open(path).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(3600))
-        .unwrap();
-}
-
-fn mtime(path: &Path) -> SystemTime {
-    fs::metadata(path).unwrap().modified().unwrap()
-}
-
-fn hand_game(key: &str, name: &str, files: &[(&str, &Path)]) -> DetectedGame {
-    let key: GameKey = key.parse().unwrap();
-    let appid = key.to_string().strip_prefix("steam:").and_then(|id| id.parse().ok());
-    DetectedGame {
-        key,
-        name: name.into(),
-        source: GameSource::Steam,
-        installed: true,
-        steam_cloud: false,
-        steam_appid: appid,
-        steam_root: PathBuf::new(),
-        install_dir: None,
-        proton_prefix: None,
-        manifest_titles: Vec::new(),
-        registry_ignored: false,
-        confidence: Confidence::Manifest,
-        files: files
-            .iter()
-            .map(|(logical, path)| SaveFile {
-                logical: LogicalPath::parse(logical).unwrap(),
-                path: path.to_path_buf(),
-                size: fs::metadata(path).map(|m| m.len()).unwrap_or_default(),
-                modified: None,
-                origin: Confidence::Manifest,
-                env: EnvKind::LinuxNative,
-            })
-            .collect(),
-        truncated: false,
-        key_collision: false,
-        suggested_key: None,
-    }
-}
-
-struct SteamTree {
-    home: PathBuf,
-    root: PathBuf,
-}
-
-impl SteamTree {
-    fn new(home: &Path) -> Self {
-        let root = home.join(".local/share/Steam");
-        fs::create_dir_all(root.join("steamapps")).unwrap();
-        let users = format!(
-            "\"users\"\n{{\n\t\"{}\"\n\t{{\n\t\t\"AccountName\"\t\t\"ana\"\n\t\t\"PersonaName\"\t\t\"Ana\"\n\t\t\
-             \"MostRecent\"\t\t\"1\"\n\t}}\n}}\n",
-            STEAM_ID64_BASE + u64::from(ACCOUNT)
-        );
-        write_old(&root.join("config/loginusers.vdf"), users.as_bytes());
-        fs::create_dir_all(root.join(format!("userdata/{ACCOUNT}"))).unwrap();
-        Self {
-            home: home.to_path_buf(),
-            root,
-        }
-    }
-
-    fn game(&self, appid: u32, name: &str) {
-        let acf = format!(
-            "\"AppState\"\n{{\n\t\"appid\"\t\t\"{appid}\"\n\t\"name\"\t\t\"{name}\"\n\t\"installdir\"\t\t\"{name}\"\n\t\
-             \"StateFlags\"\t\t\"4\"\n}}\n"
-        );
-        write_old(
-            &self.root.join(format!("steamapps/appmanifest_{appid}.acf")),
-            acf.as_bytes(),
-        );
-        fs::create_dir_all(self.root.join("steamapps/common").join(name)).unwrap();
-    }
-
-    fn prefix(&self, appid: u32) -> PathBuf {
-        let compat = self.root.join(format!("steamapps/compatdata/{appid}"));
-        write_old(&compat.join("pfx/system.reg"), b"sys");
-        write_old(&compat.join("pfx/user.reg"), b"usr");
-        fs::create_dir_all(compat.join("pfx/drive_c/users/steamuser")).unwrap();
-        compat
-    }
-
-    fn cloud(&self, appid: u32) {
-        let cache = format!(
-            "\"{appid}\"\n{{\n\t\"ChangeNumber\"\t\t\"3\"\n\t\"save.dat\"\n\t{{\n\t\t\"root\"\t\t\"0\"\n\t}}\n}}\n"
-        );
-        write_old(
-            &self.root.join(format!("userdata/{ACCOUNT}/{appid}/remotecache.vdf")),
-            cache.as_bytes(),
-        );
-    }
-
-    fn host(&self) -> Host {
-        Host::Linux(LinuxDirs::under_home(&self.home, "deck"))
-    }
-
-    fn scan(&self, manifest: &Manifest) -> Vec<DetectedGame> {
-        let mut options = ScanOptions::new(self.host());
-        options.steam_roots = Some(vec![self.root.clone()]);
-        options.manifest = Some(manifest);
-        scan(&options).games
-    }
-}
-
-fn find<'g>(games: &'g [DetectedGame], key: &str) -> &'g DetectedGame {
-    let key: GameKey = key.parse().unwrap();
-    games
-        .iter()
-        .find(|g| g.key == key)
-        .unwrap_or_else(|| panic!("{key} non détecté"))
-}
-
-async fn versions(linked: &Linked, key: &str) -> Vec<savesync_core::api::SnapshotSummary> {
-    linked
-        .engine
-        .client()
-        .snapshots(&key.parse().unwrap(), &ListSnapshotsQuery::default())
-        .await
-        .unwrap()
-        .snapshots
-}
-
-async fn stop(server: RunningServer) {
-    server.shutdown().await.unwrap();
-}
+use common::{
+    ACCOUNT, Probe, SteamTree, find, hand_game, idle, link, manifest, mtime, sent, start_server, stop, versions,
+    write_old,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_device_gets_its_saves_back_and_sends_nothing_after() {

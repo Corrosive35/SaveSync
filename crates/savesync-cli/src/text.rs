@@ -1,5 +1,7 @@
 use savesync_agent::engine::{BackupOutcome, SentVersion, SkipReason};
+use savesync_agent::launch::hold_text;
 use savesync_agent::restore::{Blocker, NewDeviceOverview, OverviewStatus};
+use savesync_agent::sync::SyncOutcome;
 use savesync_core::{SnapshotReason, UnixMillis};
 
 pub fn size(bytes: u64) -> String {
@@ -171,6 +173,39 @@ pub const NOT_FOUND_HELP: &str = "Aucun serveur trouvé. Vérifiez que :
   • cet appareil est sur le même réseau que lui ;
   • aucun VPN ni réseau invité ne les sépare.
 Vous pouvez aussi indiquer son adresse : savesync link 192.168.1.20 (ou son nom, par exemple tower).";
+
+/// `None` quand il n'y a rien à dire : `sync --all` ne liste que ce qui a changé.
+pub fn sync_outcome(name: &str, result: &SyncOutcome, verbose: bool) -> Option<String> {
+    let line = match result {
+        SyncOutcome::UpToDate | SyncOutcome::Adopted if verbose => format!("{name} : déjà à jour."),
+        SyncOutcome::UpToDate | SyncOutcome::Adopted | SyncOutcome::NeedsSend => return None,
+        SyncOutcome::Retrieved(done) => {
+            let from = done
+                .from_device
+                .as_deref()
+                .map(|d| format!(" depuis « {d} »"))
+                .unwrap_or_default();
+            let mut line = format!("{name} : version n° {} récupérée{from}", done.report.version.seq);
+            if done.report.replaced + done.report.removed > 0 {
+                line.push_str(". Les fichiers remplacés sont gardés : « savesync undo » les remet en place");
+            }
+            line.push('.');
+            line
+        }
+        SyncOutcome::Held(hold) if verbose => format!("{name} : pas de récupération, {}.", hold_text(*hold)),
+        SyncOutcome::Held(_) => return None,
+        SyncOutcome::Blocked(blockers) => format!(
+            "{name} : pas de récupération, {}.",
+            blockers.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ; ")
+        ),
+        SyncOutcome::BothChanged => {
+            format!("{name} : cet appareil et le serveur ont chacun une partie différente, les deux seront gardées.")
+        }
+        SyncOutcome::Sent(BackupOutcome::UpToDate) if !verbose => return None,
+        SyncOutcome::Sent(backup) => outcome(name, backup),
+    };
+    Some(line)
+}
 
 #[cfg(test)]
 mod tests {

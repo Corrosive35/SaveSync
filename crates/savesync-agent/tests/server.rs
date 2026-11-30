@@ -65,6 +65,7 @@ impl Device {
             registry_ignored: false,
             confidence: Confidence::Manifest,
             files,
+            save_locations: Vec::new(),
             truncated: false,
             key_collision: false,
             suggested_key: None,

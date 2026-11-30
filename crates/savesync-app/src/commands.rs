@@ -12,7 +12,7 @@ use crate::settings::{self, NotifyMode, Theme};
 use crate::status::StatusView;
 use crate::view::{
     ActionDone, BatchSummary, DashboardView, FirstRunView, FoundServer, GameDetailView, PairingView, PreviewView,
-    ServerChoice, VersionView,
+    ReviewView, ServerChoice, VersionView,
 };
 
 type Agents<'a> = State<'a, Arc<Agent>>;
@@ -27,6 +27,7 @@ pub struct SettingsView {
     pub device_name: String,
     pub autostart: bool,
     pub notifications: NotifyMode,
+    pub auto_retrieve: bool,
     pub theme: Theme,
     pub steam_dir: Option<String>,
     pub steam_found: Vec<String>,
@@ -34,6 +35,16 @@ pub struct SettingsView {
     pub app_version: String,
     pub attribution: String,
     pub manifest_used: bool,
+    pub launch_option: Option<String>,
+}
+
+/// L'AppImage est montée ailleurs à chaque lancement : seul son propre chemin reste valable.
+pub fn launch_option() -> Option<String> {
+    let exe = std::env::var_os("APPIMAGE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())?;
+    Some(format!("\"{}\" {} -- %command%", exe.display(), crate::RUN_ARG))
 }
 
 pub fn window_theme(theme: Theme) -> Option<tauri::Theme> {
@@ -115,8 +126,8 @@ pub async fn backup_game(agent: Agents<'_>, key: String) -> Res<ActionDone> {
 }
 
 #[tauri::command]
-pub async fn plan_restore(agent: Agents<'_>, key: String, seq: u64, steam_cloud: bool) -> Res<PreviewView> {
-    agent.plan_restore(&key, seq, steam_cloud).await
+pub async fn plan_restore(agent: Agents<'_>, key: String, version: String, steam_cloud: bool) -> Res<PreviewView> {
+    agent.plan_restore(&key, &version, steam_cloud).await
 }
 
 #[tauri::command]
@@ -127,6 +138,27 @@ pub async fn apply_restore(agent: Agents<'_>, plan_id: u64) -> Res<ActionDone> {
 #[tauri::command]
 pub async fn undo_restore(agent: Agents<'_>, key: String) -> Res<ActionDone> {
     agent.undo_restore(&key).await
+}
+
+#[tauri::command]
+pub async fn review_game(agent: Agents<'_>, key: String) -> Res<ReviewView> {
+    agent.review(&key).await
+}
+
+#[tauri::command]
+pub async fn keep_version(agent: Agents<'_>, key: String, version: String) -> Res<ActionDone> {
+    agent.keep_version(&key, &version).await
+}
+
+#[tauri::command]
+pub async fn update_version(
+    agent: Agents<'_>,
+    key: String,
+    version: String,
+    pinned: Option<bool>,
+    label: Option<String>,
+) -> Res<VersionView> {
+    agent.update_version(&key, &version, pinned, label).await
 }
 
 #[tauri::command]
@@ -159,6 +191,7 @@ pub fn get_settings(app: AppHandle, agent: Agents<'_>) -> SettingsView {
             .map_or_else(|| agent.default_device_name(), |l| l.device_name.clone()),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         notifications: settings::get(state, settings::NOTIFICATIONS),
+        auto_retrieve: state.auto_retrieve().unwrap_or(true),
         theme: settings::get(state, settings::THEME),
         steam_dir: agent.steam_override().map(|p| p.display().to_string()),
         steam_found: agent.steam_roots().iter().map(|p| p.display().to_string()).collect(),
@@ -166,6 +199,7 @@ pub fn get_settings(app: AppHandle, agent: Agents<'_>) -> SettingsView {
         app_version: env!("CARGO_PKG_VERSION").into(),
         attribution: MANIFEST_ATTRIBUTION.into(),
         manifest_used: agent.manifest_used(),
+        launch_option: launch_option(),
     }
 }
 
@@ -180,6 +214,14 @@ pub fn set_autostart(app: AppHandle, agent: Agents<'_>, enabled: bool) -> Res<()
 #[tauri::command]
 pub fn set_notifications(agent: Agents<'_>, mode: NotifyMode) -> Res<()> {
     settings::set(agent.state(), settings::NOTIFICATIONS, &mode)
+}
+
+#[tauri::command]
+pub fn set_auto_retrieve(agent: Agents<'_>, enabled: bool) -> Res<()> {
+    agent
+        .state()
+        .set_auto_retrieve(enabled)
+        .map_err(|e| format!("Réglage impossible : {e}"))
 }
 
 #[tauri::command]

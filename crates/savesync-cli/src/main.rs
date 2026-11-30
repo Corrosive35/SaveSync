@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,16 +12,19 @@ use savesync_agent::client::manifest::HttpManifestFetcher;
 use savesync_agent::client::{
     ClientError, DISCOVERY_TIMEOUT, DeviceIdentity, PairingOutcome, Probe, ServerAddress, ServerClient, discover, probe,
 };
+use savesync_agent::detect::install_fingerprint;
 use savesync_agent::detect::{
     DetectedGame, Host, MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, scan,
 };
-use savesync_agent::engine::watch::{self, WatchConfig, WatchEvent};
+use savesync_agent::engine::watch::{self, SyncSetup, Watch, WatchConfig, WatchEvent};
 use savesync_agent::engine::{BackupOutcome, Engine, SkipReason};
+use savesync_agent::launch::{self, LaunchRequest, Launcher};
 use savesync_agent::restore::{
     self, Blocker, FileAction, LocalSaves, NewDeviceOverview, OverviewStatus, RestoreError, RestoreOptions,
     RestorePlan, Restorer, SafetyCause, VersionChoice,
 };
 use savesync_agent::state::{LocalState, ServerLink, TokenLocation, TokenStore, default_data_dir};
+use savesync_agent::sync::{SyncMode, SyncOutcome, Syncer};
 use savesync_core::api::{ErrorCode, ListSnapshotsQuery};
 use savesync_core::{GameKey, SnapshotReason, UnixMillis};
 
@@ -34,7 +38,12 @@ Utilisation :
   savesync status                      État de l'appareil, du serveur et des jeux
   savesync backup --all | <jeu>        Sauvegarde maintenant tous les jeux, ou un seul (nom ou identifiant)
   savesync versions <jeu>              Versions d'un jeu gardées sur le serveur
-  savesync watch                       Sauvegarde chaque jeu à sa fermeture (Ctrl+C pour arrêter)
+  savesync watch                       Sauvegarde chaque jeu à sa fermeture et récupère les versions plus récentes
+                                       de vos autres appareils (Ctrl+C pour arrêter)
+  savesync sync --all | <jeu>          Récupère les versions plus récentes de vos autres appareils et envoie
+                                       celles de cet appareil
+  savesync run [jeu] -- <commande>     Récupère le jeu si besoin, le lance, puis le sauvegarde à sa fermeture.
+                                       Option de lancement Steam : savesync run -- %command%
   savesync restore <jeu> [--version n°] [--dry-run] [--yes]
                                        Restaure la dernière version d'un jeu, ou la version indiquée
   savesync restore --all [--dry-run] [--yes]
@@ -76,6 +85,13 @@ enum Command {
         game: String,
     },
     Watch,
+    Sync {
+        game: Option<String>,
+    },
+    Run {
+        game: Option<String>,
+        command: Vec<OsString>,
+    },
     Restore {
         game: Option<String>,
         version: Option<u64>,
@@ -99,7 +115,35 @@ struct Args {
     steam: Vec<PathBuf>,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
+    let mut args = args.peekable();
+    let mut words = Vec::new();
+    let mut launch = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            launch = args.collect();
+            break;
+        }
+        words.push(
+            arg.into_string()
+                .map_err(|arg| format!("argument illisible : {}", arg.to_string_lossy()))?,
+        );
+    }
+    let mut parsed = parse_words(words.into_iter())?;
+    match &mut parsed.command {
+        Command::Run { command, .. } => {
+            if launch.is_empty() {
+                return Err("run : commande du jeu attendue après --, par exemple : savesync run -- %command%".into());
+            }
+            *command = launch;
+        }
+        _ if !launch.is_empty() => return Err("-- ne sert qu'à run".into()),
+        _ => {}
+    }
+    Ok(parsed)
+}
+
+fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut steam = Vec::new();
     let mut positional = Vec::new();
     let mut name = None;
@@ -160,6 +204,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             game: one(&rest, "jeu")?,
         },
         "watch" if rest.is_empty() => Command::Watch,
+        "sync" if all && rest.is_empty() => Command::Sync { game: None },
+        "sync" if !all => Command::Sync {
+            game: Some(one(&rest, "jeu")?),
+        },
+        "run" if !all && rest.len() <= 1 => Command::Run {
+            game: rest.into_iter().next(),
+            command: Vec::new(),
+        },
         "restore" if all && rest.is_empty() && version.is_none() => Command::Restore {
             game: None,
             version: None,
@@ -177,7 +229,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             game: one(&rest, "jeu")?,
         },
         "unlink" if rest.is_empty() => Command::Unlink,
-        "find" | "link" | "status" | "backup" | "watch" | "restore" | "unlink" => {
+        "find" | "link" | "status" | "backup" | "watch" | "sync" | "run" | "restore" | "unlink" => {
             return Err(format!("{verb} : arguments en trop"));
         }
         other => return Err(format!("commande inconnue : {other}")),
@@ -187,9 +239,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args = match parse_args(raw.iter().cloned()) {
         Ok(args) => args,
         Err(error) => {
+            if let Some(command) = launch_anyway(&raw) {
+                eprintln!("SaveSync : {error} : lancement sans récupération");
+                std::process::exit(launch::launch_plain(&command));
+            }
             if !error.is_empty() {
                 eprintln!("{error}\n");
             }
@@ -201,6 +258,17 @@ async fn main() -> ExitCode {
             };
         }
     };
+    if let Command::Run { game, command } = args.command {
+        let code = match App::open(args.steam) {
+            Ok(app) => app.run_game(game, command).await,
+            Err(Fail(message)) => {
+                eprintln!("SaveSync : {message} : lancement sans récupération");
+                launch::launch_plain(&command)
+            }
+        };
+        // Une lecture du trousseau restée bloquée ne doit pas retenir la fin du jeu côté Steam.
+        std::process::exit(code);
+    }
     let result = match App::open(args.steam) {
         Ok(app) => match args.command {
             Command::Find => app.find().await,
@@ -209,6 +277,8 @@ async fn main() -> ExitCode {
             Command::Backup { game } => app.backup(game).await,
             Command::Versions { game } => app.versions(&game).await,
             Command::Watch => app.watch().await,
+            Command::Sync { game } => app.sync(game).await,
+            Command::Run { .. } => Ok(ExitCode::FAILURE),
             Command::Restore { game, version, flags } => app.restore(game, version, flags).await,
             Command::Undo { game } => app.undo(&game).await,
             Command::Unlink => app.unlink().await,
@@ -533,10 +603,16 @@ impl App {
             for (_, name, sent) in &report.sent {
                 println!("{}", text::sent(name, sent));
             }
+            for (_, name, error) in &report.refused {
+                problems += 1;
+                println!(
+                    "{name} : refusée par le serveur ({error}). Elle reste en attente et sera proposée à nouveau."
+                );
+            }
             if report.waiting.is_some() {
                 waiting = report.remaining;
             } else {
-                busy = report.remaining;
+                busy = report.remaining.saturating_sub(report.refused.len());
             }
         }
         println!();
@@ -630,7 +706,8 @@ impl App {
         });
         println!(
             "SaveSync veille sur vos parties (serveur « {} »). Chaque jeu est sauvegardé 10 s après sa fermeture, \
-             et tous les jeux sont vérifiés toutes les 30 min. Ctrl+C pour arrêter.",
+             tous les jeux sont vérifiés toutes les 30 min, et les versions plus récentes de vos autres appareils \
+             sont récupérées quand le jeu est fermé. Ctrl+C pour arrêter.",
             link.server_name
         );
         let name_of = |appid: u32| {
@@ -659,7 +736,10 @@ impl App {
                 for (_, name, error) in &report.failed {
                     println!("{name} : échec, {error}");
                 }
-                if report.remaining != last_waiting && report.remaining > 0 {
+                for (_, name, error) in &report.refused {
+                    println!("{name} : refusée par le serveur ({error}), nouvel essai plus tard.");
+                }
+                if report.remaining != last_waiting && report.remaining > 0 && report.waiting.is_some() {
                     println!(
                         "Serveur injoignable : {} en attente.",
                         text::plural(report.remaining, "sauvegarde", "sauvegardes")
@@ -667,23 +747,114 @@ impl App {
                 }
                 last_waiting = report.remaining;
             }
+            WatchEvent::Retrieving { name, .. } => println!("{name} : récupération de la version la plus récente…"),
+            WatchEvent::Checked(report) => {
+                for (_, name, result) in &report.outcomes {
+                    match result {
+                        Ok(outcome) => {
+                            if let Some(line) = text::sync_outcome(name, outcome, false) {
+                                println!("{line}");
+                            }
+                        }
+                        Err(error) => println!("{name} : récupération impossible, {error}"),
+                    }
+                }
+            }
             WatchEvent::ProbeFailed(error) => println!("Surveillance des parties impossible : {error}"),
             WatchEvent::ScanFailed(error) => println!("Recherche des jeux impossible : {error}"),
         };
         let stop = async {
             let _ = tokio::signal::ctrl_c().await;
         };
-        watch::run(
-            &engine,
-            watch::system_probe(),
+        let (host, steam) = (self.host.clone(), self.steam.clone());
+        let fingerprint: watch::Fingerprint =
+            Arc::new(move || install_fingerprint(&host, Some(&steam).filter(|s| !s.is_empty()).map(Vec::as_slice)));
+        let setup = Watch {
+            probe: watch::system_probe(),
             scan,
-            WatchConfig::default(),
-            on_event,
-            stop,
-        )
-        .await;
+            config: WatchConfig::default(),
+            sync: Some(SyncSetup {
+                host: self.host.clone(),
+                probe: watch::system_probe,
+                fingerprint,
+            }),
+        };
+        watch::run(&engine, setup, on_event, stop).await;
         println!("Arrêt de la surveillance.");
         Ok(ExitCode::SUCCESS)
+    }
+
+    async fn sync(&self, query: Option<String>) -> CliResult {
+        let (_, client) = self.linked()?;
+        let engine = Engine::new(Arc::clone(&self.state), client);
+        let server = engine.client().games().await?.games;
+        let syncer = Syncer::new(&engine, self.host.clone(), watch::system_probe());
+        let (games, _) = self.scan().await?;
+        let selected: Vec<&DetectedGame> = match &query {
+            Some(query) => vec![pick_game(&games, query)?],
+            None => games
+                .iter()
+                .filter(|g| g.installed && (!g.files.is_empty() || server_game(&server, g).is_some()))
+                .collect(),
+        };
+        let mut problems = 0;
+        let mut quiet = 0;
+        for game in selected {
+            match syncer
+                .sync_game(game, server_game(&server, game), SyncMode::Manual)
+                .await
+            {
+                Ok(outcome) => {
+                    if matches!(outcome, SyncOutcome::Blocked(_)) {
+                        problems += 1;
+                    }
+                    match text::sync_outcome(&game.name, &outcome, query.is_some()) {
+                        Some(line) => println!("{line}"),
+                        None => quiet += 1,
+                    }
+                }
+                Err(error) => {
+                    problems += 1;
+                    println!("{} : échec, {error}", game.name);
+                }
+            }
+        }
+        if quiet > 0 && query.is_none() {
+            println!("{} déjà à jour.", text::plural(quiet, "autre jeu", "autres jeux"));
+        }
+        Ok(if problems == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        })
+    }
+
+    async fn run_game(&self, game: Option<String>, command: Vec<OsString>) -> i32 {
+        let link = self.state.server_link().ok().flatten();
+        let tokens = self.tokens.clone();
+        let connect: launch::Connect = Box::new(move || {
+            let link = link.ok_or("cet appareil n'est relié à aucun serveur")?;
+            let token = tokens
+                .load(&link.device_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("l'accès de cet appareil au serveur est introuvable")?;
+            ServerClient::new(link.url, link.fingerprint)
+                .map(|client| client.with_token(token))
+                .map_err(|e| e.to_string())
+        });
+        let (host, steam) = (self.host.clone(), self.steam.clone());
+        let launcher = Launcher {
+            host: self.host.clone(),
+            state: Arc::clone(&self.state),
+            connect,
+            // Lu dans le temps imparti : un gros manifeste ne doit pas retarder le jeu au-delà.
+            scan: Arc::new(move || {
+                let manifest = ManifestCache::new(host.cache_dir()).load().ok().flatten();
+                scan_with(&host, &steam, manifest.as_ref())
+            }),
+            budget: launch::DECISION_LIMIT,
+        };
+        launch::run(launcher, LaunchRequest { game, command }).await
     }
 
     async fn restore(&self, query: Option<String>, version: Option<u64>, flags: RestoreFlags) -> CliResult {
@@ -726,6 +897,7 @@ impl App {
         let choice = version.map_or(VersionChoice::Latest, VersionChoice::Seq);
         let options = RestoreOptions {
             steam_cloud: flags.steam_cloud,
+            ..RestoreOptions::default()
         };
         let plan = match restorer.plan_restore(game, choice, options).await {
             Ok(plan) => plan,
@@ -1117,6 +1289,25 @@ fn confirm(question: &str) -> bool {
     }
 }
 
+/// Une option de lancement mal recopiée ne doit pas empêcher le jeu de démarrer.
+fn launch_anyway(raw: &[OsString]) -> Option<Vec<OsString>> {
+    if raw.first()? != "run" {
+        return None;
+    }
+    let split = raw.iter().position(|arg| arg == "--")?;
+    let command = raw[split + 1..].to_vec();
+    (!command.is_empty()).then_some(command)
+}
+
+fn server_game<'a>(
+    server: &'a [savesync_core::api::GameSummary],
+    game: &DetectedGame,
+) -> Option<&'a savesync_core::api::GameSummary> {
+    server
+        .iter()
+        .find(|s| s.key == game.key || s.aliases.contains(&game.key))
+}
+
 fn scan_with(host: &Host, steam: &[PathBuf], manifest: Option<&Manifest>) -> Vec<DetectedGame> {
     let mut options = ScanOptions::new(host.clone());
     options.manifest = manifest;
@@ -1161,7 +1352,7 @@ mod tests {
     use super::*;
 
     fn parse(line: &str) -> Result<Args, String> {
-        parse_args(line.split_whitespace().map(str::to_owned))
+        parse_args(line.split_whitespace().map(OsString::from))
     }
 
     #[test]
@@ -1217,6 +1408,36 @@ mod tests {
         assert!(matches!(parse("unlink").unwrap().command, Command::Unlink));
         assert!(parse("unlink maintenant").is_err());
         assert!(parse("backup --all --yes").is_err(), "option réservée à restore");
+        assert!(matches!(
+            parse("sync --all").unwrap().command,
+            Command::Sync { game: None }
+        ));
+        assert!(matches!(
+            parse("sync hades").unwrap().command,
+            Command::Sync { game: Some(g) } if g == "hades"
+        ));
+        assert!(parse("sync").is_err());
+        let run = parse("run -- /jeux/hades --fenetre -- x").unwrap();
+        assert!(matches!(
+            run.command,
+            Command::Run { game: None, command } if command == ["/jeux/hades", "--fenetre", "--", "x"]
+        ));
+        assert!(matches!(
+            parse("run celeste -- celeste.sh").unwrap().command,
+            Command::Run { game: Some(g), .. } if g == "celeste"
+        ));
+        assert!(parse("run").is_err(), "commande du jeu obligatoire");
+        assert!(parse("run --").is_err());
+        assert!(parse("backup --all -- x").is_err());
+        let typed = |line: &str| line.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+        assert!(parse("run Hades II -- /jeux/hades --fenetre").is_err());
+        assert_eq!(
+            launch_anyway(&typed("run Hades II -- /jeux/hades --fenetre")),
+            Some(typed("/jeux/hades --fenetre")),
+            "le jeu démarre quand même"
+        );
+        assert_eq!(launch_anyway(&typed("run --")), None);
+        assert_eq!(launch_anyway(&typed("backup -- x")), None);
         assert_eq!(parse("--help").err(), Some(String::new()));
         assert_eq!(parse("").err(), Some(String::new()));
     }

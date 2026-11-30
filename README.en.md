@@ -11,6 +11,9 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 > and restoring everything on a new device. It has not been tried on a real Windows PC or a real
 > Steam Deck yet. The `savesync` command (see [The savesync command](#the-savesync-command))
 > does the same from a terminal.
+>
+> The main branch prepares V1: **automatic retrieval between devices** (PC ↔ Steam Deck), described below. It is not
+> in v0.1.0 and has not been tried on a real Deck yet.
 
 ## The app
 
@@ -24,15 +27,39 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 - **Dashboard**: the status in one line ("Everything is backed up · Tower server · 3 min ago", server unreachable,
   game to review) and the list of games. Games without saves found are folded away.
 - **Game page**: its versions day by day (device, current, kept during a conflict, before restore), **Back up now**,
-  **Restore** with a preview of added and replaced files, then **Undo**. The "Advanced" section opens the save folder
-  and lists file locations.
-- **Day to day**: nothing to do. Each game is backed up 10 s after it closes, every game is checked every 30 min, and
-  pending backups leave as soon as the server is back. Closing the window keeps the app in the notification area; its
-  icon shows the status (up to date, backing up, to review, server unreachable) and its menu offers "Open SaveSync",
-  "Back up now" and "Quit".
+  **Restore** with a preview of added and replaced files, then **Undo**. Each version can get a **label** ("before
+  the final boss") and be **pinned**: a pinned version is never deleted automatically. The "Advanced" section opens
+  the save folder and lists file locations.
+- **Automatic retrieval**: when another device has backed up more recent progress, SaveSync puts it in place on
+  this one, with the game closed, if you have not played here in the meantime ("Récupéré depuis Steam Deck · il y a
+  2 min"). The server is asked every 2 min (an empty answer most of the time), at startup and as soon as it is back.
+  A freshly installed game with no save on this device gets its progress back before its first launch; a Windows game
+  run with Proton must have been launched once first; a reinstalled game whose saves left with it gets them back.
+  Only saves, in the game's known save folders, are put in place without you: a version containing a program, a
+  shortcut or a file elsewhere waits for you to check it in the restore preview. Replaced files are always copied
+  first (30 days, **Undo** button). Games followed by Steam Cloud are never retrieved this way: Steam takes care of
+  them.
+- **Two different playthroughs**: if you played on two devices without the second one receiving the first one's
+  progress (offline, for instance), both playthroughs are kept on the server, no file is replaced and the game shows
+  "⚠ À vérifier". Tapping the badge opens the comparison: device, time, size and file count of each playthrough, and
+  **Garder celle-ci** (keep this one). The other one stays among the versions; nothing is deleted.
 - **Settings**: server (changing server unlinks the device, nothing is deleted on the server), device name, start with
-  the computer (on by default, the app then starts hidden), notifications (problems only by default, all or none) and
-  theme. "Advanced": Steam folder, app data folder, version.
+  the computer (on by default, the app then starts hidden), "retrieve backups from your other devices automatically"
+  (on by default), notifications (problems only by default, all or none; a successful retrieval is only announced in
+  "all" mode) and theme. "Advanced": Steam folder, Steam launch option, app data folder, version.
+
+### Retrieving right before playing (Steam launch option)
+
+So that a Steam game gets the latest progress even when SaveSync was closed, add SaveSync to its launch options: in Steam,
+**Game properties › Launch options**, paste the line shown in SaveSync's settings ("Avancé"), for example:
+
+```
+"/home/deck/Applications/SaveSync.AppImage" run -- %command%
+```
+
+At launch, SaveSync retrieves the game if needed, starts it, waits for it to end, then backs it up. It never prevents
+the game from starting: if the server does not answer within 15 s, the game starts anyway. What happened is written to
+`launch.log`, in the app data folder. The game's exit code is handed back to Steam.
 
 The interface is in French, usable with a keyboard and the Steam Deck controller (arrows, Enter, Escape), with large
 targets and a light or dark theme following the system.
@@ -101,7 +128,7 @@ projects/
 
 | Crate | Purpose |
 |---|---|
-| `crates/savesync-agent` | App core: `detect` (games and saves), `client` (discovery, pairing, server calls), `state` (local data), `engine` (backup and game session watching), `restore` (restore, safety copies, undo) |
+| `crates/savesync-agent` | App core: `detect` (games and saves), `client` (discovery, pairing, server calls), `state` (local data), `engine` (backup and game session watching), `restore` (restore, safety copies, undo), `sync` (retrieval from other devices, two different playthroughs), `launch` (Steam launch option) |
 | `crates/savesync-cli` | The `savesync` command: backup and restore from a terminal |
 | `crates/savesync-app` | Tauri 2 app (`SaveSync` binary): background agent, notification icon, commands called by the interface |
 | `ui/` | Interface in Svelte 5, Vite and TypeScript, built into `ui/dist` |
@@ -146,7 +173,9 @@ cargo run -p savesync-cli -- find
 | `savesync status` | Server state, pending backups, detected games |
 | `savesync backup --all` or `savesync backup <game>` | Backs up every game now, or a single one (name or identifier, for example `steam:504230`) |
 | `savesync versions <game>` | Versions of the game kept on the server |
-| `savesync watch` | Stays in the foreground: each Steam game is backed up 10 s after it closes, every game is checked every 30 min, and pending backups leave as soon as the server is back (Ctrl+C to stop) |
+| `savesync watch` | Stays in the foreground: each Steam game is backed up 10 s after it closes, every game is checked every 30 min, pending backups leave as soon as the server is back, and more recent progress from your other devices is retrieved, with the game closed (Ctrl+C to stop) |
+| `savesync sync --all` or `savesync sync <game>` | Retrieves more recent progress from your other devices and sends this device's; two different playthroughs are both kept |
+| `savesync run [game] -- <command>` | Retrieves the game if needed, runs the command, waits for it to end, then backs up. As a Steam launch option: `savesync run -- %command%` |
 | `savesync restore <game> [--version n]` | Restores the game's latest version, or the given one (number shown by `savesync versions`). A preview lists the files added and replaced, then asks for confirmation |
 | `savesync restore --all` | New device: restores the latest version of every game installed here. Games not installed yet, or never launched on this device, wait: run the command again once they are installed |
 | `savesync undo <game>` | Undoes the game's last restore: its previous files are put back. An undo can itself be undone |

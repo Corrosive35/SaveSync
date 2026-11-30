@@ -45,12 +45,19 @@ export type PairingResult =
 
 export type RowState = 'busy' | 'error' | 'review' | 'queued' | 'ok' | 'new';
 
+export interface RetrievedView {
+  deviceName: string | null;
+  atMs: number;
+  seq: number;
+}
+
 export interface GameRow {
   key: string;
   name: string;
   state: RowState;
   lastBackupMs: number | null;
   message: string | null;
+  retrieved: RetrievedView | null;
 }
 
 export interface UntrackedRow {
@@ -71,6 +78,7 @@ export interface VersionView {
   id: string;
   seq: number;
   createdAtMs: number;
+  capturedAtMs: number;
   deviceName: string | null;
   reason: VersionReason;
   pinned: boolean;
@@ -90,6 +98,8 @@ export interface LastRestoreView {
   createdAtMs: number;
   versionSeq: number | null;
   finished: boolean;
+  retrieved: boolean;
+  retrievedFrom: string | null;
 }
 
 export interface GameDetailView {
@@ -107,9 +117,29 @@ export interface GameDetailView {
   needsConfirmation: boolean;
   untracked: string | null;
   lastRestore: LastRestoreView | null;
+  retrieved: RetrievedView | null;
+  manualWaiting: VersionView | null;
   locations: LocationView[];
   moreLocations: number;
   folder: string | null;
+}
+
+export interface ReviewSideView {
+  version: VersionView;
+  here: boolean;
+  thisDevice: boolean;
+}
+
+export interface ReviewView {
+  key: string;
+  name: string;
+  needsReview: boolean;
+  sides: ReviewSideView[];
+}
+
+export interface UnusualView {
+  path: string;
+  reason: 'program' | 'outside';
 }
 
 export interface FileChangeView {
@@ -131,6 +161,7 @@ export interface PreviewView {
   moreFiles: number;
   kept: number;
   blockers: string[];
+  unusual: UnusualView[];
   steamCloudOnly: boolean;
   savesLocalFirst: boolean;
   currentKept: boolean;
@@ -200,6 +231,7 @@ export interface SettingsView {
   deviceName: string;
   autostart: boolean;
   notifications: NotifyMode;
+  autoRetrieve: boolean;
   theme: Theme;
   steamDir: string | null;
   steamFound: string[];
@@ -207,6 +239,7 @@ export interface SettingsView {
   appVersion: string;
   attribution: string;
   manifestUsed: boolean;
+  launchOption: string | null;
 }
 
 export const api = {
@@ -224,15 +257,20 @@ export const api = {
   gameDetail: (key: string) => invoke<GameDetailView>('game_detail', { key }),
   gameVersions: (key: string, beforeSeq: number) => invoke<VersionView[]>('game_versions', { key, beforeSeq }),
   backupGame: (key: string) => invoke<ActionDone>('backup_game', { key }),
-  planRestore: (key: string, seq: number, steamCloud: boolean) =>
-    invoke<PreviewView>('plan_restore', { key, seq, steamCloud }),
+  planRestore: (key: string, version: string, steamCloud: boolean) =>
+    invoke<PreviewView>('plan_restore', { key, version, steamCloud }),
   applyRestore: (planId: number) => invoke<ActionDone>('apply_restore', { planId }),
   undoRestore: (key: string) => invoke<ActionDone>('undo_restore', { key }),
+  reviewGame: (key: string) => invoke<ReviewView>('review_game', { key }),
+  keepVersion: (key: string, version: string) => invoke<ActionDone>('keep_version', { key, version }),
+  updateVersion: (key: string, version: string, pinned: boolean | null, label: string | null) =>
+    invoke<VersionView>('update_version', { key, version, pinned, label }),
   openSaveFolder: (key: string) => invoke<void>('open_save_folder', { key }),
   openDataFolder: () => invoke<void>('open_data_folder'),
   getSettings: () => invoke<SettingsView>('get_settings'),
   setAutostart: (enabled: boolean) => invoke<void>('set_autostart', { enabled }),
   setNotifications: (mode: NotifyMode) => invoke<void>('set_notifications', { mode }),
+  setAutoRetrieve: (enabled: boolean) => invoke<void>('set_auto_retrieve', { enabled }),
   setTheme: (theme: Theme) => invoke<void>('set_theme', { theme }),
   setSteamDir: (path: string | null) => invoke<void>('set_steam_dir', { path }),
   unlink: () => invoke<void>('unlink'),

@@ -2,23 +2,29 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use savesync_agent::client::ClientError;
 use savesync_agent::detect::DetectedGame;
 use savesync_agent::engine::{BackupOutcome, SkipReason};
-use savesync_agent::restore::{self, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
-use savesync_core::api::{ErrorCode, GameSummary, ListSnapshotsQuery};
-use savesync_core::{GameKey, SnapshotReason};
+use savesync_agent::restore::{self, Blocker, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
+use savesync_agent::sync::Syncer;
+use savesync_core::api::{ErrorCode, GameSummary, ListSnapshotsQuery, UpdateSnapshotRequest};
+use savesync_core::{GameKey, SnapshotId, SnapshotReason};
 
 use super::{Agent, Origin, SERVER_FRESH};
 use crate::text;
 use crate::view::{
-    self, ActionDone, DashboardView, GameDetailView, GameFacts, LastRestoreView, PreviewView, VersionView,
-    preview_view, row_state, server_game, untracked_reason, version_view,
+    self, ActionDone, DashboardView, GameDetailView, GameFacts, LastRestoreView, PreviewView, ReviewView, VersionView,
+    preview_view, retrieved_view, review_view, row_state, server_game, untracked_reason, version_view,
 };
 
 pub const VERSIONS_PAGE: u32 = 30;
 
 fn parse_key(key: &str) -> Result<GameKey, String> {
     key.parse().map_err(|_| text::UNKNOWN_GAME.to_owned())
+}
+
+fn parse_version(id: &str) -> Result<SnapshotId, String> {
+    id.parse().map_err(|_| text::VERSION_GONE.to_owned())
 }
 
 impl Agent {
@@ -32,6 +38,10 @@ impl Agent {
             .iter()
             .filter_map(|g| Some((g.key.clone(), self.state.head(&g.key).ok()??.updated_at_ms.0)))
             .collect();
+        let retrievals = games
+            .iter()
+            .filter_map(|g| Some((g.key.clone(), self.state.last_retrieval(&g.key).ok()??)))
+            .collect();
         let inner = self.lock();
         let mut busy: BTreeSet<GameKey> = inner.busy.keys().cloned().collect();
         for game in games {
@@ -44,6 +54,7 @@ impl Agent {
             errors: inner.errors.clone(),
             queued,
             local_heads,
+            retrievals,
         }
     }
 
@@ -63,6 +74,16 @@ impl Agent {
         if let Some(game) = games.iter().find(|g| &g.key == key) {
             return Ok(game.clone());
         }
+        let games = self.games(true).await;
+        games
+            .iter()
+            .find(|g| &g.key == key)
+            .cloned()
+            .ok_or_else(|| text::UNKNOWN_GAME.to_owned())
+    }
+
+    /// Les fichiers ont pu changer depuis le dernier scan : une action demandée regarde l'état actuel.
+    async fn detected_now(&self, key: &GameKey) -> Result<DetectedGame, String> {
         let games = self.games(true).await;
         games
             .iter()
@@ -103,17 +124,26 @@ impl Agent {
         let (state, last_backup_ms, message) = row_state(&game, summary.as_ref(), &facts);
         let head = summary.as_ref().and_then(|s| s.head.as_ref());
         let head_id = head.map(|h| h.id);
+        let retrieval = facts.retrievals.get(&key);
         let last_restore = restore::safety_copies(&self.state)
             .into_iter()
             .filter(|copy| copy.game == key)
             .max_by_key(|copy| copy.created_at_ms)
-            .map(|copy| LastRestoreView {
-                created_at_ms: copy.created_at_ms.0,
-                version_seq: match copy.cause {
-                    SafetyCause::Restore { version_seq, .. } => Some(version_seq),
-                    SafetyCause::Undo => None,
-                },
-                finished: copy.finished,
+            .map(|copy| {
+                let retrieved = match (&copy.cause, retrieval) {
+                    (SafetyCause::Restore { version_id, .. }, Some(r)) => *version_id == r.snapshot_id,
+                    _ => false,
+                };
+                LastRestoreView {
+                    created_at_ms: copy.created_at_ms.0,
+                    version_seq: match copy.cause {
+                        SafetyCause::Restore { version_seq, .. } => Some(version_seq),
+                        SafetyCause::Undo => None,
+                    },
+                    finished: copy.finished,
+                    retrieved,
+                    retrieved_from: retrieval.filter(|_| retrieved).and_then(|r| r.device_name.clone()),
+                }
             });
         let (locations, more_locations) = view::locations(&game);
         Ok(GameDetailView {
@@ -131,6 +161,11 @@ impl Agent {
             needs_confirmation: game.needs_confirmation(),
             untracked: untracked_reason(&game).map(str::to_owned),
             last_restore,
+            retrieved: retrieved_view(&key, summary.as_ref(), &facts),
+            manual_waiting: self
+                .manual_waiting(&key)
+                .and_then(|id| versions.iter().find(|v| v.id == id))
+                .map(|v| version_view(v, head_id.as_ref())),
             locations,
             more_locations,
             folder: view::save_folder(&game).map(|p| p.display().to_string()),
@@ -171,7 +206,7 @@ impl Agent {
     pub async fn backup_game(&self, key: &str) -> Result<ActionDone, String> {
         let key = parse_key(key)?;
         let engine = self.engine()?;
-        let game = self.detected(&key).await?;
+        let game = self.detected_now(&key).await?;
         self.set_busy(&game, true);
         let result = engine
             .backup(&game, SnapshotReason::Manual)
@@ -204,13 +239,21 @@ impl Agent {
         })
     }
 
-    pub async fn plan_restore(&self, key: &str, seq: u64, steam_cloud: bool) -> Result<PreviewView, String> {
+    pub async fn plan_restore(&self, key: &str, version: &str, steam_cloud: bool) -> Result<PreviewView, String> {
         let key = parse_key(key)?;
+        let version = parse_version(version)?;
         let engine = self.engine()?;
         let game = self.detected(&key).await?;
         let restorer = Restorer::new(&engine, self.host.clone(), (self.probe)());
         let plan = restorer
-            .plan_restore(&game, VersionChoice::Seq(seq), RestoreOptions { steam_cloud })
+            .plan_restore(
+                &game,
+                VersionChoice::Id(version),
+                RestoreOptions {
+                    steam_cloud,
+                    ..RestoreOptions::default()
+                },
+            )
             .await
             .map_err(|e| self.restore_failed(&e))?;
         let mut inner = self.lock();
@@ -260,6 +303,112 @@ impl Agent {
             message,
             undo_key: Some(report.game.to_string()),
         })
+    }
+
+    pub async fn review(&self, key: &str) -> Result<ReviewView, String> {
+        let key = parse_key(key)?;
+        let engine = self.engine()?;
+        let game = self.detected_now(&key).await.ok();
+        let syncer = Syncer::new(&engine, self.host.clone(), (self.probe)());
+        let sides = syncer
+            .review(&key, game.as_ref())
+            .await
+            .map_err(|e| self.restore_failed(&e))?;
+        let summary = engine.client().game(&key).await.ok().flatten();
+        let name = game
+            .as_ref()
+            .map(|g| g.name.clone())
+            .or_else(|| summary.as_ref().map(|s| s.name.clone()))
+            .unwrap_or_else(|| key.to_string());
+        let device = self.link().map(|l| l.device_id);
+        let needs_review = summary.is_some_and(|s| s.needs_review);
+        Ok(review_view(&key, &name, needs_review, &sides, device))
+    }
+
+    pub async fn keep_version(&self, key: &str, version: &str) -> Result<ActionDone, String> {
+        let key = parse_key(key)?;
+        let version = parse_version(version)?;
+        let engine = self.engine()?;
+        let game = self.detected_now(&key).await?;
+        let syncer = Syncer::new(&engine, self.host.clone(), (self.probe)());
+        self.lock().restoring = Some(game.name.clone());
+        self.changed();
+        let result = syncer.keep_version(&game, version).await;
+        self.lock().restoring = None;
+        let report = result.map_err(|e| match &e {
+            RestoreError::Client(ClientError::HeadMoved(_)) => text::HEAD_MOVED.to_owned(),
+            RestoreError::Client(client) if client.is_forbidden() => text::FORBIDDEN.to_owned(),
+            _ => self.restore_failed(&e),
+        });
+        self.refresh_server().await;
+        let report = report?;
+        if let Some(created) = &report.created {
+            let label = text::kept_label(report.kept.device_name.as_deref());
+            let update = UpdateSnapshotRequest {
+                label: Some(label),
+                pinned: None,
+            };
+            let _ = engine.client().update_snapshot(&key, &created.id, &update).await;
+        }
+        let elsewhere = report
+            .not_written
+            .iter()
+            .any(|b| matches!(b, Blocker::NotInstalled | Blocker::PrefixMissing));
+        let to_check = report
+            .not_written
+            .iter()
+            .any(|b| matches!(b, Blocker::UnusualFiles(_) | Blocker::UnknownLocations));
+        Ok(match report.restored {
+            None if to_check => ActionDone {
+                message: text::KEPT_TO_CHECK.into(),
+                undo_key: None,
+            },
+            Some(done) => ActionDone {
+                message: text::KEPT_AND_PUT_BACK.into(),
+                undo_key: done.safety_copy.map(|_| key.to_string()),
+            },
+            None if elsewhere => ActionDone {
+                message: text::KEPT_ELSEWHERE.into(),
+                undo_key: None,
+            },
+            None => ActionDone {
+                message: text::KEPT.into(),
+                undo_key: None,
+            },
+        })
+    }
+
+    pub async fn update_version(
+        &self,
+        key: &str,
+        version: &str,
+        pinned: Option<bool>,
+        label: Option<String>,
+    ) -> Result<VersionView, String> {
+        let key = parse_key(key)?;
+        let version = parse_version(version)?;
+        let engine = self.engine()?;
+        let label = label.map(|l| l.trim().to_owned());
+        if label.as_ref().is_some_and(|l| l.chars().count() > text::LABEL_MAX) {
+            return Err(text::LABEL_TOO_LONG.into());
+        }
+        let unpinning = pinned == Some(false);
+        let update = UpdateSnapshotRequest { pinned, label };
+        let summary = engine
+            .client()
+            .update_snapshot(&key, &version, &update)
+            .await
+            .map_err(|e| match e.code() {
+                Some(ErrorCode::NotFound) => text::VERSION_GONE.to_owned(),
+                Some(ErrorCode::BadRequest) => text::LABEL_INVALID.to_owned(),
+                Some(ErrorCode::Forbidden) if unpinning => text::UNPIN_FORBIDDEN.to_owned(),
+                _ => {
+                    self.client_failed(&e);
+                    text::client_error(&e)
+                }
+            })?;
+        let head = engine.client().game(&key).await.ok().flatten().and_then(|g| g.head);
+        Ok(version_view(&summary, head.as_ref().map(|h| &h.id)))
     }
 
     fn restore_failed(&self, error: &RestoreError) -> String {

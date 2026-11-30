@@ -55,6 +55,10 @@ export function dayLabel(ms: number, now: number = Date.now()): string {
   return capitalize((sameYear ? dayFormat : dayYearFormat).format(new Date(ms)));
 }
 
+export function dayAndTime(ms: number, now: number = Date.now()): string {
+  return `${dayLabel(ms, now)} à ${timeOfDay(ms)}`;
+}
+
 export function versionDate(ms: number, now: number = Date.now()): string {
   const days = calendarDays(ms, now);
   if (days <= 0) return `d'aujourd'hui à ${timeOfDay(ms)}`;

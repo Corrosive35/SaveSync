@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  dayAndTime,
   dayLabel,
   fileCounts,
   groupByDay,
@@ -101,5 +102,13 @@ describe('textes', () => {
     expect(hue('Hades')).toBe(hue('Hades'));
     expect(hue('Hades')).toBeGreaterThanOrEqual(0);
     expect(hue('Hades')).toBeLessThan(360);
+  });
+});
+
+describe('date et heure', () => {
+  it('se lit seule, sous un temps relatif', () => {
+    expect(dayAndTime(at(29, 13, 43), now)).toBe("Aujourd'hui à 13:43");
+    expect(dayAndTime(at(28, 21, 40), now)).toBe('Hier à 21:40');
+    expect(dayAndTime(at(26, 9, 5), now)).toBe('Jeudi 26 novembre à 09:05');
   });
 });

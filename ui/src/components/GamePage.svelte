@@ -9,8 +9,9 @@
   import Icon from './Icon.svelte';
   import RestorePreview from './RestorePreview.svelte';
   import Thumb from './Thumb.svelte';
+  import VersionOptions from './VersionOptions.svelte';
 
-  let { key, onBack }: { key: string; onBack: () => void } = $props();
+  let { key, onBack, onReview }: { key: string; onBack: () => void; onReview: () => void } = $props();
 
   let detail = $state<GameDetailView | null>(null);
   let versions = $state<VersionView[]>([]);
@@ -19,6 +20,7 @@
   let saving = $state(false);
   let loadingMore = $state(false);
   let previewing = $state<VersionView | null>(null);
+  let editing = $state<VersionView | null>(null);
   let now = $state(Date.now());
 
   const groups = $derived(groupByDay(versions, (v) => v.createdAtMs, now));
@@ -96,6 +98,17 @@
     (button ?? document.querySelector<HTMLElement>('main button'))?.focus();
   }
 
+  async function closeOptions(updated: VersionView | null) {
+    const version = editing;
+    editing = null;
+    if (updated) {
+      versions = versions.map((v) => (v.id === updated.id ? updated : v));
+      showToast({ message: t.versionSaved });
+    }
+    await tick();
+    if (version) document.querySelector<HTMLElement>(`[data-options="${version.seq}"]`)?.focus();
+  }
+
   /** Une version « conflit » est la partie qui a pris la place de l'actuelle : c'est la précédente qui a été gardée. */
   function tags(version: VersionView): string[] {
     const list: string[] = [];
@@ -104,7 +117,6 @@
     if (version.pinned) list.push(t.pinned);
     if (index > 0 && versions[index - 1].reason === 'conflict') list.push(t.conflict);
     if (version.reason === 'pre_restore') list.push(t.preRestore);
-    if (version.label) list.push(`« ${version.label} »`);
     return list;
   }
 
@@ -117,7 +129,7 @@
     const unlisten = on('games-changed', () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        if (!previewing && !saving) load();
+        if (!previewing && !editing && !saving) load();
       }, 800);
     });
     const clock = setInterval(() => (now = Date.now()), 30_000);
@@ -150,6 +162,10 @@
         </div>
         {#if detail.state === 'review'}
           <p class="notice warn"><strong>{t.stateReview}.</strong> {t.reviewHelp}</p>
+          <button class="primary wide" onclick={onReview}>
+            <Icon name="alert" />
+            {t.compare}
+          </button>
         {:else if detail.state === 'error' && detail.message}
           <p class="notice warn"><strong>{t.stateReview}.</strong> {detail.message}</p>
         {:else if detail.state === 'queued'}
@@ -158,17 +174,38 @@
         {#if detail.untracked}
           <p class="notice">{detail.untracked}.</p>
         {:else}
-          <button class="primary wide" onclick={backupNow} disabled={saving || detail.state === 'busy'}>
+          <button
+            class="wide"
+            class:primary={detail.state !== 'review'}
+            onclick={backupNow}
+            disabled={saving || detail.state === 'busy'}
+          >
             {#if saving || detail.state === 'busy'}<span class="spinner"></span>{/if}
             {t.backupNow}
           </button>
         {/if}
       </section>
 
+      {#if detail.manualWaiting}
+        {@const waiting = detail.manualWaiting}
+        <div class="notice warn stack">
+          <p>{t.manualWaiting(waiting.deviceName)}</p>
+          <div class="actions">
+            <button onclick={() => (previewing = waiting)}>{t.checkVersion}</button>
+          </div>
+        </div>
+      {/if}
+
       {#if detail.lastRestore && !detail.lastRestore.finished}
         <div class="notice danger row wrap">
           <span class="grow">{t.interrupted}</span>
           <button onclick={undo}>{t.putBack}</button>
+        </div>
+      {:else if detail.lastRestore?.retrieved}
+        <div class="card row wrap last-restore">
+          <Icon name="sync" />
+          <span class="grow">{t.retrievedFrom(detail.lastRestore.retrievedFrom, relativeTime(detail.lastRestore.createdAtMs, now))}</span>
+          <button class="ghost" onclick={undo}>{t.undo}</button>
         </div>
       {:else if detail.lastRestore}
         <div class="card row wrap last-restore">
@@ -207,9 +244,21 @@
                         {#each tags(version) as tag (tag)}
                           <span class="tag" class:current={tag === t.current}>{tag}</span>
                         {/each}
+                        {#if version.label}
+                          <span class="tag label">« {version.label} »</span>
+                        {/if}
                         <span class="muted small">{plural(version.fileCount, 'fichier', 'fichiers')} · {size(version.totalSize)}</span>
                       </p>
                     </div>
+                    <button
+                      class="ghost options"
+                      data-options={version.seq}
+                      onclick={() => (editing = version)}
+                      aria-label={t.versionOptionsLabel(versionDate(version.createdAtMs, now))}
+                      title={t.versionOptions}
+                    >
+                      <Icon name={version.pinned ? 'pin' : 'more'} size={22} />
+                    </button>
                     <button
                       data-version={version.seq}
                       onclick={() => (previewing = version)}
@@ -262,6 +311,10 @@
       </details>
     {/if}
   </main>
+{/if}
+
+{#if editing}
+  <VersionOptions gameKey={key} version={editing} onClose={closeOptions} />
 {/if}
 
 <style>
@@ -327,7 +380,7 @@
   .versions li {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
     min-height: 64px;
     padding: 8px 0;
   }
@@ -342,6 +395,13 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .options {
+    width: 48px;
+    padding: 0;
+    flex: none;
+    color: var(--muted);
   }
 
   .time {
@@ -369,6 +429,12 @@
   .tag.current {
     background: var(--ok-soft);
     color: var(--ok);
+  }
+
+  .tag.label {
+    background: var(--accent-soft);
+    color: var(--accent);
+    overflow-wrap: anywhere;
   }
 
   .advanced summary {

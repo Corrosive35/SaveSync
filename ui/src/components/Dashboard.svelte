@@ -12,11 +12,13 @@
   let {
     status,
     onOpenGame,
+    onOpenReview,
     onSettings,
     onRelink,
   }: {
     status: StatusView;
     onOpenGame: (key: string) => void;
+    onOpenReview: (key: string) => void;
     onSettings: () => void;
     onRelink: () => void;
   } = $props();
@@ -90,6 +92,7 @@
       case 'error':
         return row.message ?? '';
       default:
+        if (row.retrieved) return t.retrievedLine(row.retrieved.deviceName, relativeTime(row.retrieved.atMs, now));
         return row.lastBackupMs ? relativeTime(row.lastBackupMs, now) : '';
     }
   }
@@ -164,7 +167,7 @@
     <ul class="card games" aria-label={t.upToDateGames}>
       {#each view.games as row (row.key)}
         <li>
-          <button class="game" onclick={() => onOpenGame(row.key)}>
+          <button class="game" onclick={() => (row.state === 'review' ? onOpenReview : onOpenGame)(row.key)}>
             <Thumb name={row.name} />
             <span class="info">
               <span class="name">{row.name}</span>

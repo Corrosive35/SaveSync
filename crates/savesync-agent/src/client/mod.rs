@@ -1,12 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use savesync_core::api::{
     API_VERSION, ConflictBody, CreateSnapshotRequest, CreateSnapshotResponse, ErrorBody, ErrorCode, GameList,
     GameSummary, ListSnapshotsQuery, MAX_MISSING_QUERY, MissingBlobsRequest, MissingBlobsResponse, ServerInfo,
-    SnapshotDetail, SnapshotList, routes,
+    SnapshotDetail, SnapshotList, SnapshotSummary, UpdateGameRequest, UpdateSnapshotRequest, routes,
 };
 use savesync_core::pairing::{CertFingerprint, DeviceToken};
 use savesync_core::{GameKey, Sha256, Sha256Hasher, SnapshotId};
@@ -77,6 +77,12 @@ impl std::fmt::Debug for ServerClient {
             .field("linked", &self.token.is_some())
             .finish()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GamesFetch {
+    Unchanged,
+    Changed { list: GameList, etag: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +166,41 @@ impl ServerClient {
 
     pub async fn games(&self) -> Result<GameList, ClientError> {
         self.send_json(self.authed(Method::GET, routes::GAMES)?).await
+    }
+
+    pub async fn games_if_changed(&self, etag: Option<&str>) -> Result<GamesFetch, ClientError> {
+        let mut request = self.authed(Method::GET, routes::GAMES)?;
+        if let Some(etag) = etag {
+            request = request.header(IF_NONE_MATCH, etag);
+        }
+        let response = self.send(request).await?;
+        if response.status() == StatusCode::NOT_MODIFIED {
+            return Ok(GamesFetch::Unchanged);
+        }
+        let etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let list = read_json(response).await?;
+        Ok(GamesFetch::Changed { list, etag })
+    }
+
+    pub async fn update_game(&self, key: &GameKey, update: &UpdateGameRequest) -> Result<GameSummary, ClientError> {
+        let path = routes::GAME.replace("{key}", &encode_segment(&key.to_string()));
+        self.send_json(self.authed(Method::PATCH, &path)?.json(update)).await
+    }
+
+    pub async fn update_snapshot(
+        &self,
+        key: &GameKey,
+        id: &SnapshotId,
+        update: &UpdateSnapshotRequest,
+    ) -> Result<SnapshotSummary, ClientError> {
+        let path = routes::GAME_SNAPSHOT
+            .replace("{key}", &encode_segment(&key.to_string()))
+            .replace("{snapshot_id}", &id.to_string());
+        self.send_json(self.authed(Method::PATCH, &path)?.json(update)).await
     }
 
     pub async fn game(&self, key: &GameKey) -> Result<Option<GameSummary>, ClientError> {
@@ -308,7 +349,7 @@ fn verify(expected: &Sha256, actual: Sha256) -> Result<(), ClientError> {
 
 async fn check(response: Response) -> Result<Response, ClientError> {
     let status = response.status();
-    if status.is_success() {
+    if status.is_success() || status == StatusCode::NOT_MODIFIED {
         return Ok(response);
     }
     let bytes = response.bytes().await.unwrap_or_default();

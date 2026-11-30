@@ -3,8 +3,11 @@
 pub mod client;
 pub mod detect;
 pub mod engine;
+pub mod launch;
 pub mod restore;
+pub mod retry;
 pub mod state;
+pub mod sync;
 
 pub use savesync_core;
 

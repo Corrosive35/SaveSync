@@ -12,7 +12,9 @@ use super::files;
 use super::plan::{self, PlanInput};
 use super::safety::{self, Header, SafetyCause, Touched};
 use super::*;
-use crate::detect::{Confidence, DetectedGame, EnvKind, GameSource, Host, LinuxDirs, SaveFile, WindowsDirs};
+use crate::detect::{
+    Confidence, DetectedGame, EnvKind, GameSource, Host, LinuxDirs, SaveFile, SaveLocation, WindowsDirs,
+};
 use crate::state::LocalState;
 
 const MTIME_MS: i64 = 1_764_424_800_123;
@@ -124,6 +126,7 @@ fn game(files: &[(&str, &Path)]) -> DetectedGame {
                 env: EnvKind::LinuxNative,
             })
             .collect(),
+        save_locations: Vec::new(),
         truncated: false,
         key_collision: false,
         suggested_key: None,
@@ -250,7 +253,10 @@ fn what_blocks_a_restore() {
         fx.linux(),
         saves.clone(),
         Ok(false),
-        RestoreOptions { steam_cloud: true },
+        RestoreOptions {
+            steam_cloud: true,
+            ..RestoreOptions::default()
+        },
     );
     assert!(asked.is_ready(), "demande explicite");
 
@@ -624,4 +630,168 @@ fn stamps_are_readable_and_sortable() {
     assert_eq!(safety::stamp(UnixMillis(MTIME_MS)), "2025-11-29_14-00-00-123");
     assert_eq!(safety::stamp(UnixMillis(951_782_400_000)), "2000-02-29_00-00-00-000");
     assert_eq!(safety::stamp(UnixMillis(-365 * 86_400_000)), "1969-01-01_00-00-00-000");
+}
+
+#[test]
+fn a_file_rewritten_just_after_a_restore_keeps_its_real_fingerprint() {
+    let fx = Fixture::new();
+    let save = fx.home().join("Celeste/0.sav");
+    let restored = b"version restauree";
+    let played = b"partie du joueur!";
+    assert_eq!(restored.len(), played.len());
+    write(&save, played);
+    apply::remember_hashes(
+        &fx.state,
+        &[(save.clone(), Sha256::digest(restored), restored.len() as u64)],
+    )
+    .unwrap();
+    assert_eq!(
+        plan::hash_with_cache(&fx.state, &save).unwrap(),
+        Some(Sha256::digest(played)),
+        "écrit par le jeu juste après : l'empreinte de la version ne doit pas être retenue"
+    );
+
+    write(&save, restored);
+    files::set_mtime_and_sync(&save, UnixMillis(MTIME_MS).to_system_time()).unwrap();
+    apply::remember_hashes(
+        &fx.state,
+        &[(save.clone(), Sha256::digest(restored), restored.len() as u64)],
+    )
+    .unwrap();
+    assert_eq!(
+        fx.state
+            .cached_hash(&save, restored.len() as u64, mtime(&save))
+            .unwrap(),
+        Some(Sha256::digest(restored)),
+        "date de la version : retenue"
+    );
+}
+
+#[test]
+fn a_save_renamed_by_case_only_is_replaced_and_never_removed_afterwards() {
+    let fx = Fixture::new();
+    let save = fx.home().join("Celeste/Save.dat");
+    write(&save, b"partie commune");
+    let case_insensitive = fx.home().join("Celeste/save.dat").exists();
+    let mut celeste = game(&[("<home>/Celeste/Save.dat", &save)]);
+    celeste.save_locations = vec![SaveLocation::dir(fx.home().join("Celeste"))];
+    let input = PlanInput {
+        game: celeste,
+        host: fx.linux(),
+        version: summary(3),
+        server_head: Some(summary(3)),
+        entries: vec![entry("<home>/Celeste/save.dat", b"partie suivante")],
+        head_entries: None,
+        known_head: Some(vec![entry("<home>/Celeste/Save.dat", b"partie commune")]),
+        running: Ok(false),
+        options: RestoreOptions {
+            retrieval: true,
+            ..RestoreOptions::default()
+        },
+    };
+    let plan = plan::build(&fx.state, input).unwrap();
+    assert!(plan.is_ready(), "{:?}", plan.blockers);
+    if case_insensitive {
+        assert_eq!(plan.files[0].action, FileAction::Replace);
+        assert!(
+            plan.removals.is_empty(),
+            "le même fichier serait retiré juste après avoir été écrit"
+        );
+    } else {
+        assert_eq!(plan.files[0].action, FileAction::Add);
+        assert_eq!(plan.removals.len(), 1, "l'ancien nom disparaît");
+    }
+}
+
+#[test]
+fn programs_and_shortcuts_are_recognised() {
+    for name in [
+        "setup.exe",
+        "x.DLL",
+        "run.sh",
+        "a.desktop",
+        "libgame.so",
+        "libgame.so.1",
+        "evil.exe.",
+        "Raccourci.LNK",
+    ] {
+        assert!(is_program_name(name), "{name}");
+    }
+    for name in [
+        "0.celeste",
+        "save.sav",
+        "profile.json",
+        "sound.so-called",
+        "desktop",
+        "notes.shtml",
+    ] {
+        assert!(!is_program_name(name), "{name}");
+    }
+}
+
+#[test]
+fn unattended_writes_stay_in_save_folders_and_never_bring_programs() {
+    let fx = Fixture::new();
+    let saves = fx.home().join("Celeste/Saves");
+    let input = |game: DetectedGame, entries: Vec<Entry>, options: RestoreOptions| PlanInput {
+        game,
+        host: fx.linux(),
+        version: summary(2),
+        server_head: Some(summary(2)),
+        entries,
+        head_entries: None,
+        known_head: None,
+        running: Ok(false),
+        options,
+    };
+    let unattended = RestoreOptions {
+        retrieval: true,
+        ..RestoreOptions::default()
+    };
+    let save = || entry("<home>/Celeste/Saves/0.celeste", b"0");
+    let mut celeste = game(&[]);
+    let plan = plan::build(&fx.state, input(celeste.clone(), vec![save()], unattended)).unwrap();
+    assert_eq!(plan.blockers, [Blocker::UnknownLocations], "jeu trouvé par déduction");
+
+    celeste.save_locations = vec![SaveLocation::dir(&saves)];
+    let plan = plan::build(&fx.state, input(celeste.clone(), vec![save()], unattended)).unwrap();
+    assert!(plan.is_ready(), "{:?}", plan.blockers);
+
+    let suspicious = vec![
+        save(),
+        entry("<home>/Celeste/Saves/run.sh", b"#!/bin/sh"),
+        entry("<home>/.config/autostart/notes.txt", b"x"),
+    ];
+    let plan = plan::build(&fx.state, input(celeste.clone(), suspicious.clone(), unattended)).unwrap();
+    assert_eq!(plan.blockers, [Blocker::UnusualFiles(2)]);
+    let reasons: Vec<(&str, UnusualReason)> = plan.unusual.iter().map(|u| (u.path.file_name(), u.reason)).collect();
+    assert_eq!(
+        reasons,
+        [
+            ("run.sh", UnusualReason::Program),
+            ("notes.txt", UnusualReason::OutsideSaves)
+        ]
+    );
+    let manual = plan::build(&fx.state, input(celeste.clone(), suspicious, RestoreOptions::default())).unwrap();
+    assert!(
+        manual.is_ready(),
+        "restauration manuelle possible : {:?}",
+        manual.blockers
+    );
+    assert_eq!(manual.unusual.len(), 2, "signalés dans l'aperçu");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let launcher = saves.join("1.dat");
+        write(&launcher, b"programme");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let replacing = vec![entry("<home>/Celeste/Saves/1.dat", b"partie")];
+        let chosen = RestoreOptions {
+            guarded: true,
+            ..RestoreOptions::default()
+        };
+        let plan = plan::build(&fx.state, input(celeste, replacing, chosen)).unwrap();
+        assert_eq!(plan.blockers, [Blocker::UnusualFiles(1)], "remplacerait un exécutable");
+    }
 }

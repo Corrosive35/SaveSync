@@ -32,6 +32,7 @@ fn game(key: &str, name: &str, files: &[&str]) -> DetectedGame {
                 env: EnvKind::LinuxNative,
             })
             .collect(),
+        save_locations: Vec::new(),
         truncated: false,
         key_collision: false,
         suggested_key: None,

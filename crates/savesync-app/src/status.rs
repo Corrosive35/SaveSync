@@ -29,6 +29,7 @@ pub struct Facts {
     pub reachable: Option<bool>,
     pub needs_user: Option<String>,
     pub busy: Vec<String>,
+    pub retrieving: Vec<String>,
     pub queued_games: usize,
     pub review: usize,
     pub problems: usize,
@@ -57,7 +58,7 @@ pub fn health(facts: &Facts) -> Health {
         Health::Setup
     } else if facts.needs_user.is_some() {
         Health::NeedsLink
-    } else if !facts.busy.is_empty() {
+    } else if !facts.busy.is_empty() || !facts.retrieving.is_empty() {
         Health::Busy
     } else if facts.reachable == Some(false) {
         Health::Offline
@@ -73,6 +74,7 @@ pub fn headline(health: Health, facts: &Facts) -> String {
         Health::Unlinked => text::STATUS_UNLINKED.into(),
         Health::Setup => text::STATUS_SETUP.into(),
         Health::NeedsLink => text::STATUS_NEEDS_LINK.into(),
+        Health::Busy if facts.busy.is_empty() => text::STATUS_RETRIEVING.into(),
         Health::Busy => text::STATUS_BUSY.into(),
         Health::Offline => text::STATUS_OFFLINE.into(),
         Health::Attention => text::review(facts.review + facts.problems),
@@ -97,7 +99,7 @@ pub fn view(
         queued_games: facts.queued_games,
         review: facts.review,
         problems: facts.problems,
-        busy: facts.busy.clone(),
+        busy: facts.busy.iter().chain(&facts.retrieving).cloned().collect(),
         message: facts.needs_user.clone(),
     }
 }
@@ -223,6 +225,18 @@ mod tests {
         );
         assert_eq!(busy.tray_icon(), TrayIcon::Busy);
         assert_eq!(busy.tooltip(), "SaveSync · Sauvegarde en cours…\nHades, Celeste");
+
+        let retrieving = view(
+            &Facts {
+                retrieving: vec!["Hades".into()],
+                ..linked()
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(retrieving.tray_icon(), TrayIcon::Busy);
+        assert_eq!(retrieving.tooltip(), "SaveSync · Récupération en cours…\nHades");
 
         let unlinked = view(&Facts::default(), None, None, None);
         assert_eq!(unlinked.tray_icon(), TrayIcon::Attention);

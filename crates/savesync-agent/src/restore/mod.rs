@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,18 +13,19 @@ use thiserror::Error;
 
 use crate::client::{ClientError, ServerClient};
 use crate::detect::{DetectedGame, Host};
+use crate::engine::prepare::copy_and_hash;
 use crate::engine::watch::GameProbe;
 use crate::engine::{BackupOutcome, Engine, EngineError, SkipReason};
 use crate::state::{GameLock, KnownHead, LocalState, StateError};
 
 mod apply;
 mod files;
-mod plan;
-mod safety;
+pub(crate) mod plan;
+pub(crate) mod safety;
 #[cfg(test)]
 mod tests;
 
-use apply::{Staged, StagedWrite, io_error};
+use apply::{Staged, StagedRemove, StagedWrite, io_error};
 use files::TargetState;
 use safety::{Header, Touched};
 
@@ -43,6 +45,43 @@ pub enum VersionChoice {
 pub struct RestoreOptions {
     /// Demande explicite : un jeu suivi par Steam Cloud n'est jamais restauré sans elle.
     pub steam_cloud: bool,
+    /// Jamais d'écriture sur une partie que le serveur n'a pas : exige local = dernière version connue.
+    pub retrieval: bool,
+    /// Ne retire que des fichiers inchangés depuis la dernière version connue.
+    pub prune: bool,
+    /// Sans aperçu : seulement des saves, dans les dossiers connus du jeu ici ; jamais un programme ni un raccourci.
+    pub guarded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnusualReason {
+    Program,
+    OutsideSaves,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusualFile {
+    pub path: LogicalPath,
+    pub target: PathBuf,
+    pub reason: UnusualReason,
+}
+
+/// Programmes et raccourcis : une version venue d'un autre appareil ne doit jamais en déposer d'office.
+pub const PROGRAM_EXTENSIONS: [&str; 14] = [
+    "exe", "dll", "com", "bat", "cmd", "ps1", "vbs", "js", "lnk", "scr", "msi", "so", "sh", "desktop",
+];
+
+pub fn is_program_name(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ' ']).to_lowercase();
+    let mut parts = name.split('.').skip(1).peekable();
+    let mut last = None;
+    while let Some(part) = parts.next() {
+        if part == "so" && parts.peek().is_some() {
+            return true;
+        }
+        last = Some(part);
+    }
+    last.is_some_and(|ext| PROGRAM_EXTENSIONS.contains(&ext))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +97,14 @@ pub struct PlannedFile {
     pub target: Option<PathBuf>,
     pub action: FileAction,
     pub(crate) existing: Option<TargetState>,
+    pub(crate) jail: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedRemoval {
+    pub entry: Entry,
+    pub target: PathBuf,
+    pub(crate) existing: TargetState,
     pub(crate) jail: Option<PathBuf>,
 }
 
@@ -88,6 +135,9 @@ pub enum Blocker {
     Symlink(PathBuf),
     NotAFile(PathBuf),
     Unreadable { path: PathBuf, error: String },
+    LocalChanged,
+    UnusualFiles(usize),
+    UnknownLocations,
 }
 
 impl Blocker {
@@ -134,6 +184,17 @@ impl fmt::Display for Blocker {
                 path.display()
             ),
             Self::Unreadable { path, error } => write!(f, "{} illisible ({error})", path.display()),
+            Self::LocalChanged => {
+                f.write_str("les sauvegardes de cet appareil ont changé depuis la dernière version connue")
+            }
+            Self::UnusualFiles(count) => write!(
+                f,
+                "la version contient {count} fichier(s) inhabituel(s) pour une sauvegarde (programme, raccourci ou \
+                 fichier hors des dossiers de sauvegarde du jeu) : restauration manuelle seulement, après vérification"
+            ),
+            Self::UnknownLocations => f.write_str(
+                "les dossiers de sauvegarde de ce jeu sont à confirmer sur cet appareil : restauration manuelle seulement",
+            ),
         }
     }
 }
@@ -152,6 +213,8 @@ pub struct RestorePlan {
     pub version: SnapshotSummary,
     pub server_head: Option<SnapshotSummary>,
     pub files: Vec<PlannedFile>,
+    pub removals: Vec<PlannedRemoval>,
+    pub unusual: Vec<UnusualFile>,
     /// Jamais retirées par une restauration : rien ne se perd.
     pub kept: Vec<PathBuf>,
     pub local_saves: LocalSaves,
@@ -179,7 +242,7 @@ impl RestorePlan {
     }
 
     pub fn has_changes(&self) -> bool {
-        self.files.iter().any(|f| f.action != FileAction::Same)
+        self.files.iter().any(|f| f.action != FileAction::Same) || !self.removals.is_empty()
     }
 
     pub fn saves_local_first(&self) -> bool {
@@ -199,6 +262,61 @@ impl RestorePlan {
     }
 }
 
+pub struct PreparedRestore {
+    _lock: GameLock,
+    plan: RestorePlan,
+    report: RestoreReport,
+    blobs: StagingDir,
+    head: SnapshotSummary,
+}
+
+impl PreparedRestore {
+    pub fn plan(&self) -> &RestorePlan {
+        &self.plan
+    }
+}
+
+struct StagingDir(PathBuf);
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copie locale depuis la zone de préparation, vérifiée : aucun accès réseau pendant la mise en place.
+fn stage_writes(plan: &RestorePlan, blobs: &Path, staged: &mut Staged) -> Result<(), RestoreError> {
+    for file in plan.files.iter().filter(|f| f.action != FileAction::Same) {
+        let Some(target) = file.target.clone() else {
+            return Err(RestoreError::Blocked(vec![Blocker::Unresolvable(
+                file.entry.path.clone(),
+            )]));
+        };
+        let parent = target
+            .parent()
+            .ok_or_else(|| RestoreError::Blocked(vec![Blocker::NotAFile(target.clone())]))?;
+        files::ensure_dir(parent, file.jail.as_deref(), &mut staged.created_dirs)
+            .map_err(io_error(format!("création de {}", parent.display())))?;
+        let temp = files::temp_path(parent);
+        let copied = copy_and_hash(&blobs.join(file.entry.sha256.to_hex()), &temp);
+        staged.writes.push(StagedWrite {
+            target,
+            temp: temp.clone(),
+            sha256: file.entry.sha256,
+            size: file.entry.size,
+            expect: file.existing.unwrap_or(TargetState::Absent),
+        });
+        match copied {
+            Ok((sha256, size)) if sha256 == file.entry.sha256 && size == file.entry.size => {}
+            Ok(_) => return Err(RestoreError::Integrity(temp)),
+            Err(error) => return Err(io_error(format!("écriture de {}", temp.display()))(error)),
+        }
+        files::set_mtime_and_sync(&temp, file.entry.mtime_ms.to_system_time())
+            .map_err(io_error(format!("écriture de {}", temp.display())))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReport {
     pub game: GameKey,
@@ -207,6 +325,7 @@ pub struct RestoreReport {
     pub added: usize,
     pub replaced: usize,
     pub unchanged: usize,
+    pub removed: usize,
     pub saved_first: Option<SnapshotSummary>,
     pub safety_copy: Option<SafetyCopy>,
 }
@@ -373,7 +492,7 @@ impl<'a> Restorer<'a> {
             .map_err(|e| e.to_string())
     }
 
-    async fn lock(&self, game: &GameKey) -> Result<GameLock, RestoreError> {
+    pub(crate) async fn lock(&self, game: &GameKey) -> Result<GameLock, RestoreError> {
         lock_game(self.state(), game, self.lock_wait).await
     }
 
@@ -392,7 +511,7 @@ impl<'a> Restorer<'a> {
         self.plan_from(game, &summary, version, options).await
     }
 
-    async fn plan_from(
+    pub async fn plan_from(
         &self,
         game: &DetectedGame,
         summary: &GameSummary,
@@ -427,7 +546,7 @@ impl<'a> Restorer<'a> {
     }
 
     /// Lu dans le blob du manifeste : son empreinte est vérifiée, la liste des fichiers aussi.
-    async fn version_entries(&self, version: &SnapshotSummary) -> Result<Vec<Entry>, RestoreError> {
+    pub(crate) async fn version_entries(&self, version: &SnapshotSummary) -> Result<Vec<Entry>, RestoreError> {
         let bytes = self.engine.client().fetch_blob(&version.manifest_sha256).await?;
         let manifest =
             SnapshotManifest::from_canonical_json(&bytes).map_err(|_| RestoreError::BadVersion(version.seq))?;
@@ -463,8 +582,14 @@ impl<'a> Restorer<'a> {
         blocking(move || plan::build(&state, input)).await
     }
 
-    /// Le plan est refait verrou pris : l'aperçu a pu vieillir pendant la confirmation.
     pub async fn apply(&self, plan: &RestorePlan) -> Result<RestoreReport, RestoreError> {
+        let prepared = self.prepare(plan).await?;
+        self.finish(prepared).await
+    }
+
+    /// Le plan est refait verrou pris (l'aperçu a pu vieillir) ; tout ce qui passe par le réseau se fait ici,
+    /// dans la zone de préparation : abandonner avant `finish` ne laisse rien chez le jeu.
+    pub async fn prepare(&self, plan: &RestorePlan) -> Result<PreparedRestore, RestoreError> {
         let lock = self.lock(&plan.game).await?;
         let fresh = self
             .build(
@@ -486,6 +611,7 @@ impl<'a> Restorer<'a> {
             added: fresh.count(FileAction::Add),
             replaced: fresh.count(FileAction::Replace),
             unchanged: fresh.count(FileAction::Same),
+            removed: fresh.removals.len(),
             saved_first: None,
             safety_copy: None,
         };
@@ -494,34 +620,64 @@ impl<'a> Restorer<'a> {
         } else if let Some(error) = self.engine.flush_game_locked(&fresh.game, &lock).await? {
             return Err(RestoreError::NotSavedFirst(error.to_string()));
         }
+        let blobs = StagingDir(
+            self.state()
+                .staging_root()
+                .join(format!("restore-{}", uuid::Uuid::new_v4())),
+        );
         if fresh.has_changes() {
-            report.safety_copy = Some(self.write_version(&fresh).await?);
+            self.download(&fresh, &blobs.0).await?;
         }
+        let head = if fresh.options.retrieval {
+            fresh.version.clone()
+        } else {
+            match self.engine.client().game(&fresh.game).await {
+                Ok(Some(game)) => game.head,
+                _ => None,
+            }
+            .or_else(|| fresh.server_head.clone())
+            .unwrap_or_else(|| fresh.version.clone())
+        };
+        Ok(PreparedRestore {
+            _lock: lock,
+            plan: fresh,
+            report,
+            blobs,
+            head,
+        })
+    }
 
+    /// Sans réseau : une fois commencée, la mise en place va au bout, ou remet tout comme avant.
+    pub async fn finish(&self, prepared: PreparedRestore) -> Result<RestoreReport, RestoreError> {
+        let PreparedRestore {
+            _lock: lock,
+            plan,
+            mut report,
+            blobs,
+            head,
+        } = prepared;
+        if plan.has_changes() {
+            report.safety_copy = Some(self.write_version(&plan, &blobs.0).await?);
+        }
         let state = Arc::clone(self.state());
-        let written: Vec<(PathBuf, Sha256)> = fresh
+        let written: Vec<(PathBuf, Sha256, u64)> = plan
             .files
             .iter()
-            .filter_map(|f| Some((f.target.clone()?, f.entry.sha256)))
+            .filter_map(|f| Some((f.target.clone()?, f.entry.sha256, f.entry.size)))
             .collect();
         blocking(move || apply::remember_hashes(&state, &written)).await?;
-        let head = match self.engine.client().game(&fresh.game).await {
-            Ok(Some(game)) => game.head,
-            _ => None,
-        }
-        .or_else(|| fresh.server_head.clone())
-        .unwrap_or_else(|| fresh.version.clone());
         self.state().set_head(
-            &fresh.game,
+            &plan.game,
             &KnownHead {
                 snapshot_id: head.id,
                 seq: head.seq,
-                entries: fresh.entries.clone(),
+                entries: plan.entries.clone(),
                 updated_at_ms: UnixMillis::now(),
             },
         )?;
         self.purge().await;
         drop(lock);
+        drop(blobs);
         Ok(report)
     }
 
@@ -542,7 +698,7 @@ impl<'a> Restorer<'a> {
         }
     }
 
-    async fn write_version(&self, plan: &RestorePlan) -> Result<SafetyCopy, RestoreError> {
+    async fn write_version(&self, plan: &RestorePlan, blobs: &Path) -> Result<SafetyCopy, RestoreError> {
         let touched: Vec<Touched> = plan
             .files
             .iter()
@@ -556,6 +712,13 @@ impl<'a> Restorer<'a> {
                     new_sha256: Some(f.entry.sha256),
                 })
             })
+            .chain(plan.removals.iter().map(|r| Touched {
+                path: r.target.clone(),
+                logical: r.entry.path.clone(),
+                jail: r.jail.clone(),
+                state: r.existing,
+                new_sha256: None,
+            }))
             .collect();
         let header = Header {
             game: plan.game.clone(),
@@ -567,21 +730,25 @@ impl<'a> Restorer<'a> {
             },
         };
         let state = Arc::clone(self.state());
-        let mut pending = blocking(move || safety::create(&state, header, &touched)).await?;
-
-        let mut staged = Staged::default();
-        if let Err(error) = self.download(plan, &mut staged).await {
-            blocking(move || {
-                staged.discard();
-                pending.discard();
-                Ok(())
-            })
-            .await?;
-            return Err(error);
-        }
-        pending.record.created_dirs = staged.created_dirs.clone();
+        let (plan, blobs) = (plan.clone(), blobs.to_path_buf());
         blocking(move || {
-            if let Err(error) = pending.write() {
+            let mut pending = safety::create(&state, header, &touched)?;
+            let mut staged = Staged {
+                removes: plan
+                    .removals
+                    .iter()
+                    .map(|r| StagedRemove {
+                        target: r.target.clone(),
+                        expect: r.existing,
+                    })
+                    .collect(),
+                ..Staged::default()
+            };
+            let ready = stage_writes(&plan, &blobs, &mut staged).and_then(|()| {
+                pending.record.created_dirs = staged.created_dirs.clone();
+                pending.write()
+            });
+            if let Err(error) = ready {
                 staged.discard();
                 pending.discard();
                 return Err(error);
@@ -601,39 +768,32 @@ impl<'a> Restorer<'a> {
         .await
     }
 
-    async fn download(&self, plan: &RestorePlan, staged: &mut Staged) -> Result<(), RestoreError> {
+    async fn download(&self, plan: &RestorePlan, dir: &Path) -> Result<(), RestoreError> {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(io_error(format!("création de {}", dir.display())))?;
         let client = self.engine.client();
+        let mut done = BTreeSet::new();
         for file in plan.files.iter().filter(|f| f.action != FileAction::Same) {
-            let Some(target) = file.target.clone() else {
+            if file.target.is_none() {
                 return Err(RestoreError::Blocked(vec![Blocker::Unresolvable(
                     file.entry.path.clone(),
                 )]));
-            };
-            let parent = target
-                .parent()
-                .ok_or_else(|| RestoreError::Blocked(vec![Blocker::NotAFile(target.clone())]))?;
-            files::ensure_dir(parent, file.jail.as_deref(), &mut staged.created_dirs)
-                .map_err(io_error(format!("création de {}", parent.display())))?;
-            let temp = files::temp_path(parent);
+            }
+            if !done.insert(file.entry.sha256) {
+                continue;
+            }
+            let staged = dir.join(file.entry.sha256.to_hex());
             let size = client
-                .download_blob(&file.entry.sha256, &temp)
+                .download_blob(&file.entry.sha256, &staged)
                 .await
                 .map_err(|source| RestoreError::Download {
                     path: file.entry.path.clone(),
                     source: Box::new(source),
                 })?;
-            staged.writes.push(StagedWrite {
-                target,
-                temp: temp.clone(),
-                sha256: file.entry.sha256,
-                size: file.entry.size,
-                expect: file.existing.unwrap_or(TargetState::Absent),
-            });
             if size != file.entry.size {
-                return Err(RestoreError::Integrity(temp));
+                return Err(RestoreError::Integrity(staged));
             }
-            files::set_mtime_and_sync(&temp, file.entry.mtime_ms.to_system_time())
-                .map_err(io_error(format!("écriture de {}", temp.display())))?;
         }
         Ok(())
     }
@@ -778,7 +938,7 @@ pub fn safety_copies(state: &LocalState) -> Vec<SafetyCopy> {
         .collect()
 }
 
-fn local_game<'g>(games: &'g [DetectedGame], summary: &GameSummary) -> Option<&'g DetectedGame> {
+pub(crate) fn local_game<'g>(games: &'g [DetectedGame], summary: &GameSummary) -> Option<&'g DetectedGame> {
     let matching: Vec<&DetectedGame> = games
         .iter()
         .filter(|g| g.key == summary.key || summary.aliases.contains(&g.key))

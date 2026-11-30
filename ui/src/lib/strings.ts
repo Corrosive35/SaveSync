@@ -89,12 +89,17 @@ export const t = {
   noVersions: "Aucune version sur le serveur pour l'instant.",
   serverUnreachable: "Serveur injoignable : les versions s'afficheront à son retour.",
   reviewHelp:
-    "Deux parties différentes ont été sauvegardées. La plus récente est l'actuelle ; l'autre est gardée dans les versions ci-dessous.",
+    "Deux parties différentes ont été sauvegardées. La dernière arrivée est l'actuelle ; l'autre est gardée dans les versions ci-dessous.",
+  compare: 'Comparer les deux parties',
   steamCloudNote:
     'Steam Cloud suit aussi ce jeu : SaveSync en garde une copie, sans la remettre en place automatiquement.',
   confirmNote: 'Emplacement trouvé par déduction : vérifiez-le dans « Avancé ».',
   lastRestore: (when: string, seq: number | null) =>
     seq === null ? `Fichiers d'avant remis en place ${when}` : `Version n° ${seq} restaurée ${when}`,
+  retrievedFrom: (device: string | null, when: string) =>
+    device ? `Récupéré depuis ${device} ${when}` : `Partie la plus récente récupérée ${when}`,
+  retrievedLine: (device: string | null, when: string) =>
+    device ? `Récupéré depuis ${device} · ${when}` : `Récupéré · ${when}`,
   undo: 'Annuler',
   undoRestore: 'Annuler la restauration',
   interrupted: "Une restauration a été interrompue. Vos fichiers d'avant sont gardés sur cet appareil.",
@@ -105,6 +110,45 @@ export const t = {
   moreLocations: (count: number) => `… et ${plural(count, 'autre fichier', 'autres fichiers')}`,
   gameId: 'Identifiant du jeu',
   restored: 'Restauré',
+
+  reviewTitle: 'Deux parties différentes',
+  reviewIntro:
+    "Deux appareils ont sauvegardé des parties différentes de ce jeu. Choisissez celle à garder : l'autre reste dans les versions, rien n'est supprimé.",
+  reviewOnlyOne:
+    "L'autre partie n'est plus gardée sur le serveur. Gardez celle-ci pour que ce jeu ne soit plus à vérifier.",
+  reviewDone: 'Plus rien à vérifier pour ce jeu : une partie a déjà été choisie.',
+  reviewSafety:
+    "Si vous gardez la partie d'un autre appareil, les fichiers de celui-ci sont copiés avant d'être remplacés : « Annuler » les remet en place.",
+  sideCurrent: 'Version actuelle',
+  sideOther: 'Autre partie',
+  thisDevice: 'cet appareil',
+  removedDevice: 'Appareil retiré',
+  onThisDevice: 'Sur cet appareil en ce moment',
+  savedOn: 'Sauvegardée',
+  sizeLabel: 'Taille',
+  filesLabel: 'Fichiers',
+  keepThis: 'Garder celle-ci',
+  keeping: 'Un instant…',
+  keepThisLabel: (device: string, when: string) => `Garder la partie de ${device} sauvegardée ${when}`,
+
+  versionOptions: 'Étiquette et épingle',
+  versionOptionsLabel: (when: string) => `Étiqueter ou épingler la version ${when}`,
+  versionTitle: (when: string) => `Version ${when}`,
+  labelField: 'Étiquette',
+  labelPlaceholder: 'Par exemple : avant le boss final',
+  pinField: 'Épingler cette version',
+  pinHelp: "Une version épinglée n'est jamais supprimée automatiquement.",
+  save: 'Enregistrer',
+  versionSaved: 'Version mise à jour',
+
+  unusualTitle: 'Fichiers inhabituels pour une sauvegarde',
+  unusualHelp:
+    "Restaurez seulement si vous savez d'où vient cette version : un programme ou un fichier hors des dossiers de sauvegarde du jeu peut être dangereux.",
+  unusualProgram: 'programme ou raccourci',
+  unusualOutside: 'hors des dossiers de sauvegarde du jeu',
+  manualWaiting: (device: string | null) =>
+    `Une version de ${device ?? 'un autre appareil'} n'a pas été mise en place automatiquement : elle contient des fichiers inhabituels pour une sauvegarde, ou les dossiers de ce jeu sont à confirmer.`,
+  checkVersion: 'Vérifier cette version',
 
   previewTitle: (when: string) => `Restaurer la version ${when} ?`,
   preparing: "Préparation de l'aperçu…",
@@ -140,6 +184,14 @@ export const t = {
   notifyProblems: 'Problèmes seulement',
   notifyAll: 'Toutes',
   notifyNone: 'Aucune',
+  autoRetrieve: 'Récupérer automatiquement les sauvegardes de vos autres appareils',
+  autoRetrieveHelp:
+    'Quand un autre appareil a sauvegardé une partie plus récente, elle est mise en place ici, jeu fermé. Vos fichiers sont toujours copiés avant.',
+  launchOption: 'Option de lancement Steam',
+  launchOptionHelp:
+    'Pour récupérer la dernière partie juste avant de jouer, même si SaveSync est fermé : dans Steam, Propriétés du jeu › Options de lancement, collez :',
+  copy: 'Copier',
+  copied: 'Copié',
   theme: 'Thème',
   themeSystem: 'Système',
   themeLight: 'Clair',

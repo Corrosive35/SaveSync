@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use savesync_agent::detect::DetectedGame;
-use savesync_agent::restore::{Blocker, FileAction, NewDeviceOverview, OverviewStatus, RestorePlan};
+use savesync_agent::restore::{Blocker, FileAction, NewDeviceOverview, OverviewStatus, RestorePlan, UnusualReason};
+use savesync_agent::state::Retrieval;
+use savesync_agent::sync::ReviewSides;
 use savesync_core::api::{GameSummary, SnapshotSummary};
 use savesync_core::{GameKey, SnapshotId, SnapshotReason};
 use serde::Serialize;
@@ -65,6 +67,15 @@ pub struct GameRow {
     pub state: RowState,
     pub last_backup_ms: Option<i64>,
     pub message: Option<String>,
+    pub retrieved: Option<RetrievedView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetrievedView {
+    pub device_name: Option<String>,
+    pub at_ms: i64,
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,6 +100,18 @@ pub struct GameFacts {
     pub errors: BTreeMap<GameKey, String>,
     pub queued: BTreeSet<GameKey>,
     pub local_heads: BTreeMap<GameKey, i64>,
+    pub retrievals: BTreeMap<GameKey, Retrieval>,
+}
+
+/// Seulement tant que la version récupérée est encore l'actuelle : sinon le message serait trompeur.
+pub fn retrieved_view(game: &GameKey, server: Option<&GameSummary>, facts: &GameFacts) -> Option<RetrievedView> {
+    let retrieval = facts.retrievals.get(game)?;
+    let head = server?.head.as_ref()?;
+    (head.id == retrieval.snapshot_id).then(|| RetrievedView {
+        device_name: retrieval.device_name.clone(),
+        at_ms: retrieval.at_ms.0,
+        seq: retrieval.seq,
+    })
 }
 
 pub fn untracked_reason(game: &DetectedGame) -> Option<&'static str> {
@@ -148,13 +171,15 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
             });
             continue;
         }
-        let (state, last_backup_ms, message) = row_state(game, server_game(server, &game.key), facts);
+        let summary = server_game(server, &game.key);
+        let (state, last_backup_ms, message) = row_state(game, summary, facts);
         view.games.push(GameRow {
             key: game.key.to_string(),
             name: game.name.clone(),
             state,
             last_backup_ms,
             message,
+            retrieved: retrieved_view(&game.key, summary, facts),
         });
     }
     view.games.sort_by(|a, b| {
@@ -173,6 +198,8 @@ pub struct VersionView {
     pub id: String,
     pub seq: u64,
     pub created_at_ms: i64,
+    /// Heure de l'appareil quand la partie a été copiée : utile pour départager deux parties jouées hors ligne.
+    pub captured_at_ms: i64,
     pub device_name: Option<String>,
     pub reason: &'static str,
     pub pinned: bool,
@@ -197,6 +224,7 @@ pub fn version_view(snapshot: &SnapshotSummary, head: Option<&SnapshotId>) -> Ve
         id: snapshot.id.to_string(),
         seq: snapshot.seq,
         created_at_ms: snapshot.created_at_ms.0,
+        captured_at_ms: snapshot.captured_at_ms.0,
         device_name: snapshot.device_name.clone(),
         reason: reason_code(snapshot.reason),
         pinned: snapshot.pinned,
@@ -221,6 +249,8 @@ pub struct LastRestoreView {
     pub created_at_ms: i64,
     pub version_seq: Option<u64>,
     pub finished: bool,
+    pub retrieved_from: Option<String>,
+    pub retrieved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -240,6 +270,9 @@ pub struct GameDetailView {
     pub needs_confirmation: bool,
     pub untracked: Option<String>,
     pub last_restore: Option<LastRestoreView>,
+    pub retrieved: Option<RetrievedView>,
+    /// Version d'un autre appareil qui ne sera pas mise en place d'office : à vérifier dans l'aperçu.
+    pub manual_waiting: Option<VersionView>,
     pub locations: Vec<LocationView>,
     pub more_locations: usize,
     pub folder: Option<String>,
@@ -308,9 +341,17 @@ pub struct PreviewView {
     pub more_files: usize,
     pub kept: usize,
     pub blockers: Vec<String>,
+    pub unusual: Vec<UnusualView>,
     pub steam_cloud_only: bool,
     pub saves_local_first: bool,
     pub current_kept: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnusualView {
+    pub path: String,
+    pub reason: &'static str,
 }
 
 pub fn preview_view(plan_id: u64, plan: &RestorePlan) -> PreviewView {
@@ -341,9 +382,60 @@ pub fn preview_view(plan_id: u64, plan: &RestorePlan) -> PreviewView {
         more_files,
         kept: plan.kept.len(),
         blockers: plan.blockers.iter().map(text::blocker).collect(),
+        unusual: plan
+            .unusual
+            .iter()
+            .map(|u| UnusualView {
+                path: u.target.display().to_string(),
+                reason: match u.reason {
+                    UnusualReason::Program => "program",
+                    UnusualReason::OutsideSaves => "outside",
+                },
+            })
+            .collect(),
         steam_cloud_only: plan.blockers == [Blocker::SteamCloud],
         saves_local_first: plan.saves_local_first(),
         current_kept: !plan.is_latest() && plan.server_head.is_some(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSideView {
+    pub version: VersionView,
+    pub here: bool,
+    pub this_device: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewView {
+    pub key: String,
+    pub name: String,
+    pub needs_review: bool,
+    pub sides: Vec<ReviewSideView>,
+}
+
+pub fn review_view(
+    key: &GameKey,
+    name: &str,
+    needs_review: bool,
+    review: &ReviewSides,
+    device: Option<savesync_core::ids::DeviceId>,
+) -> ReviewView {
+    let sides = std::iter::once(&review.head)
+        .chain(review.other.as_ref())
+        .map(|snapshot| ReviewSideView {
+            version: version_view(snapshot, Some(&review.head.id)),
+            here: review.here == Some(snapshot.id),
+            this_device: device == Some(snapshot.device),
+        })
+        .collect();
+    ReviewView {
+        key: key.to_string(),
+        name: name.to_owned(),
+        needs_review,
+        sides,
     }
 }
 

@@ -121,6 +121,7 @@ impl Fixture {
                 quiet: Duration::from_millis(100),
                 catch_up: Duration::from_secs(3600),
                 retry: Duration::from_millis(200),
+                check: Duration::from_millis(300),
             },
         }
     }
@@ -279,7 +280,8 @@ async fn link_back_up_restore_undo_and_unlink() {
         fixture.save().parent().map(Path::to_path_buf)
     );
 
-    let preview = agent.plan_restore(CELESTE, 1, false).await.unwrap();
+    let first = detail.versions.last().unwrap().id.clone();
+    let preview = agent.plan_restore(CELESTE, &first, false).await.unwrap();
     assert!(preview.ready && preview.has_changes && preview.current_kept);
     assert_eq!((preview.added, preview.replaced), (0, 1));
     let restored = agent.apply_restore(preview.plan_id).await.unwrap();
@@ -374,4 +376,229 @@ async fn notifications_stay_quiet() {
     assert!(notes[2].starts_with("Première sauvegarde réussie : « Celeste »"));
     let last = settings::get::<Option<i64>>(agent.state(), settings::LAST_BACKUP_MS).unwrap();
     assert!(last <= UnixMillis::now().0);
+}
+
+async fn linked_agent(fixture: &Fixture, server: &RunningServer, name: &str) -> (Arc<Agent>, Arc<Recorder>) {
+    let events = Arc::new(Recorder::default());
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::clone(&events) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    agent.start();
+    agent
+        .check_address(&format!("127.0.0.1:{}", server.local_addr.port()))
+        .await
+        .unwrap();
+    let pairing = agent.start_pairing(Some(name.into())).await.unwrap();
+    approve(server, &pairing.code).await;
+    wait_for("appairage", || events.pairings.lock().unwrap().last().cloned()).await;
+    (agent, events)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_device_saves_are_retrieved_and_two_games_resolved() {
+    let pc_fixture = Fixture::new();
+    let deck_fixture = Fixture::new();
+    let server = start_server(&pc_fixture.root.path().join("server"), None).await;
+    let (pc, _) = linked_agent(&pc_fixture, &server, "PC Salon").await;
+    pc.first_run().await.unwrap();
+    assert_eq!(pc.backup_all().await.unwrap().done, 1);
+    pc.finish_first_run().unwrap();
+
+    let (deck, deck_events) = linked_agent(&deck_fixture, &server, "Steam Deck").await;
+    deck.first_run().await.unwrap();
+    deck.backup_all().await.unwrap();
+    deck.finish_first_run().unwrap();
+    assert_eq!(
+        versions(&deck).await.len(),
+        1,
+        "même partie des deux côtés : rien de plus"
+    );
+
+    write_old(&pc_fixture.save(), b"chapitre 2");
+    pc.backup_game(CELESTE).await.unwrap();
+    wait_for("récupération automatique", || {
+        (fs::read(deck_fixture.save()).unwrap() == b"chapitre 2").then_some(())
+    })
+    .await;
+    assert!(
+        deck_events.notes.lock().unwrap().is_empty(),
+        "une récupération réussie ne dérange personne"
+    );
+    let mut row = None;
+    for _ in 0..100 {
+        row = deck.dashboard().await.games.into_iter().find(|g| g.retrieved.is_some());
+        if row.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let row = row.expect("« Récupéré depuis » dans le tableau de bord");
+    assert_eq!(
+        row.retrieved.as_ref().and_then(|r| r.device_name.as_deref()),
+        Some("PC Salon")
+    );
+    let detail = deck.game_detail(CELESTE).await.unwrap();
+    assert!(detail.last_restore.as_ref().is_some_and(|r| r.retrieved));
+    assert_eq!(
+        detail.last_restore.and_then(|r| r.retrieved_from).as_deref(),
+        Some("PC Salon")
+    );
+
+    deck.state().set_auto_retrieve(false).unwrap();
+    write_old(&pc_fixture.save(), b"chapitre 3 sur le PC");
+    pc.backup_game(CELESTE).await.unwrap();
+    let pc_version = versions(&pc).await[0].clone();
+    write_old(&deck_fixture.save(), b"chapitre 3 sur le Deck");
+    let extra_slot = deck_fixture.save().with_file_name("2.celeste");
+    write_old(&extra_slot, b"emplacement du Deck");
+    deck.backup_game(CELESTE).await.unwrap();
+    assert_eq!(
+        *deck_events.notes.lock().unwrap(),
+        ["Deux parties différentes de « Celeste » sont gardées : ouvrez SaveSync pour choisir laquelle garder."]
+    );
+    assert_eq!(fs::read(deck_fixture.save()).unwrap(), b"chapitre 3 sur le Deck");
+    assert_eq!(deck.game_detail(CELESTE).await.unwrap().state, RowState::Review);
+    deck.state().set_auto_retrieve(true).unwrap();
+
+    let review = deck.review(CELESTE).await.unwrap();
+    assert!(review.needs_review);
+    let sides: Vec<(bool, bool, bool, Option<&str>)> = review
+        .sides
+        .iter()
+        .map(|s| {
+            (
+                s.version.current,
+                s.here,
+                s.this_device,
+                s.version.device_name.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sides,
+        [
+            (true, true, true, Some("Steam Deck")),
+            (false, false, false, Some("PC Salon"))
+        ]
+    );
+    let kept = deck.keep_version(CELESTE, &pc_version.id.to_string()).await.unwrap();
+    assert_eq!(kept.message, text::KEPT_AND_PUT_BACK);
+    assert_eq!(kept.undo_key.as_deref(), Some(CELESTE));
+    assert_eq!(fs::read(deck_fixture.save()).unwrap(), b"chapitre 3 sur le PC");
+    assert!(
+        !extra_slot.exists(),
+        "cet appareil a maintenant exactement la partie choisie"
+    );
+    assert!(!deck.review(CELESTE).await.unwrap().needs_review);
+    let all = versions(&deck).await;
+    assert_eq!(all.len(), 5, "rien n'est supprimé");
+    assert_eq!(all[0].label.as_deref(), Some("Partie de PC Salon gardée"));
+    deck.undo_restore(CELESTE).await.unwrap();
+    assert_eq!(fs::read(deck_fixture.save()).unwrap(), b"chapitre 3 sur le Deck");
+    assert_eq!(fs::read(&extra_slot).unwrap(), b"emplacement du Deck");
+
+    let first = versions(&pc).await.last().unwrap().id.to_string();
+    let labelled = pc
+        .update_version(CELESTE, &first, Some(true), Some("  avant le boss final ".into()))
+        .await
+        .unwrap();
+    assert!(labelled.pinned);
+    assert_eq!(labelled.label.as_deref(), Some("avant le boss final"));
+    assert_eq!(
+        deck.update_version(CELESTE, &first, Some(false), None)
+            .await
+            .unwrap_err(),
+        text::UNPIN_FORBIDDEN,
+        "seul l'appareil qui a épinglé, ou l'administrateur, retire l'épingle"
+    );
+    assert!(deck.engine().is_ok(), "un refus de droits ne délie pas l'appareil");
+    assert_ne!(deck.status().health, Health::NeedsLink);
+    let cleared = pc
+        .update_version(CELESTE, &first, Some(false), Some(String::new()))
+        .await
+        .unwrap();
+    assert!(!cleared.pinned && cleared.label.is_none());
+    assert_eq!(
+        pc.update_version(CELESTE, &first, None, Some("x".repeat(81)))
+            .await
+            .unwrap_err(),
+        text::LABEL_TOO_LONG
+    );
+    pc.shutdown();
+    deck.shutdown();
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_different_games_are_announced_once_until_the_choice_is_made() {
+    let fixture = Fixture::new();
+    let events = Arc::new(Recorder::default());
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::clone(&events) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    let celeste: GameKey = CELESTE.parse().unwrap();
+    let summary = |seq: u64| savesync_core::api::SnapshotSummary {
+        id: format!("019ad2a4-6c00-7000-8000-0000000000{seq:02x}").parse().unwrap(),
+        game: celeste.clone(),
+        seq,
+        parent: None,
+        device: "6f1c3c4e-1f43-4a6b-9a54-1f0b8a2f6c11".parse().unwrap(),
+        device_name: Some("Steam Deck".into()),
+        created_at_ms: UnixMillis(seq as i64),
+        captured_at_ms: UnixMillis(seq as i64),
+        reason: SnapshotReason::Conflict,
+        file_count: 1,
+        total_size: 1,
+        manifest_sha256: savesync_core::Sha256::digest([seq as u8]),
+        pinned: false,
+        label: None,
+    };
+    let conflict = |seq: u64| {
+        Ok(BackupOutcome::Sent(Box::new(savesync_agent::engine::SentVersion {
+            snapshot: summary(seq),
+            needs_review: true,
+            blobs_sent: 1,
+            bytes_sent: 1,
+        })))
+    };
+    agent.record_backup(&celeste, "Celeste", conflict(2), Origin::Auto);
+    agent.record_backup(&celeste, "Celeste", conflict(3), Origin::Auto);
+    let announced = |notes: &[String]| notes.iter().filter(|n| n.starts_with("Deux parties")).count();
+    assert_eq!(
+        announced(&events.notes.lock().unwrap()),
+        1,
+        "une seule fois tant que le choix n'est pas fait"
+    );
+
+    let still = Agent::new(
+        fixture.config(),
+        Arc::clone(&events) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    still.record_backup(&celeste, "Celeste", conflict(4), Origin::Auto);
+    assert_eq!(announced(&events.notes.lock().unwrap()), 1, "même après un redémarrage");
+
+    let resolved = savesync_core::api::GameSummary {
+        key: celeste.clone(),
+        name: "Celeste".into(),
+        aliases: Vec::new(),
+        head: Some(summary(5)),
+        snapshot_count: 5,
+        needs_review: false,
+        keep_last: 20,
+    };
+    still.forget_resolved_reviews(&[resolved]);
+    still.record_backup(&celeste, "Celeste", conflict(6), Origin::Auto);
+    assert_eq!(
+        announced(&events.notes.lock().unwrap()),
+        2,
+        "nouveau désaccord après le choix"
+    );
 }
