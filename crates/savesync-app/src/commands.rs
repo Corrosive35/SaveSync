@@ -1,0 +1,215 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use savesync_agent::detect::MANIFEST_ATTRIBUTION;
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_opener::OpenerExt;
+
+use crate::agent::Agent;
+use crate::settings::{self, NotifyMode, Theme};
+use crate::status::StatusView;
+use crate::view::{
+    ActionDone, BatchSummary, DashboardView, FirstRunView, FoundServer, GameDetailView, PairingView, PreviewView,
+    ServerChoice, VersionView,
+};
+
+type Agents<'a> = State<'a, Arc<Agent>>;
+type Res<T> = Result<T, String>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsView {
+    pub linked: bool,
+    pub server_name: Option<String>,
+    pub server_address: Option<String>,
+    pub device_name: String,
+    pub autostart: bool,
+    pub notifications: NotifyMode,
+    pub theme: Theme,
+    pub steam_dir: Option<String>,
+    pub steam_found: Vec<String>,
+    pub data_dir: String,
+    pub app_version: String,
+    pub attribution: String,
+    pub manifest_used: bool,
+}
+
+pub fn window_theme(theme: Theme) -> Option<tauri::Theme> {
+    match theme {
+        Theme::System => None,
+        Theme::Light => Some(tauri::Theme::Light),
+        Theme::Dark => Some(tauri::Theme::Dark),
+    }
+}
+
+#[tauri::command]
+pub fn get_status(agent: Agents<'_>) -> StatusView {
+    agent.status()
+}
+
+#[tauri::command]
+pub async fn discover_servers(agent: Agents<'_>) -> Res<Vec<ServerChoice>> {
+    agent.discover().await
+}
+
+#[tauri::command]
+pub async fn choose_server(agent: Agents<'_>, index: usize) -> Res<FoundServer> {
+    agent.choose_discovered(index).await
+}
+
+#[tauri::command]
+pub async fn check_address(agent: Agents<'_>, address: String) -> Res<FoundServer> {
+    agent.check_address(&address).await
+}
+
+#[tauri::command]
+pub async fn start_pairing(agent: Agents<'_>, device_name: Option<String>) -> Res<PairingView> {
+    agent.start_pairing(device_name).await
+}
+
+#[tauri::command]
+pub fn cancel_pairing(agent: Agents<'_>) {
+    agent.cancel_pairing();
+}
+
+#[tauri::command]
+pub async fn first_run(agent: Agents<'_>) -> Res<FirstRunView> {
+    agent.first_run().await
+}
+
+#[tauri::command]
+pub fn finish_first_run(agent: Agents<'_>) -> Res<()> {
+    agent.finish_first_run()
+}
+
+#[tauri::command]
+pub async fn backup_all(agent: Agents<'_>) -> Res<BatchSummary> {
+    agent.backup_all().await
+}
+
+#[tauri::command]
+pub async fn restore_all(agent: Agents<'_>, keys: Option<Vec<String>>) -> Res<BatchSummary> {
+    agent.restore_all(keys).await
+}
+
+#[tauri::command]
+pub async fn list_games(agent: Agents<'_>) -> Res<DashboardView> {
+    Ok(agent.dashboard().await)
+}
+
+#[tauri::command]
+pub async fn game_detail(agent: Agents<'_>, key: String) -> Res<GameDetailView> {
+    agent.game_detail(&key).await
+}
+
+#[tauri::command]
+pub async fn game_versions(agent: Agents<'_>, key: String, before_seq: u64) -> Res<Vec<VersionView>> {
+    agent.game_versions(&key, before_seq).await
+}
+
+#[tauri::command]
+pub async fn backup_game(agent: Agents<'_>, key: String) -> Res<ActionDone> {
+    agent.backup_game(&key).await
+}
+
+#[tauri::command]
+pub async fn plan_restore(agent: Agents<'_>, key: String, seq: u64, steam_cloud: bool) -> Res<PreviewView> {
+    agent.plan_restore(&key, seq, steam_cloud).await
+}
+
+#[tauri::command]
+pub async fn apply_restore(agent: Agents<'_>, plan_id: u64) -> Res<ActionDone> {
+    agent.apply_restore(plan_id).await
+}
+
+#[tauri::command]
+pub async fn undo_restore(agent: Agents<'_>, key: String) -> Res<ActionDone> {
+    agent.undo_restore(&key).await
+}
+
+#[tauri::command]
+pub async fn open_save_folder(app: AppHandle, agent: Agents<'_>, key: String) -> Res<()> {
+    let folder = agent.save_folder(&key).await?;
+    open(&app, folder)
+}
+
+#[tauri::command]
+pub fn open_data_folder(app: AppHandle, agent: Agents<'_>) -> Res<()> {
+    open(&app, agent.data_dir().to_path_buf())
+}
+
+fn open(app: &AppHandle, folder: PathBuf) -> Res<()> {
+    app.opener()
+        .open_path(folder.display().to_string(), None::<&str>)
+        .map_err(|e| format!("Ouverture du dossier impossible : {e}"))
+}
+
+#[tauri::command]
+pub fn get_settings(app: AppHandle, agent: Agents<'_>) -> SettingsView {
+    let link = agent.link();
+    let state = agent.state();
+    SettingsView {
+        linked: link.is_some(),
+        server_name: link.as_ref().map(|l| l.server_name.clone()),
+        server_address: link.as_ref().map(|l| l.url.trim_start_matches("https://").to_owned()),
+        device_name: link
+            .as_ref()
+            .map_or_else(|| agent.default_device_name(), |l| l.device_name.clone()),
+        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        notifications: settings::get(state, settings::NOTIFICATIONS),
+        theme: settings::get(state, settings::THEME),
+        steam_dir: agent.steam_override().map(|p| p.display().to_string()),
+        steam_found: agent.steam_roots().iter().map(|p| p.display().to_string()).collect(),
+        data_dir: agent.data_dir().display().to_string(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        attribution: MANIFEST_ATTRIBUTION.into(),
+        manifest_used: agent.manifest_used(),
+    }
+}
+
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, agent: Agents<'_>, enabled: bool) -> Res<()> {
+    let manager = app.autolaunch();
+    let result = if enabled { manager.enable() } else { manager.disable() };
+    result.map_err(|e| format!("Réglage impossible : {e}"))?;
+    settings::set(agent.state(), settings::AUTOSTART_SET, &true)
+}
+
+#[tauri::command]
+pub fn set_notifications(agent: Agents<'_>, mode: NotifyMode) -> Res<()> {
+    settings::set(agent.state(), settings::NOTIFICATIONS, &mode)
+}
+
+#[tauri::command]
+pub fn set_theme(app: AppHandle, agent: Agents<'_>, theme: Theme) -> Res<()> {
+    settings::set(agent.state(), settings::THEME, &theme)?;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_theme(window_theme(theme));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_steam_dir(agent: Agents<'_>, path: Option<String>) -> Res<()> {
+    let path = path.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+    let value = match path {
+        Some(text) => {
+            let dir = PathBuf::from(&text);
+            if !dir.is_absolute() || !dir.is_dir() {
+                return Err(format!("« {text} » n'est pas un dossier de cet appareil."));
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+    settings::set(agent.state(), settings::STEAM_DIR, &value)?;
+    agent.rescan().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn unlink(agent: Agents<'_>) -> Res<()> {
+    agent.unlink().await
+}

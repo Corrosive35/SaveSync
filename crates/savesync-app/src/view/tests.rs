@@ -1,0 +1,235 @@
+use std::path::PathBuf;
+
+use savesync_agent::detect::{Confidence, EnvKind, GameSource, SaveFile};
+use savesync_core::ids::DeviceId;
+use savesync_core::{LogicalPath, Sha256, UnixMillis};
+
+use super::*;
+
+fn game(key: &str, name: &str, files: &[&str]) -> DetectedGame {
+    let key: GameKey = key.parse().unwrap();
+    DetectedGame {
+        steam_appid: key.to_string().strip_prefix("steam:").and_then(|id| id.parse().ok()),
+        key,
+        name: name.into(),
+        source: GameSource::Steam,
+        installed: true,
+        steam_cloud: false,
+        steam_root: PathBuf::from("/home/deck/.local/share/Steam"),
+        install_dir: Some(PathBuf::from("/home/deck/.local/share/Steam/steamapps/common").join(name)),
+        proton_prefix: None,
+        manifest_titles: Vec::new(),
+        registry_ignored: false,
+        confidence: Confidence::Manifest,
+        files: files
+            .iter()
+            .map(|path| SaveFile {
+                logical: LogicalPath::parse(&format!("<home>/{}", path.trim_start_matches("/home/deck/"))).unwrap(),
+                path: PathBuf::from(path),
+                size: 10,
+                modified: None,
+                origin: Confidence::Manifest,
+                env: EnvKind::LinuxNative,
+            })
+            .collect(),
+        truncated: false,
+        key_collision: false,
+        suggested_key: None,
+    }
+}
+
+fn snapshot(key: &str, seq: u64, at: i64, reason: SnapshotReason) -> SnapshotSummary {
+    SnapshotSummary {
+        id: SnapshotId::generate(),
+        game: key.parse().unwrap(),
+        seq,
+        parent: None,
+        device: DeviceId::generate(),
+        device_name: Some("PC Salon".into()),
+        created_at_ms: UnixMillis(at),
+        captured_at_ms: UnixMillis(at),
+        reason,
+        file_count: 2,
+        total_size: 4096,
+        manifest_sha256: Sha256::digest(b"manifeste"),
+        pinned: false,
+        label: None,
+    }
+}
+
+fn summary(key: &str, head: Option<SnapshotSummary>, needs_review: bool) -> GameSummary {
+    GameSummary {
+        key: key.parse().unwrap(),
+        name: "x".into(),
+        aliases: Vec::new(),
+        snapshot_count: u64::from(head.is_some()),
+        head,
+        needs_review,
+        keep_last: 20,
+    }
+}
+
+#[test]
+fn dashboard_rows_and_untracked_games() {
+    let hades = game("steam:1145360", "Hades", &["/home/deck/hades/Profile1.sav"]);
+    let celeste = game("steam:504230", "Celeste", &["/home/deck/celeste/0.celeste"]);
+    let elden = game("steam:1245620", "Elden Ring", &["/home/deck/elden/ER0000.sl2"]);
+    let stardew = game("steam:413150", "Stardew Valley", &["/home/deck/stardew/Farm"]);
+    let fresh = game("steam:620", "Portal 2", &["/home/deck/portal/save.dat"]);
+    let empty = game("steam:400", "Portal", &[]);
+    let mut twins = game("nonsteam:doom", "DOOM", &["/home/deck/doom/save"]);
+    twins.key_collision = true;
+    let server = vec![
+        summary(
+            "steam:1145360",
+            Some(snapshot("steam:1145360", 3, 3_000, SnapshotReason::Auto)),
+            false,
+        ),
+        summary(
+            "steam:504230",
+            Some(snapshot("steam:504230", 9, 1_000, SnapshotReason::Auto)),
+            false,
+        ),
+        summary(
+            "steam:1245620",
+            Some(snapshot("steam:1245620", 2, 2_000, SnapshotReason::Conflict)),
+            true,
+        ),
+    ];
+    let mut facts = GameFacts::default();
+    facts.busy.insert(stardew.key.clone());
+    facts.local_heads.insert(stardew.key.clone(), 500);
+    let view = dashboard(&[hades, celeste, elden, stardew, fresh, empty, twins], &server, &facts);
+
+    let rows: Vec<(&str, RowState, Option<i64>)> = view
+        .games
+        .iter()
+        .map(|r| (r.name.as_str(), r.state, r.last_backup_ms))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Elden Ring", RowState::Review, Some(2_000)),
+            ("Hades", RowState::Ok, Some(3_000)),
+            ("Celeste", RowState::Ok, Some(1_000)),
+            ("Stardew Valley", RowState::Busy, Some(500)),
+            ("Portal 2", RowState::New, None),
+        ]
+    );
+    let untracked: Vec<(&str, &str)> = view
+        .untracked
+        .iter()
+        .map(|r| (r.name.as_str(), r.reason.as_str()))
+        .collect();
+    assert_eq!(
+        untracked,
+        [
+            ("Portal", "Aucune sauvegarde trouvée"),
+            ("DOOM", "Deux jeux portent ce nom")
+        ]
+    );
+}
+
+#[test]
+fn row_state_priorities() {
+    let hades = game("steam:1145360", "Hades", &["/home/deck/hades/Profile1.sav"]);
+    let server = summary(
+        "steam:1145360",
+        Some(snapshot("steam:1145360", 1, 10, SnapshotReason::Auto)),
+        true,
+    );
+    let mut facts = GameFacts::default();
+    facts.queued.insert(hades.key.clone());
+    assert_eq!(row_state(&hades, None, &facts).0, RowState::Queued);
+    assert_eq!(row_state(&hades, Some(&server), &facts).0, RowState::Review);
+    facts.errors.insert(hades.key.clone(), "disque plein".into());
+    let (state, last, message) = row_state(&hades, Some(&server), &facts);
+    assert_eq!(
+        (state, last, message.as_deref()),
+        (RowState::Error, Some(10), Some("Disque plein."))
+    );
+    facts.busy.insert(hades.key.clone());
+    assert_eq!(row_state(&hades, Some(&server), &facts).0, RowState::Busy);
+
+    let mut aliased = summary("nonsteam:hades", None, false);
+    aliased.aliases.push(hades.key.clone());
+    assert!(server_game(std::slice::from_ref(&aliased), &hades.key).is_some());
+}
+
+#[test]
+fn versions_carry_their_reason_and_the_current_one() {
+    let head = snapshot("steam:1145360", 3, 3_000, SnapshotReason::Auto);
+    let mut pinned = snapshot("steam:1145360", 2, 2_000, SnapshotReason::PreRestore);
+    pinned.pinned = true;
+    let current = version_view(&head, Some(&head.id));
+    assert!(current.current);
+    assert_eq!(current.reason, "auto");
+    let older = version_view(&pinned, Some(&head.id));
+    assert!(!older.current && older.pinned);
+    assert_eq!(older.reason, "pre_restore");
+    assert_eq!(reason_code(SnapshotReason::Conflict), "conflict");
+    assert_eq!(reason_code(SnapshotReason::Manual), "manual");
+
+    let json = serde_json::to_value(&current).unwrap();
+    assert_eq!(json["createdAtMs"], 3_000);
+    assert_eq!(json["deviceName"], "PC Salon");
+}
+
+#[test]
+fn save_folder_is_the_common_parent() {
+    let one = game(
+        "steam:504230",
+        "Celeste",
+        &[
+            "/home/deck/.local/share/Celeste/Saves/0.celeste",
+            "/home/deck/.local/share/Celeste/Saves/backup/1.celeste",
+        ],
+    );
+    assert_eq!(
+        save_folder(&one),
+        Some(PathBuf::from("/home/deck/.local/share/Celeste/Saves"))
+    );
+    let spread = game(
+        "steam:367520",
+        "Hollow Knight",
+        &[
+            "/home/deck/.config/unity3d/Team Cherry/Hollow Knight/user1.dat",
+            "/home/deck/.local/share/Steam/userdata/1/367520/remote/user2.dat",
+        ],
+    );
+    assert_eq!(
+        save_folder(&spread),
+        Some(PathBuf::from("/home/deck/.config/unity3d/Team Cherry/Hollow Knight")),
+        "un dossier qui contient Steam est trop large"
+    );
+    assert_eq!(save_folder(&game("steam:400", "Portal", &[])), None);
+}
+
+#[test]
+fn pairing_and_first_run_serialize_for_the_interface() {
+    let approved = serde_json::to_value(PairingResult::Approved {
+        server_name: "Tower".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        approved,
+        serde_json::json!({"outcome": "approved", "serverName": "Tower"})
+    );
+    let backup = serde_json::to_value(FirstRunView::Backup {
+        server_name: "Tower".into(),
+        with_saves: 23,
+    })
+    .unwrap();
+    assert_eq!(
+        backup,
+        serde_json::json!({"kind": "backup", "serverName": "Tower", "withSaves": 23})
+    );
+    let (status, detail) = overview_status(&OverviewStatus::Waiting(Blocker::PrefixMissing));
+    assert_eq!(status, "first_launch");
+    assert!(detail.unwrap().starts_with("Lancez le jeu"));
+    assert_eq!(overview_status(&OverviewStatus::Ready), ("ready", None));
+    assert_eq!(
+        overview_status(&OverviewStatus::Waiting(Blocker::NotInstalled)).0,
+        "not_installed"
+    );
+}

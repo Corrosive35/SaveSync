@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/savesync-agent", "crates/savesync-cli"]
+members = ["crates/savesync-agent", "crates/savesync-cli", "crates/savesync-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -32,6 +32,15 @@ windows-native-keyring-store = "1.1"
 # Implémentation Rust de D-Bus : pas de libdbus à installer.
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 savesync-server = { path = "../SaveSync-Server/crates/savesync-server" }
+tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
+tauri-build = { version = "2.8.0", features = [] }
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-opener = "2.7.3"
+
+[profile.release]
+strip = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

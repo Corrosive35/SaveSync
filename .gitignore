@@ -12,3 +12,6 @@ node_modules/
 *.swp
 .DS_Store
 Thumbs.db
+
+/ui/dist/
+/crates/savesync-app/gen/

@@ -1,0 +1,364 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+
+  import { api, errorText, type NotifyMode, type SettingsView, type Theme } from '../lib/api';
+  import { t } from '../lib/strings';
+  import { applyTheme } from '../lib/theme';
+  import { showToast } from '../lib/toast.svelte';
+  import Confirm from './Confirm.svelte';
+  import Header from './Header.svelte';
+  import Icon from './Icon.svelte';
+
+  let { onBack, onUnlinked }: { onBack: () => void; onUnlinked: () => void } = $props();
+
+  let settings = $state<SettingsView | null>(null);
+  let confirming = $state(false);
+  let steamInput = $state('');
+  let steamError = $state('');
+  let steamBusy = $state(false);
+
+  const notifyOptions: { value: NotifyMode; label: string }[] = [
+    { value: 'problems', label: t.notifyProblems },
+    { value: 'all', label: t.notifyAll },
+    { value: 'none', label: t.notifyNone },
+  ];
+  const themeOptions: { value: Theme; label: string }[] = [
+    { value: 'system', label: t.themeSystem },
+    { value: 'light', label: t.themeLight },
+    { value: 'dark', label: t.themeDark },
+  ];
+
+  async function load() {
+    settings = await api.getSettings();
+    steamInput = settings.steamDir ?? '';
+  }
+
+  async function save(action: () => Promise<void>) {
+    try {
+      await action();
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+    await load();
+  }
+
+  function setAutostart(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    save(() => api.setAutostart(enabled));
+  }
+
+  function setNotifications(mode: NotifyMode) {
+    save(() => api.setNotifications(mode));
+  }
+
+  function setTheme(theme: Theme) {
+    applyTheme(theme);
+    save(() => api.setTheme(theme));
+  }
+
+  async function setSteam(path: string | null) {
+    steamBusy = true;
+    steamError = '';
+    try {
+      await api.setSteamDir(path);
+      await load();
+    } catch (error) {
+      steamError = errorText(error);
+    } finally {
+      steamBusy = false;
+    }
+  }
+
+  async function unlink() {
+    confirming = false;
+    try {
+      await api.unlink();
+      onUnlinked();
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+  }
+
+  onMount(() => {
+    load().then(async () => {
+      await tick();
+      document.querySelector<HTMLElement>('main button, main input')?.focus();
+    });
+  });
+</script>
+
+<Header title={t.settings} {onBack} />
+
+<main class="page">
+  {#if !settings}
+    <div class="row muted"><span class="spinner"></span>{t.loading}</div>
+  {:else}
+    <section class="card setting">
+      <div class="label">
+        <h2>{t.server}</h2>
+        {#if settings.linked}
+          <p class="value">{settings.serverName} · {t.linked}</p>
+          <p class="muted small">{settings.serverAddress}</p>
+        {:else}
+          <p class="value">Aucun serveur</p>
+        {/if}
+      </div>
+      {#if settings.linked}
+        <button onclick={() => (confirming = true)}>{t.change}</button>
+      {/if}
+    </section>
+
+    <section class="card setting">
+      <div class="label">
+        <h2>{t.deviceName}</h2>
+        <p class="value">{settings.deviceName}</p>
+        <p class="muted small">{t.deviceNameHelp}</p>
+      </div>
+    </section>
+
+    <section class="card setting">
+      <label class="label" for="autostart">
+        <h2>{t.autostart}</h2>
+        <p class="muted small">{t.autostartHelp}</p>
+      </label>
+      <span class="switch">
+        <input id="autostart" type="checkbox" role="switch" checked={settings.autostart} onchange={setAutostart} />
+        <span class="track" aria-hidden="true"></span>
+      </span>
+    </section>
+
+    <section class="card setting column">
+      <h2 id="notifications-label">{t.notifications}</h2>
+      <div class="options" role="radiogroup" aria-labelledby="notifications-label">
+        {#each notifyOptions as option (option.value)}
+          <label class:selected={settings.notifications === option.value}>
+            <input
+              type="radio"
+              name="notifications"
+              value={option.value}
+              checked={settings.notifications === option.value}
+              onchange={() => setNotifications(option.value)}
+            />
+            {option.label}
+          </label>
+        {/each}
+      </div>
+    </section>
+
+    <section class="card setting column">
+      <h2 id="theme-label">{t.theme}</h2>
+      <div class="options" role="radiogroup" aria-labelledby="theme-label">
+        {#each themeOptions as option (option.value)}
+          <label class:selected={settings.theme === option.value}>
+            <input
+              type="radio"
+              name="theme"
+              value={option.value}
+              checked={settings.theme === option.value}
+              onchange={() => setTheme(option.value)}
+            />
+            {option.label}
+          </label>
+        {/each}
+      </div>
+    </section>
+
+    <details class="advanced">
+      <summary>{t.advanced}</summary>
+      <div class="card stack">
+        <div class="stack tight">
+          <h3>{t.steamFolder}</h3>
+          {#if settings.steamFound.length > 0}
+            <p class="muted small">{t.steamFound}</p>
+            {#each settings.steamFound as root (root)}
+              <p class="mono">{root}</p>
+            {/each}
+          {:else}
+            <p class="muted small">{t.steamNotFound}</p>
+          {/if}
+          <form
+            class="stack tight"
+            onsubmit={(event) => {
+              event.preventDefault();
+              setSteam(steamInput);
+            }}
+          >
+            <label for="steam" class="small">{t.steamFolderLabel}</label>
+            <input id="steam" type="text" bind:value={steamInput} autocomplete="off" spellcheck="false" />
+            {#if steamError}<p class="error small" role="alert">{steamError}</p>{/if}
+            <div class="actions">
+              <button type="submit" disabled={steamBusy || !steamInput.trim()}>{t.useFolder}</button>
+              {#if settings.steamDir}
+                <button type="button" class="ghost" disabled={steamBusy} onclick={() => setSteam(null)}>{t.autoDetect}</button>
+              {/if}
+            </div>
+          </form>
+        </div>
+        <button onclick={() => api.openDataFolder().catch((e) => showToast({ message: errorText(e), error: true }))}>
+          <Icon name="folder" />
+          {t.openDataFolder}
+        </button>
+        <p class="muted small">{settings.attribution}</p>
+        <p class="muted small">{t.appVersion(settings.appVersion)}</p>
+      </div>
+    </details>
+  {/if}
+</main>
+
+{#if confirming && settings?.serverName}
+  <Confirm
+    title={t.unlinkTitle(settings.serverName)}
+    body={t.unlinkBody}
+    confirmLabel={t.unlink}
+    danger
+    onConfirm={unlink}
+    onCancel={() => (confirming = false)}
+  />
+{/if}
+
+<style>
+  .setting {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .setting.column {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .label {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-weight: 400;
+    cursor: default;
+  }
+
+  h2 {
+    color: var(--text);
+    font-size: 16px;
+  }
+
+  .value {
+    font-size: 16px;
+  }
+
+  .switch {
+    position: relative;
+    flex: none;
+    width: 60px;
+    height: 48px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .switch input {
+    position: absolute;
+    z-index: 1;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .track {
+    width: 56px;
+    height: 32px;
+    border-radius: 16px;
+    background: var(--line);
+    position: relative;
+    transition: background 0.15s;
+  }
+
+  .track::after {
+    content: '';
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+    transition: transform 0.15s;
+  }
+
+  .switch input:checked + .track {
+    background: var(--accent);
+  }
+
+  .switch input:checked + .track::after {
+    transform: translateX(24px);
+  }
+
+  .switch input:focus-visible + .track {
+    outline: 3px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+
+  .options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+  }
+
+  .options label {
+    flex: 1 1 120px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 9px;
+    cursor: pointer;
+    font-weight: 500;
+    text-align: center;
+    padding: 0 10px;
+  }
+
+  .options label.selected {
+    background: var(--card);
+    box-shadow: 0 1px 3px rgb(0 0 0 / 15%);
+    font-weight: 650;
+    color: var(--accent);
+  }
+
+  .options input {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+  }
+
+  .options label:has(input:focus-visible) {
+    outline: 3px solid var(--focus);
+    outline-offset: 1px;
+  }
+
+  .advanced summary {
+    padding: 0 8px;
+  }
+
+  .advanced .card {
+    margin-top: 4px;
+  }
+
+  h3 {
+    font-size: 15px;
+  }
+
+  .tight {
+    gap: 6px;
+  }
+</style>

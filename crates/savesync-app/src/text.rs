@@ -1,0 +1,150 @@
+use savesync_agent::client::{AddressError, ClientError};
+use savesync_agent::restore::{Blocker, RestoreError};
+
+pub const APP: &str = "SaveSync";
+pub const MENU_OPEN: &str = "Ouvrir SaveSync";
+pub const MENU_BACKUP: &str = "Sauvegarder maintenant";
+pub const MENU_QUIT: &str = "Quitter";
+
+pub const STATUS_UNLINKED: &str = "Pas encore relié à un serveur";
+pub const STATUS_SETUP: &str = "Configuration à terminer";
+pub const STATUS_UP_TO_DATE: &str = "Tout est sauvegardé";
+pub const STATUS_BUSY: &str = "Sauvegarde en cours…";
+pub const STATUS_OFFLINE: &str = "Serveur injoignable";
+pub const STATUS_NEEDS_LINK: &str = "Le serveur ne reconnaît plus cet appareil";
+
+pub const NOT_LINKED: &str = "Cet appareil n'est relié à aucun serveur.";
+pub const CONNECTING: &str = "Connexion au serveur en cours : réessayez dans un instant.";
+pub const TOKEN_MISSING: &str = "L'accès de cet appareil au serveur est introuvable : reliez-le à nouveau.";
+pub const NO_SERVER_CHOSEN: &str = "Choisissez d'abord un serveur.";
+pub const UNKNOWN_GAME: &str = "Ce jeu n'est pas détecté sur cet appareil.";
+pub const PLAN_EXPIRED: &str = "Cet aperçu n'est plus valable : affichez-le à nouveau.";
+pub const NOTHING_TO_RESTORE: &str = "Affichez d'abord la liste des jeux à restaurer.";
+pub const ALREADY_RUNNING: &str = "Une sauvegarde de tous les jeux est déjà en cours.";
+pub const NO_FOLDER: &str = "Aucun dossier de sauvegarde connu pour ce jeu.";
+pub const NOT_A_FOLDER: &str = "Ce dossier n'existe pas sur cet appareil.";
+
+pub const REASON_NO_SAVES: &str = "Aucune sauvegarde trouvée";
+pub const REASON_COLLISION: &str = "Deux jeux portent ce nom";
+pub const REASON_TOO_MANY: &str = "Trop de fichiers";
+
+pub fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count > 1 { many } else { one })
+}
+
+pub fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    };
+    if !out.ends_with(['.', '!', '?', '…']) {
+        out.push('.');
+    }
+    out
+}
+
+pub fn review(count: usize) -> String {
+    format!("{} à vérifier", plural(count, "jeu", "jeux"))
+}
+
+pub fn waiting(games: usize) -> String {
+    match games {
+        0 => "Vos jeux seront sauvegardés dès son retour".into(),
+        1 => "1 jeu sera sauvegardé dès son retour".into(),
+        n => format!("{n} jeux seront sauvegardés dès son retour"),
+    }
+}
+
+pub fn tooltip(headline: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) => format!("{APP} · {headline}\n{detail}"),
+        None => format!("{APP} · {headline}"),
+    }
+}
+
+pub fn notify_offline(game: &str) -> String {
+    format!("« {game} » n'a pas pu être sauvegardé : serveur injoignable, nouvel essai automatique.")
+}
+
+pub fn notify_failed(game: &str, error: &str) -> String {
+    format!("« {game} » n'a pas pu être sauvegardé : {error}")
+}
+
+pub fn notify_first(game: &str, server: &str) -> String {
+    format!("Première sauvegarde réussie : « {game} » est sur votre serveur {server}.")
+}
+
+pub fn notify_saved(game: &str) -> String {
+    format!("« {game} » est sauvegardé.")
+}
+
+pub const NOTIFY_NEEDS_LINK: &str =
+    "Le serveur ne reconnaît plus cet appareil : ouvrez SaveSync pour le relier à nouveau.";
+
+pub fn address_error(error: &AddressError) -> String {
+    sentence(&error.to_string())
+}
+
+pub fn contact_error(address: &str, error: &ClientError) -> String {
+    match error {
+        ClientError::IncompatibleApi(_) => format!(
+            "Le serveur {address} utilise une version de SaveSync incompatible : mettez à jour l'app ou le serveur."
+        ),
+        ClientError::Unreachable(_) => format!(
+            "Aucun serveur SaveSync ne répond à l'adresse {address}. Vérifiez l'adresse et que le serveur est allumé."
+        ),
+        other => format!("Le serveur {address} ne répond pas comme un serveur SaveSync ({other})."),
+    }
+}
+
+pub fn client_error(error: &ClientError) -> String {
+    match error {
+        ClientError::Unreachable(_) => "Serveur injoignable : réessayez dans un instant.".into(),
+        other => sentence(&other.to_string()),
+    }
+}
+
+pub fn restore_error(error: &RestoreError) -> String {
+    match error {
+        RestoreError::Client(client) => client_error(client),
+        RestoreError::Blocked(blockers) => blockers.iter().map(blocker).collect::<Vec<_>>().join(" "),
+        other => sentence(&other.to_string()),
+    }
+}
+
+pub fn blocker(blocker: &Blocker) -> String {
+    match blocker {
+        Blocker::GameRunning => "Fermez le jeu avant de restaurer.".into(),
+        Blocker::NotInstalled => "Ce jeu n'est pas installé sur cet appareil.".into(),
+        Blocker::PrefixMissing => {
+            "Lancez le jeu une première fois sur cet appareil, quittez-le, puis réessayez.".into()
+        }
+        Blocker::SteamCloud => "Steam Cloud remet déjà lui-même les sauvegardes de ce jeu en place.".into(),
+        Blocker::KeyCollision => {
+            "Deux jeux de cet appareil portent ce nom : impossible de savoir lequel restaurer.".into()
+        }
+        other => sentence(&other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wording() {
+        assert_eq!(plural(1, "jeu", "jeux"), "1 jeu");
+        assert_eq!(plural(2, "jeu", "jeux"), "2 jeux");
+        assert_eq!(sentence("le jeu est ouvert"), "Le jeu est ouvert.");
+        assert_eq!(sentence("écrit ?"), "Écrit ?");
+        assert_eq!(review(1), "1 jeu à vérifier");
+        assert_eq!(waiting(2), "2 jeux seront sauvegardés dès son retour");
+        assert_eq!(tooltip("Tout est sauvegardé", None), "SaveSync · Tout est sauvegardé");
+        assert_eq!(blocker(&Blocker::GameRunning), "Fermez le jeu avant de restaurer.");
+        assert_eq!(
+            notify_offline("Hollow Knight"),
+            "« Hollow Knight » n'a pas pu être sauvegardé : serveur injoignable, nouvel essai automatique."
+        );
+    }
+}

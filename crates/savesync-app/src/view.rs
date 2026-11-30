@@ -1,0 +1,453 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use savesync_agent::detect::DetectedGame;
+use savesync_agent::restore::{Blocker, FileAction, NewDeviceOverview, OverviewStatus, RestorePlan};
+use savesync_core::api::{GameSummary, SnapshotSummary};
+use savesync_core::{GameKey, SnapshotId, SnapshotReason};
+use serde::Serialize;
+
+use crate::text;
+
+pub const MAX_LISTED_FILES: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerChoice {
+    pub index: usize,
+    pub name: String,
+    pub address: String,
+    pub linked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundServer {
+    pub name: String,
+    pub address: String,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingView {
+    pub code: String,
+    pub device_name: String,
+    pub server_name: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum PairingResult {
+    Approved { server_name: String },
+    Rejected,
+    Expired,
+    Failed { message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowState {
+    Busy,
+    Error,
+    Review,
+    Queued,
+    Ok,
+    New,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameRow {
+    pub key: String,
+    pub name: String,
+    pub state: RowState,
+    pub last_backup_ms: Option<i64>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UntrackedRow {
+    pub key: String,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardView {
+    pub games: Vec<GameRow>,
+    pub untracked: Vec<UntrackedRow>,
+    pub scanned: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct GameFacts {
+    pub busy: BTreeSet<GameKey>,
+    pub errors: BTreeMap<GameKey, String>,
+    pub queued: BTreeSet<GameKey>,
+    pub local_heads: BTreeMap<GameKey, i64>,
+}
+
+pub fn untracked_reason(game: &DetectedGame) -> Option<&'static str> {
+    if game.key_collision {
+        Some(text::REASON_COLLISION)
+    } else if game.truncated {
+        Some(text::REASON_TOO_MANY)
+    } else if game.files.is_empty() {
+        Some(text::REASON_NO_SAVES)
+    } else {
+        None
+    }
+}
+
+pub fn server_game<'a>(server: &'a [GameSummary], game: &GameKey) -> Option<&'a GameSummary> {
+    server.iter().find(|s| &s.key == game || s.aliases.contains(game))
+}
+
+pub fn row_state(
+    game: &DetectedGame,
+    server: Option<&GameSummary>,
+    facts: &GameFacts,
+) -> (RowState, Option<i64>, Option<String>) {
+    let last = server
+        .and_then(|s| s.head.as_ref())
+        .map(|h| h.created_at_ms.0)
+        .or_else(|| facts.local_heads.get(&game.key).copied());
+    if facts.busy.contains(&game.key) {
+        return (RowState::Busy, last, None);
+    }
+    if let Some(error) = facts.errors.get(&game.key) {
+        return (RowState::Error, last, Some(text::sentence(error)));
+    }
+    if server.is_some_and(|s| s.needs_review) {
+        return (RowState::Review, last, None);
+    }
+    if facts.queued.contains(&game.key) {
+        return (RowState::Queued, last, None);
+    }
+    match last {
+        Some(_) => (RowState::Ok, last, None),
+        None => (RowState::New, None, None),
+    }
+}
+
+pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFacts) -> DashboardView {
+    let mut view = DashboardView {
+        scanned: true,
+        ..DashboardView::default()
+    };
+    for game in games {
+        if let Some(reason) = untracked_reason(game) {
+            view.untracked.push(UntrackedRow {
+                key: game.key.to_string(),
+                name: game.name.clone(),
+                reason: reason.into(),
+            });
+            continue;
+        }
+        let (state, last_backup_ms, message) = row_state(game, server_game(server, &game.key), facts);
+        view.games.push(GameRow {
+            key: game.key.to_string(),
+            name: game.name.clone(),
+            state,
+            last_backup_ms,
+            message,
+        });
+    }
+    view.games.sort_by(|a, b| {
+        let calm = |r: &GameRow| !matches!(r.state, RowState::Error | RowState::Review);
+        calm(a)
+            .cmp(&calm(b))
+            .then_with(|| b.last_backup_ms.cmp(&a.last_backup_ms))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    view
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionView {
+    pub id: String,
+    pub seq: u64,
+    pub created_at_ms: i64,
+    pub device_name: Option<String>,
+    pub reason: &'static str,
+    pub pinned: bool,
+    pub label: Option<String>,
+    pub file_count: u64,
+    pub total_size: u64,
+    pub current: bool,
+}
+
+pub fn reason_code(reason: SnapshotReason) -> &'static str {
+    match reason {
+        SnapshotReason::Auto => "auto",
+        SnapshotReason::Manual => "manual",
+        SnapshotReason::Conflict => "conflict",
+        SnapshotReason::PreRestore => "pre_restore",
+        SnapshotReason::Unknown => "other",
+    }
+}
+
+pub fn version_view(snapshot: &SnapshotSummary, head: Option<&SnapshotId>) -> VersionView {
+    VersionView {
+        id: snapshot.id.to_string(),
+        seq: snapshot.seq,
+        created_at_ms: snapshot.created_at_ms.0,
+        device_name: snapshot.device_name.clone(),
+        reason: reason_code(snapshot.reason),
+        pinned: snapshot.pinned,
+        label: snapshot.label.clone(),
+        file_count: snapshot.file_count,
+        total_size: snapshot.total_size,
+        current: head == Some(&snapshot.id),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocationView {
+    pub logical: String,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastRestoreView {
+    pub created_at_ms: i64,
+    pub version_seq: Option<u64>,
+    pub finished: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameDetailView {
+    pub key: String,
+    pub name: String,
+    pub state: RowState,
+    pub message: Option<String>,
+    pub last_backup_ms: Option<i64>,
+    pub version_count: Option<u64>,
+    pub size: u64,
+    pub versions: Vec<VersionView>,
+    pub more_versions: bool,
+    pub reachable: bool,
+    pub steam_cloud: bool,
+    pub needs_confirmation: bool,
+    pub untracked: Option<String>,
+    pub last_restore: Option<LastRestoreView>,
+    pub locations: Vec<LocationView>,
+    pub more_locations: usize,
+    pub folder: Option<String>,
+}
+
+pub fn locations(game: &DetectedGame) -> (Vec<LocationView>, usize) {
+    let all: Vec<LocationView> = game
+        .files
+        .iter()
+        .map(|f| LocationView {
+            logical: f.logical.to_string(),
+            path: f.path.display().to_string(),
+            size: f.size,
+        })
+        .collect();
+    let more = all.len().saturating_sub(MAX_LISTED_FILES);
+    (all.into_iter().take(MAX_LISTED_FILES).collect(), more)
+}
+
+/// Le dossier commun le plus profond : un jeu range souvent ses saves sous un seul dossier.
+pub fn save_folder(game: &DetectedGame) -> Option<PathBuf> {
+    let mut parents = game.files.iter().filter_map(|f| f.path.parent());
+    let first = parents.next()?;
+    let mut common: PathBuf = first.to_path_buf();
+    for parent in parents {
+        while !parent.starts_with(&common) {
+            if !common.pop() {
+                return Some(first.to_path_buf());
+            }
+        }
+    }
+    if common.as_os_str().is_empty() || common.parent().is_none() || is_too_broad(&common, game) {
+        Some(first.to_path_buf())
+    } else {
+        Some(common)
+    }
+}
+
+fn is_too_broad(dir: &Path, game: &DetectedGame) -> bool {
+    game.install_dir
+        .as_deref()
+        .is_some_and(|install| install.starts_with(dir) && install != dir)
+        || game.steam_root.starts_with(dir) && game.steam_root != dir
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeView {
+    pub path: String,
+    pub added: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewView {
+    pub plan_id: u64,
+    pub key: String,
+    pub game_name: String,
+    pub version: VersionView,
+    pub ready: bool,
+    pub has_changes: bool,
+    pub added: usize,
+    pub replaced: usize,
+    pub unchanged: usize,
+    pub files: Vec<FileChangeView>,
+    pub more_files: usize,
+    pub kept: usize,
+    pub blockers: Vec<String>,
+    pub steam_cloud_only: bool,
+    pub saves_local_first: bool,
+    pub current_kept: bool,
+}
+
+pub fn preview_view(plan_id: u64, plan: &RestorePlan) -> PreviewView {
+    let head = plan.server_head.as_ref().map(|h| &h.id);
+    let changed: Vec<FileChangeView> = plan
+        .files
+        .iter()
+        .filter(|f| f.action != FileAction::Same)
+        .filter_map(|f| {
+            Some(FileChangeView {
+                path: f.target.as_ref()?.display().to_string(),
+                added: f.action == FileAction::Add,
+            })
+        })
+        .collect();
+    let more_files = changed.len().saturating_sub(MAX_LISTED_FILES);
+    PreviewView {
+        plan_id,
+        key: plan.game.to_string(),
+        game_name: plan.game_name.clone(),
+        version: version_view(&plan.version, head),
+        ready: plan.is_ready(),
+        has_changes: plan.has_changes(),
+        added: plan.count(FileAction::Add),
+        replaced: plan.count(FileAction::Replace),
+        unchanged: plan.count(FileAction::Same),
+        files: changed.into_iter().take(MAX_LISTED_FILES).collect(),
+        more_files,
+        kept: plan.kept.len(),
+        blockers: plan.blockers.iter().map(text::blocker).collect(),
+        steam_cloud_only: plan.blockers == [Blocker::SteamCloud],
+        saves_local_first: plan.saves_local_first(),
+        current_kept: !plan.is_latest() && plan.server_head.is_some(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverviewGame {
+    pub key: String,
+    pub name: String,
+    pub status: &'static str,
+    pub detail: Option<String>,
+    pub version_ms: i64,
+    pub restorable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FirstRunView {
+    #[serde(rename_all = "camelCase")]
+    Restore {
+        server_name: String,
+        total: usize,
+        restorable: usize,
+        not_installed: usize,
+        games: Vec<OverviewGame>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Backup { server_name: String, with_saves: usize },
+}
+
+pub fn overview_status(status: &OverviewStatus) -> (&'static str, Option<String>) {
+    match status {
+        OverviewStatus::Ready => ("ready", None),
+        OverviewStatus::LocalDiffers => (
+            "local_differs",
+            Some("Les sauvegardes de cet appareil seront d'abord envoyées au serveur.".into()),
+        ),
+        OverviewStatus::UpToDate => ("up_to_date", None),
+        OverviewStatus::Waiting(Blocker::NotInstalled) => ("not_installed", None),
+        OverviewStatus::Waiting(blocker) => ("first_launch", Some(text::blocker(blocker))),
+        OverviewStatus::SteamCloud => ("steam_cloud", None),
+        OverviewStatus::Blocked(blockers) => (
+            "blocked",
+            Some(blockers.iter().map(text::blocker).collect::<Vec<_>>().join(" ")),
+        ),
+        OverviewStatus::Unavailable(error) => ("unavailable", Some(text::sentence(error))),
+    }
+}
+
+pub fn overview_view(server_name: &str, overview: &NewDeviceOverview) -> FirstRunView {
+    let games = overview
+        .games
+        .iter()
+        .map(|entry| {
+            let (status, detail) = overview_status(&entry.status);
+            OverviewGame {
+                key: entry.key.to_string(),
+                name: entry.name.clone(),
+                status,
+                detail,
+                version_ms: entry.version.created_at_ms.0,
+                restorable: entry.status.is_restorable(),
+            }
+        })
+        .collect();
+    FirstRunView::Restore {
+        server_name: server_name.into(),
+        total: overview.games.len(),
+        restorable: overview.restorable(),
+        not_installed: overview.count(|s| matches!(s, OverviewStatus::Waiting(Blocker::NotInstalled))),
+        games,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressView {
+    pub kind: &'static str,
+    pub done: usize,
+    pub total: usize,
+    pub current: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureView {
+    pub name: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSummary {
+    pub done: usize,
+    pub queued: usize,
+    pub failed: Vec<FailureView>,
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionDone {
+    pub message: String,
+    pub undo_key: Option<String>,
+}
+
+#[cfg(test)]
+mod tests;

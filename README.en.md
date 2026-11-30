@@ -6,10 +6,45 @@ Desktop app that **automatically backs up the saves of your PC games**, Steam an
 [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). It keeps their versions and puts everything back
 in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 
-> **Status: in development.** What works today, from a terminal with the `savesync` command (see
-> [The savesync command](#the-savesync-command)): **detecting games and their saves**, **backing them up to your
-> server** and **restoring** them, one game at a time or every game installed on a new device, with undo. The
-> graphical interface comes next.
+> **Status: in development, no release published yet.** The app and its graphical interface work end to end:
+> finding and linking your server, backing up each game when it closes, browsing its versions, restoring and undoing,
+> and restoring everything on a new device. Installers are built by continuous integration but have not been tried
+> on a real Windows PC or a real Steam Deck yet. The `savesync` command (see [The savesync command](#the-savesync-command))
+> does the same from a terminal.
+
+## The app
+
+- **First launch**: SaveSync looks for your server on the local network (5 s at most) and offers
+  "SaveSync on Tower"; if none is found, it lists the three useful checks and accepts an address (`tower`,
+  `192.168.1.20` or a URL). The app then shows a 6-digit **verification code**: check that it matches the one in the
+  server's web interface, then approve the device.
+- **First backup**: "23 games with saves found" → **Back up everything**. When the server already holds backups, the
+  **new device** assistant offers to **restore everything** (or to pick games); a different save on the device is
+  always kept before being replaced.
+- **Dashboard**: the status in one line ("Everything is backed up · Tower server · 3 min ago", server unreachable,
+  game to review) and the list of games. Games without saves found are folded away.
+- **Game page**: its versions day by day (device, current, kept during a conflict, before restore), **Back up now**,
+  **Restore** with a preview of added and replaced files, then **Undo**. The "Advanced" section opens the save folder
+  and lists file locations.
+- **Day to day**: nothing to do. Each game is backed up 10 s after it closes, every game is checked every 30 min, and
+  pending backups leave as soon as the server is back. Closing the window keeps the app in the notification area; its
+  icon shows the status (up to date, backing up, to review, server unreachable) and its menu offers "Open SaveSync",
+  "Back up now" and "Quit".
+- **Settings**: server (changing server unlinks the device, nothing is deleted on the server), device name, start with
+  the computer (on by default, the app then starts hidden), notifications (problems only by default, all or none) and
+  theme. "Advanced": Steam folder, app data folder, version.
+
+The interface is in French, usable with a keyboard and the Steam Deck controller (arrows, Enter, Escape), with large
+targets and a light or dark theme following the system.
+
+## Installing the app
+
+Installers are continuous integration artifacts (repository *Actions* tab, "Installeurs" job):
+
+- **Windows**: `SaveSync-windows`, an NSIS installer that installs for your account only, without administrator
+  rights. WebView2, present on up-to-date Windows 10 and 11, is installed when missing.
+- **Linux and SteamOS**: `SaveSync-linux`, an AppImage (make it executable, then run it; on the Steam Deck, in Desktop
+  mode) and a `.deb` package.
 
 ## What SaveSync detects
 
@@ -66,15 +101,34 @@ projects/
 | Crate | Purpose |
 |---|---|
 | `crates/savesync-agent` | App core: `detect` (games and saves), `client` (discovery, pairing, server calls), `state` (local data), `engine` (backup and game session watching), `restore` (restore, safety copies, undo) |
-| `crates/savesync-cli` | The `savesync` command, to try backup and restore end to end before the graphical interface |
+| `crates/savesync-cli` | The `savesync` command: backup and restore from a terminal |
+| `crates/savesync-app` | Tauri 2 app (`SaveSync` binary): background agent, notification icon, commands called by the interface |
+| `ui/` | Interface in Svelte 5, Vite and TypeScript, built into `ui/dist` |
 
-Recent stable Rust:
+You need recent stable Rust and Node.js 22. On Linux, the app needs WebKitGTK and AppIndicator; on Debian or Ubuntu:
 
 ```bash
+sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+```
+
+The app embeds the interface at compile time: build `ui/` before cargo.
+
+```bash
+(cd ui && npm ci && npm run check && npm test && npm run build)
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo run -p savesync-app
 ```
+
+To build the installers for the current system (`target/release/bundle/`):
+
+```bash
+cd crates/savesync-app && ../../ui/node_modules/.bin/tauri build
+```
+
+To try it without touching your data, `SAVESYNC_DATA_DIR` picks the app data folder and `SAVESYNC_STEAM_DIR` the
+Steam folder.
 
 End-to-end tests start the real server in memory, hence the side-by-side clone.
 

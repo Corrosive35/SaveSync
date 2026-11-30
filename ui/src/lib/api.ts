@@ -1,0 +1,249 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+
+export type Health = 'unlinked' | 'setup' | 'needs_link' | 'busy' | 'offline' | 'attention' | 'up_to_date';
+
+export interface StatusView {
+  health: Health;
+  headline: string;
+  linked: boolean;
+  serverName: string | null;
+  deviceName: string | null;
+  lastBackupMs: number | null;
+  queuedGames: number;
+  review: number;
+  problems: number;
+  busy: string[];
+  message: string | null;
+}
+
+export interface ServerChoice {
+  index: number;
+  name: string;
+  address: string;
+  linked: boolean;
+}
+
+export interface FoundServer {
+  name: string;
+  address: string;
+  deviceName: string;
+}
+
+export interface PairingView {
+  code: string;
+  deviceName: string;
+  serverName: string;
+  expiresAtMs: number;
+}
+
+export type PairingResult =
+  | { outcome: 'approved'; serverName: string }
+  | { outcome: 'rejected' }
+  | { outcome: 'expired' }
+  | { outcome: 'failed'; message: string };
+
+export type RowState = 'busy' | 'error' | 'review' | 'queued' | 'ok' | 'new';
+
+export interface GameRow {
+  key: string;
+  name: string;
+  state: RowState;
+  lastBackupMs: number | null;
+  message: string | null;
+}
+
+export interface UntrackedRow {
+  key: string;
+  name: string;
+  reason: string;
+}
+
+export interface DashboardView {
+  games: GameRow[];
+  untracked: UntrackedRow[];
+  scanned: boolean;
+}
+
+export type VersionReason = 'auto' | 'manual' | 'conflict' | 'pre_restore' | 'other';
+
+export interface VersionView {
+  id: string;
+  seq: number;
+  createdAtMs: number;
+  deviceName: string | null;
+  reason: VersionReason;
+  pinned: boolean;
+  label: string | null;
+  fileCount: number;
+  totalSize: number;
+  current: boolean;
+}
+
+export interface LocationView {
+  logical: string;
+  path: string;
+  size: number;
+}
+
+export interface LastRestoreView {
+  createdAtMs: number;
+  versionSeq: number | null;
+  finished: boolean;
+}
+
+export interface GameDetailView {
+  key: string;
+  name: string;
+  state: RowState;
+  message: string | null;
+  lastBackupMs: number | null;
+  versionCount: number | null;
+  size: number;
+  versions: VersionView[];
+  moreVersions: boolean;
+  reachable: boolean;
+  steamCloud: boolean;
+  needsConfirmation: boolean;
+  untracked: string | null;
+  lastRestore: LastRestoreView | null;
+  locations: LocationView[];
+  moreLocations: number;
+  folder: string | null;
+}
+
+export interface FileChangeView {
+  path: string;
+  added: boolean;
+}
+
+export interface PreviewView {
+  planId: number;
+  key: string;
+  gameName: string;
+  version: VersionView;
+  ready: boolean;
+  hasChanges: boolean;
+  added: number;
+  replaced: number;
+  unchanged: number;
+  files: FileChangeView[];
+  moreFiles: number;
+  kept: number;
+  blockers: string[];
+  steamCloudOnly: boolean;
+  savesLocalFirst: boolean;
+  currentKept: boolean;
+}
+
+export type OverviewStatus =
+  | 'ready'
+  | 'local_differs'
+  | 'up_to_date'
+  | 'not_installed'
+  | 'first_launch'
+  | 'steam_cloud'
+  | 'blocked'
+  | 'unavailable';
+
+export interface OverviewGame {
+  key: string;
+  name: string;
+  status: OverviewStatus;
+  detail: string | null;
+  versionMs: number;
+  restorable: boolean;
+}
+
+export type FirstRunView =
+  | {
+      kind: 'restore';
+      serverName: string;
+      total: number;
+      restorable: number;
+      notInstalled: number;
+      games: OverviewGame[];
+    }
+  | { kind: 'backup'; serverName: string; withSaves: number };
+
+export interface ProgressView {
+  kind: 'backup' | 'restore';
+  done: number;
+  total: number;
+  current: string | null;
+}
+
+export interface FailureView {
+  name: string;
+  message: string;
+}
+
+export interface BatchSummary {
+  done: number;
+  queued: number;
+  failed: FailureView[];
+  offline: boolean;
+}
+
+export interface ActionDone {
+  message: string;
+  undoKey: string | null;
+}
+
+export type NotifyMode = 'problems' | 'all' | 'none';
+export type Theme = 'system' | 'light' | 'dark';
+
+export interface SettingsView {
+  linked: boolean;
+  serverName: string | null;
+  serverAddress: string | null;
+  deviceName: string;
+  autostart: boolean;
+  notifications: NotifyMode;
+  theme: Theme;
+  steamDir: string | null;
+  steamFound: string[];
+  dataDir: string;
+  appVersion: string;
+  attribution: string;
+  manifestUsed: boolean;
+}
+
+export const api = {
+  getStatus: () => invoke<StatusView>('get_status'),
+  discoverServers: () => invoke<ServerChoice[]>('discover_servers'),
+  chooseServer: (index: number) => invoke<FoundServer>('choose_server', { index }),
+  checkAddress: (address: string) => invoke<FoundServer>('check_address', { address }),
+  startPairing: (deviceName: string | null) => invoke<PairingView>('start_pairing', { deviceName }),
+  cancelPairing: () => invoke<void>('cancel_pairing'),
+  firstRun: () => invoke<FirstRunView>('first_run'),
+  finishFirstRun: () => invoke<void>('finish_first_run'),
+  backupAll: () => invoke<BatchSummary>('backup_all'),
+  restoreAll: (keys: string[] | null) => invoke<BatchSummary>('restore_all', { keys }),
+  listGames: () => invoke<DashboardView>('list_games'),
+  gameDetail: (key: string) => invoke<GameDetailView>('game_detail', { key }),
+  gameVersions: (key: string, beforeSeq: number) => invoke<VersionView[]>('game_versions', { key, beforeSeq }),
+  backupGame: (key: string) => invoke<ActionDone>('backup_game', { key }),
+  planRestore: (key: string, seq: number, steamCloud: boolean) =>
+    invoke<PreviewView>('plan_restore', { key, seq, steamCloud }),
+  applyRestore: (planId: number) => invoke<ActionDone>('apply_restore', { planId }),
+  undoRestore: (key: string) => invoke<ActionDone>('undo_restore', { key }),
+  openSaveFolder: (key: string) => invoke<void>('open_save_folder', { key }),
+  openDataFolder: () => invoke<void>('open_data_folder'),
+  getSettings: () => invoke<SettingsView>('get_settings'),
+  setAutostart: (enabled: boolean) => invoke<void>('set_autostart', { enabled }),
+  setNotifications: (mode: NotifyMode) => invoke<void>('set_notifications', { mode }),
+  setTheme: (theme: Theme) => invoke<void>('set_theme', { theme }),
+  setSteamDir: (path: string | null) => invoke<void>('set_steam_dir', { path }),
+  unlink: () => invoke<void>('unlink'),
+};
+
+export function on<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
+  return listen<T>(event, (e) => handler(e.payload));
+}
+
+export function errorText(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error instanceof Error) return error.message;
+  return 'Une erreur inattendue est survenue.';
+}

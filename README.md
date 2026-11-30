@@ -6,10 +6,45 @@ Application de bureau qui **sauvegarde automatiquement les saves de vos jeux PC*
 propre serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). Elle garde leurs versions et remet
 tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamOS compris.
 
-> **État : en développement.** Ce qui fonctionne aujourd'hui, depuis un terminal avec la commande `savesync` (voir
-> [La commande savesync](#la-commande-savesync)) : la **détection des jeux et de leurs saves**, la **sauvegarde vers
-> votre serveur** et la **restauration**, d'un jeu ou de tous les jeux installés sur un nouvel appareil, avec
-> annulation possible. L'interface graphique arrive ensuite.
+> **État : en développement, pas encore de version publiée.** L'application avec son interface graphique fonctionne
+> de bout en bout : trouver et relier votre serveur, sauvegarder chaque jeu à sa fermeture, consulter ses versions,
+> restaurer et annuler, et tout restaurer sur un nouvel appareil. Les installeurs sont construits par l'intégration
+> continue, mais n'ont pas encore été essayés sur un vrai PC Windows ni sur un vrai Steam Deck. La commande `savesync`
+> (voir [La commande savesync](#la-commande-savesync)) fait la même chose depuis un terminal.
+
+## L'application
+
+- **Premier lancement** : SaveSync cherche votre serveur sur le réseau local (5 s au plus) et propose
+  « SaveSync sur Tower » ; s'il ne le trouve pas, il rappelle les trois vérifications utiles et accepte une adresse
+  (`tower`, `192.168.1.20` ou une URL). L'app affiche ensuite un **code de vérification** à 6 chiffres : vérifiez
+  qu'il est identique dans l'interface web du serveur, puis autorisez l'appareil.
+- **Première sauvegarde** : « 23 jeux avec des sauvegardes trouvés » → **Tout sauvegarder**. Si le serveur a déjà
+  des sauvegardes, l'assistant **nouvel appareil** propose de **tout restaurer** (ou de choisir les jeux) ; une
+  sauvegarde différente sur l'appareil est toujours gardée avant d'être remplacée.
+- **Tableau de bord** : l'état en une ligne (« Tout est sauvegardé · Serveur Tower · il y a 3 min », serveur
+  injoignable, jeu à vérifier) et la liste des jeux. Les jeux sans sauvegarde trouvée sont repliés à part.
+- **Fiche d'un jeu** : ses versions jour par jour (appareil, actuelle, gardée lors d'un conflit, avant restauration),
+  **Sauvegarder maintenant**, **Restaurer** avec un aperçu des fichiers ajoutés et remplacés, puis **Annuler**.
+  La section « Avancé » ouvre le dossier des sauvegardes et liste les emplacements des fichiers.
+- **Au quotidien** : rien à faire. Chaque jeu est sauvegardé 10 s après sa fermeture, tous les jeux sont vérifiés
+  toutes les 30 min, et les sauvegardes en attente partent dès le retour du serveur. Fermer la fenêtre range l'app
+  dans la zone de notification ; son icône indique l'état (à jour, sauvegarde en cours, à vérifier, serveur
+  injoignable) et son menu propose « Ouvrir SaveSync », « Sauvegarder maintenant » et « Quitter ».
+- **Réglages** : serveur (changer de serveur délie l'appareil, rien n'est supprimé sur le serveur), nom de l'appareil,
+  démarrage avec l'ordinateur (activé par défaut, l'app démarre alors cachée), notifications (problèmes seulement par
+  défaut, toutes ou aucune) et thème. « Avancé » : dossier de Steam, dossier des données de l'app, version.
+
+L'interface est en français, utilisable au clavier et à la manette du Steam Deck (flèches, Entrée, Échap), avec des
+cibles larges et un thème clair ou sombre selon le système.
+
+## Installer l'application
+
+Les installeurs sont les artefacts de l'intégration continue (onglet *Actions* du dépôt, job « Installeurs ») :
+
+- **Windows** : `SaveSync-windows`, un installeur NSIS qui s'installe pour votre compte seulement, sans droits
+  d'administrateur. WebView2, présent sur Windows 10 et 11 à jour, est installé au besoin.
+- **Linux et SteamOS** : `SaveSync-linux`, une AppImage (rendez-la exécutable, puis lancez-la ; sur le Steam Deck, en
+  mode Bureau) et un paquet `.deb`.
 
 ## Ce que SaveSync détecte
 
@@ -66,15 +101,35 @@ projets/
 | Crate | Rôle |
 |---|---|
 | `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties), `restore` (restauration, copies de sécurité, annulation) |
-| `crates/savesync-cli` | Commande `savesync`, pour essayer la sauvegarde et la restauration de bout en bout avant l'interface graphique |
+| `crates/savesync-cli` | Commande `savesync` : sauvegarde et restauration depuis un terminal |
+| `crates/savesync-app` | Application Tauri 2 (binaire `SaveSync`) : agent en arrière-plan, icône de notification, commandes appelées par l'interface |
+| `ui/` | Interface en Svelte 5, Vite et TypeScript, construite dans `ui/dist` |
 
-Rust stable récent :
+Il faut Rust stable récent et Node.js 22. Sous Linux, l'application a besoin de WebKitGTK et d'AppIndicator ; sous
+Debian ou Ubuntu :
 
 ```bash
+sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+```
+
+L'application embarque l'interface à la compilation : construisez `ui/` avant cargo.
+
+```bash
+(cd ui && npm ci && npm run check && npm test && npm run build)
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo run -p savesync-app
 ```
+
+Pour construire les installeurs du système courant (`target/release/bundle/`) :
+
+```bash
+cd crates/savesync-app && ../../ui/node_modules/.bin/tauri build
+```
+
+Pour un essai sans toucher à vos données, `SAVESYNC_DATA_DIR` choisit le dossier des données de l'app et
+`SAVESYNC_STEAM_DIR` le dossier de Steam.
 
 Les tests de bout en bout démarrent le vrai serveur en mémoire, d'où le clone côte à côte.
 
