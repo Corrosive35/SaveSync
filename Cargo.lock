@@ -3706,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-agent"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "keyring-core",
  "known-folders",
@@ -3730,7 +3730,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-app"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "savesync-agent",
  "savesync-core",
@@ -3750,7 +3750,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-cli"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "savesync-agent",
  "savesync-core",
@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-core"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-server"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "axum",
  "bytes",

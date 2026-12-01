@@ -105,7 +105,9 @@ jobs:
           image Docker \`ghcr.io/corrosive35/savesync-server:${GITHUB_REF_NAME#v}\`.
           EOF
           mapfile -t files < <(find dist -type f | sort)
-          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+          prerelease=()
+          [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" "${prerelease[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "SaveSync $GITHUB_REF_NAME" \
             --notes-file notes.md
