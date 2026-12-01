@@ -83,7 +83,7 @@ impl Agent {
     }
 
     /// Les fichiers ont pu changer depuis le dernier scan : une action demandée regarde l'état actuel.
-    async fn detected_now(&self, key: &GameKey) -> Result<DetectedGame, String> {
+    pub(super) async fn detected_now(&self, key: &GameKey) -> Result<DetectedGame, String> {
         let games = self.games(true).await;
         games
             .iter()
@@ -146,6 +146,8 @@ impl Agent {
                 }
             });
         let (locations, more_locations) = view::locations(&game);
+        let (launcher, added_by_hand, other_keys, steam_cloud_locations) = view::launcher_facts(&game);
+        let manual = self.manual_waiting(&key);
         Ok(GameDetailView {
             key: key.to_string(),
             name: game.name.clone(),
@@ -162,13 +164,17 @@ impl Agent {
             untracked: untracked_reason(&game).map(str::to_owned),
             last_restore,
             retrieved: retrieved_view(&key, summary.as_ref(), &facts),
-            manual_waiting: self
-                .manual_waiting(&key)
-                .and_then(|id| versions.iter().find(|v| v.id == id))
+            manual_waiting: manual
+                .and_then(|(id, _)| versions.iter().find(|v| v.id == id))
                 .map(|v| version_view(v, head_id.as_ref())),
+            manual_unwatched: manual.is_some_and(|(_, unwatched)| unwatched),
             locations,
             more_locations,
             folder: view::save_folder(&game).map(|p| p.display().to_string()),
+            launcher,
+            added_by_hand,
+            other_keys,
+            steam_cloud_locations,
         })
     }
 

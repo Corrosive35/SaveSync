@@ -1,10 +1,20 @@
 <script lang="ts">
   import { onMount } from 'svelte';
 
-  import { api, errorText, on, type DashboardView, type GameRow, type StatusView } from '../lib/api';
+  import {
+    api,
+    errorText,
+    on,
+    type ActionDone,
+    type AddMode,
+    type DashboardView,
+    type GameRow,
+    type StatusView,
+  } from '../lib/api';
   import { plural, relativeTime } from '../lib/format';
   import { serverLine, t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
+  import AddGame from './AddGame.svelte';
   import Header from './Header.svelte';
   import Icon from './Icon.svelte';
   import Thumb from './Thumb.svelte';
@@ -26,6 +36,7 @@
   let view = $state<DashboardView | null>(null);
   let loadError = $state('');
   let backingUp = $state(false);
+  let adding = $state<AddMode | null>(null);
   let now = $state(Date.now());
 
   async function load() {
@@ -53,6 +64,23 @@
     } finally {
       backingUp = false;
     }
+  }
+
+  async function undoRestore(key: string) {
+    try {
+      showToast({ message: (await api.undoRestore(key)).message });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+    load();
+  }
+
+  function closeAdd(done: ActionDone | null) {
+    adding = null;
+    if (!done) return;
+    const key = done.undoKey;
+    showToast({ message: done.message, action: key ? { label: t.undo, run: () => undoRestore(key) } : undefined });
+    load();
   }
 
   const banner = $derived.by(() => {
@@ -160,6 +188,7 @@
       <p class="empty-title">{t.emptyList}</p>
       <p class="muted">{t.emptyListHelp}</p>
       <div class="actions">
+        <button onclick={() => (adding = { kind: 'add' })}><Icon name="plus" />{t.addGame}</button>
         <button onclick={onSettings}>{t.openSettings}</button>
       </div>
     </section>
@@ -189,6 +218,36 @@
     </ul>
   {/if}
 
+  {#if view && view.toAssociate.length > 0}
+    <section class="stack tight">
+      <h2 class="section-title">{t.toAssociate}</h2>
+      <ul class="card games">
+        {#each view.toAssociate as row (row.key)}
+          <li>
+            <button
+              class="game"
+              onclick={() => (adding = { kind: 'associate', key: row.key, name: row.name, deviceName: row.deviceName })}
+            >
+              <Thumb name={row.name} />
+              <span class="info">
+                <span class="name">{row.name}</span>
+                <span class="sub">{t.associateLine(row.deviceName)}</span>
+              </span>
+              <span class="state choose pill"><Icon name="folder" size={16} />{t.associateAction}</span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+
+  {#if view && view.games.length > 0}
+    <button class="ghost add" onclick={() => (adding = { kind: 'add' })}>
+      <Icon name="plus" />
+      {t.addGame}
+    </button>
+  {/if}
+
   {#if view && view.untracked.length > 0}
     <details class="untracked">
       <summary>{t.untracked(view.untracked.length)}</summary>
@@ -203,6 +262,10 @@
     </details>
   {/if}
 </main>
+
+{#if adding}
+  <AddGame mode={adding} onClose={closeAdd} />
+{/if}
 
 <style>
   .settings {
@@ -367,6 +430,28 @@
   .state.warn {
     background: var(--warn-soft);
     color: var(--warn);
+  }
+
+  .state.choose {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .section-title {
+    padding: 0 8px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .tight {
+    gap: 6px;
+  }
+
+  .add {
+    align-self: flex-start;
+    gap: 8px;
+    padding: 0 12px;
   }
 
   .state.queued {

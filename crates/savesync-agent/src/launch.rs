@@ -279,6 +279,7 @@ pub fn hold_text(hold: Hold) -> &'static str {
         Hold::Queued => "une sauvegarde de cet appareil attend d'être envoyée",
         Hold::Busy => "une sauvegarde ou une restauration de ce jeu est en cours",
         Hold::TooManyFiles => "trop de fichiers",
+        Hold::Unwatched => "SaveSync ne peut pas savoir si ce jeu est ouvert : restaurez cette version depuis sa fiche",
     }
 }
 

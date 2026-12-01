@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use savesync_agent::detect::DetectedGame;
+use savesync_agent::custom;
+use savesync_agent::detect::{Confidence, DetectedGame, GameSource};
+use savesync_agent::registry;
 use savesync_agent::restore::{Blocker, FileAction, NewDeviceOverview, OverviewStatus, RestorePlan, UnusualReason};
 use savesync_agent::state::Retrieval;
 use savesync_agent::sync::ReviewSides;
 use savesync_core::api::{GameSummary, SnapshotSummary};
+use savesync_core::game_key::GameKeyKind;
 use savesync_core::{GameKey, SnapshotId, SnapshotReason};
 use serde::Serialize;
 
@@ -86,11 +89,22 @@ pub struct UntrackedRow {
     pub reason: String,
 }
 
+/// Jeu ajouté à la main sur un autre appareil : son dossier reste à choisir ici.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssociateRow {
+    pub key: String,
+    pub name: String,
+    pub device_name: Option<String>,
+    pub last_backup_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardView {
     pub games: Vec<GameRow>,
     pub untracked: Vec<UntrackedRow>,
+    pub to_associate: Vec<AssociateRow>,
     pub scanned: bool,
 }
 
@@ -119,7 +133,7 @@ pub fn untracked_reason(game: &DetectedGame) -> Option<&'static str> {
         Some(text::REASON_COLLISION)
     } else if game.truncated {
         Some(text::REASON_TOO_MANY)
-    } else if game.files.is_empty() {
+    } else if game.files.is_empty() && game.source != GameSource::Manual {
         Some(text::REASON_NO_SAVES)
     } else {
         None
@@ -128,6 +142,11 @@ pub fn untracked_reason(game: &DetectedGame) -> Option<&'static str> {
 
 pub fn server_game<'a>(server: &'a [GameSummary], game: &GameKey) -> Option<&'a GameSummary> {
     server.iter().find(|s| &s.key == game || s.aliases.contains(game))
+}
+
+/// Aussi sous une autre clé du même jeu, tant que le serveur ne la connaît pas encore comme alias.
+pub fn server_game_for<'a>(server: &'a [GameSummary], game: &DetectedGame) -> Option<&'a GameSummary> {
+    server_game(server, &game.key).or_else(|| server.iter().find(|s| game.aliases.contains(&s.key)))
 }
 
 pub fn row_state(
@@ -171,7 +190,7 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
             });
             continue;
         }
-        let summary = server_game(server, &game.key);
+        let summary = server_game_for(server, game);
         let (state, last_backup_ms, message) = row_state(game, summary, facts);
         view.games.push(GameRow {
             key: game.key.to_string(),
@@ -182,6 +201,16 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
             retrieved: retrieved_view(&game.key, summary, facts),
         });
     }
+    view.to_associate = custom::waiting(server, games)
+        .into_iter()
+        .map(|s| AssociateRow {
+            key: s.key.to_string(),
+            name: s.name.clone(),
+            device_name: s.head.as_ref().and_then(|h| h.device_name.clone()),
+            last_backup_ms: s.head.as_ref().map(|h| h.created_at_ms.0),
+        })
+        .collect();
+    view.to_associate.sort_by_key(|row| row.name.to_lowercase());
     view.games.sort_by(|a, b| {
         let calm = |r: &GameRow| !matches!(r.state, RowState::Error | RowState::Review);
         calm(a)
@@ -273,9 +302,25 @@ pub struct GameDetailView {
     pub retrieved: Option<RetrievedView>,
     /// Version d'un autre appareil qui ne sera pas mise en place d'office : à vérifier dans l'aperçu.
     pub manual_waiting: Option<VersionView>,
+    /// Mise de côté parce que rien ne dit ici si le jeu est ouvert.
+    pub manual_unwatched: bool,
     pub locations: Vec<LocationView>,
     pub more_locations: usize,
     pub folder: Option<String>,
+    pub launcher: &'static str,
+    pub added_by_hand: bool,
+    pub other_keys: Vec<String>,
+    /// Emplacements lus dans les informations Steam Cloud du jeu, faute d'entrée dans le manifeste.
+    pub steam_cloud_locations: bool,
+}
+
+pub fn launcher_facts(game: &DetectedGame) -> (&'static str, bool, Vec<String>, bool) {
+    (
+        game.source.label(),
+        game.source == GameSource::Manual,
+        game.aliases.iter().map(ToString::to_string).collect(),
+        game.confidence == Confidence::SteamCloud,
+    )
 }
 
 pub fn locations(game: &DetectedGame) -> (Vec<LocationView>, usize) {
@@ -284,7 +329,7 @@ pub fn locations(game: &DetectedGame) -> (Vec<LocationView>, usize) {
         .iter()
         .map(|f| LocationView {
             logical: f.logical.to_string(),
-            path: f.path.display().to_string(),
+            path: registry::describe(&f.logical).unwrap_or_else(|| f.path.display().to_string()),
             size: f.size,
         })
         .collect();
@@ -294,7 +339,11 @@ pub fn locations(game: &DetectedGame) -> (Vec<LocationView>, usize) {
 
 /// Le dossier commun le plus profond : un jeu range souvent ses saves sous un seul dossier.
 pub fn save_folder(game: &DetectedGame) -> Option<PathBuf> {
-    let mut parents = game.files.iter().filter_map(|f| f.path.parent());
+    let mut parents = game
+        .files
+        .iter()
+        .filter(|f| registry::describe(&f.logical).is_none())
+        .filter_map(|f| f.path.parent());
     let first = parents.next()?;
     let mut common: PathBuf = first.to_path_buf();
     for parent in parents {
@@ -342,6 +391,8 @@ pub struct PreviewView {
     pub kept: usize,
     pub blockers: Vec<String>,
     pub unusual: Vec<UnusualView>,
+    pub registry: Vec<String>,
+    pub ignored: Vec<String>,
     pub steam_cloud_only: bool,
     pub saves_local_first: bool,
     pub current_kept: bool,
@@ -362,10 +413,16 @@ pub fn preview_view(plan_id: u64, plan: &RestorePlan) -> PreviewView {
         .filter(|f| f.action != FileAction::Same)
         .filter_map(|f| {
             Some(FileChangeView {
-                path: f.target.as_ref()?.display().to_string(),
+                path: registry::describe(&f.entry.path).unwrap_or(f.target.as_ref()?.display().to_string()),
                 added: f.action == FileAction::Add,
             })
         })
+        .collect();
+    let keys: Vec<String> = plan
+        .files
+        .iter()
+        .filter(|f| f.action != FileAction::Same && f.target.is_some())
+        .filter_map(|f| registry::describe(&f.entry.path))
         .collect();
     let more_files = changed.len().saturating_sub(MAX_LISTED_FILES);
     PreviewView {
@@ -386,12 +443,18 @@ pub fn preview_view(plan_id: u64, plan: &RestorePlan) -> PreviewView {
             .unusual
             .iter()
             .map(|u| UnusualView {
-                path: u.target.display().to_string(),
+                path: registry::describe(&u.path).unwrap_or_else(|| u.target.display().to_string()),
                 reason: match u.reason {
                     UnusualReason::Program => "program",
                     UnusualReason::OutsideSaves => "outside",
                 },
             })
+            .collect(),
+        registry: keys,
+        ignored: plan
+            .ignored
+            .iter()
+            .map(|path| registry::describe(path).unwrap_or_else(|| path.to_string()))
             .collect(),
         steam_cloud_only: plan.blockers == [Blocker::SteamCloud],
         saves_local_first: plan.saves_local_first(),
@@ -459,6 +522,8 @@ pub enum FirstRunView {
         total: usize,
         restorable: usize,
         not_installed: usize,
+        /// Ajoutés à la main ailleurs : leur dossier se choisit depuis la liste des jeux.
+        to_associate: usize,
         games: Vec<OverviewGame>,
     },
     #[serde(rename_all = "camelCase")]
@@ -485,11 +550,22 @@ pub fn overview_status(status: &OverviewStatus) -> (&'static str, Option<String>
 }
 
 pub fn overview_view(server_name: &str, overview: &NewDeviceOverview) -> FirstRunView {
+    let waiting = |custom: bool| {
+        overview
+            .games
+            .iter()
+            .filter(|e| matches!(e.status, OverviewStatus::Waiting(Blocker::NotInstalled)))
+            .filter(|e| (e.key.kind() == GameKeyKind::Custom) == custom)
+            .count()
+    };
     let games = overview
         .games
         .iter()
         .map(|entry| {
-            let (status, detail) = overview_status(&entry.status);
+            let (status, mut detail) = overview_status(&entry.status);
+            if status == "not_installed" && entry.key.kind() == GameKeyKind::Custom {
+                detail = Some(text::CHOOSE_FOLDER_LATER.into());
+            }
             OverviewGame {
                 key: entry.key.to_string(),
                 name: entry.name.clone(),
@@ -504,7 +580,8 @@ pub fn overview_view(server_name: &str, overview: &NewDeviceOverview) -> FirstRu
         server_name: server_name.into(),
         total: overview.games.len(),
         restorable: overview.restorable(),
-        not_installed: overview.count(|s| matches!(s, OverviewStatus::Waiting(Blocker::NotInstalled))),
+        not_installed: waiting(false),
+        to_associate: waiting(true),
         games,
     }
 }

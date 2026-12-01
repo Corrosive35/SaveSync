@@ -66,9 +66,19 @@ export interface UntrackedRow {
   reason: string;
 }
 
+export interface AssociateRow {
+  key: string;
+  name: string;
+  deviceName: string | null;
+  lastBackupMs: number | null;
+}
+
+export type AddMode = { kind: 'add' } | { kind: 'associate'; key: string; name: string; deviceName: string | null };
+
 export interface DashboardView {
   games: GameRow[];
   untracked: UntrackedRow[];
+  toAssociate: AssociateRow[];
   scanned: boolean;
 }
 
@@ -119,9 +129,14 @@ export interface GameDetailView {
   lastRestore: LastRestoreView | null;
   retrieved: RetrievedView | null;
   manualWaiting: VersionView | null;
+  manualUnwatched: boolean;
   locations: LocationView[];
   moreLocations: number;
   folder: string | null;
+  launcher: string;
+  addedByHand: boolean;
+  otherKeys: string[];
+  steamCloudLocations: boolean;
 }
 
 export interface ReviewSideView {
@@ -162,6 +177,8 @@ export interface PreviewView {
   kept: number;
   blockers: string[];
   unusual: UnusualView[];
+  registry: string[];
+  ignored: string[];
   steamCloudOnly: boolean;
   savesLocalFirst: boolean;
   currentKept: boolean;
@@ -193,6 +210,7 @@ export type FirstRunView =
       total: number;
       restorable: number;
       notInstalled: number;
+      toAssociate: number;
       games: OverviewGame[];
     }
   | { kind: 'backup'; serverName: string; withSaves: number };
@@ -255,6 +273,10 @@ export const api = {
   restoreAll: (keys: string[] | null) => invoke<BatchSummary>('restore_all', { keys }),
   listGames: () => invoke<DashboardView>('list_games'),
   gameDetail: (key: string) => invoke<GameDetailView>('game_detail', { key }),
+  pickFolder: () => invoke<string | null>('pick_folder'),
+  addGame: (name: string, folder: string) => invoke<ActionDone>('add_game', { name, folder }),
+  associateGame: (key: string, folder: string) => invoke<ActionDone>('associate_game', { key, folder }),
+  removeGame: (key: string) => invoke<ActionDone>('remove_game', { key }),
   gameVersions: (key: string, beforeSeq: number) => invoke<VersionView[]>('game_versions', { key, beforeSeq }),
   backupGame: (key: string) => invoke<ActionDone>('backup_game', { key }),
   planRestore: (key: string, version: string, steamCloud: boolean) =>

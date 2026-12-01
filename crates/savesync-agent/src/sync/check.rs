@@ -137,6 +137,7 @@ impl Checker {
             if game.key_collision || game.files.is_empty() && !game.installed {
                 continue;
             }
+            syncer.engine.remember_aliases(game);
             let mode = SyncMode::Background {
                 running: busy(game),
                 reinstalled: self.reinstalled.contains(&summary.key),

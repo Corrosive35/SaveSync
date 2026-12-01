@@ -38,6 +38,8 @@ tauri-plugin-autostart = "2.7.0"
 tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-notification = "2.8.1"
 tauri-plugin-opener = "2.7.3"
+# Sélecteur de dossier natif, appelé depuis Rust : rien à autoriser côté interface.
+tauri-plugin-dialog = "2.9.0"
 
 [profile.release]
 strip = true

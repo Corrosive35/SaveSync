@@ -122,3 +122,33 @@ export function hue(name: string): number {
   for (const char of name) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
   return HUES[hash % HUES.length];
 }
+
+const GENERIC_FOLDERS = new Set([
+  'save',
+  'saves',
+  'saved',
+  'savegame',
+  'savegames',
+  'savedgames',
+  'save games',
+  'saved games',
+  'savedata',
+  'save data',
+  'sauvegarde',
+  'sauvegardes',
+  'profiles',
+  'profile',
+  'profils',
+  'profil',
+  'data',
+  'userdata',
+  'user',
+]);
+
+/** Nom proposé pour un dossier de sauvegardes : « Saves » cède la place au dossier du jeu qui le contient. */
+export function suggestedName(folder: string): string {
+  const parts = folder.split(/[\\/]+/).filter((part) => part.length > 0 && !/^[A-Za-z]:$/.test(part));
+  let index = parts.length - 1;
+  while (index > 0 && GENERIC_FOLDERS.has(parts[index].toLowerCase())) index -= 1;
+  return parts[index] ?? '';
+}

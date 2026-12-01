@@ -90,6 +90,7 @@ fn only_retrieval_can_be_held_and_steam_cloud_first() {
         review: true,
         running: true,
         queued: true,
+        unwatched: true,
     };
     for decision in [
         Decision::Nothing,
@@ -131,6 +132,13 @@ fn only_retrieval_can_be_held_and_steam_cloud_first() {
             },
             Some(Hold::Running),
         ),
+        (
+            Guards {
+                unwatched: true,
+                ..Guards::default()
+            },
+            Some(Hold::Unwatched),
+        ),
         (Guards::default(), None),
     ];
     for (guards, expected) in cases {
@@ -140,6 +148,10 @@ fn only_retrieval_can_be_held_and_steam_cloud_first() {
     assert!(Hold::Disabled.is_temporary());
     assert!(!Hold::SteamCloud.is_temporary());
     assert!(!Hold::Review.is_temporary(), "levé par un changement côté serveur");
+    assert!(
+        !Hold::Unwatched.is_temporary(),
+        "rien ne changera seul : pas de nouvel essai toutes les 2 min"
+    );
 }
 
 fn snapshot(n: u8, parent: Option<u8>, reason: SnapshotReason) -> SnapshotSummary {

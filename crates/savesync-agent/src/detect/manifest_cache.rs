@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{Manifest, ManifestError, ManifestGame};
 
-pub const CACHE_FORMAT: u32 = 1;
+pub const CACHE_FORMAT: u32 = 2;
 pub const CACHE_FILE: &str = "ludusavi-manifest.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,10 +54,28 @@ impl ManifestCache {
             Err(error) => return Err(error.into()),
         };
         let cache: CacheFile = serde_json::from_slice(&bytes).map_err(|e| ManifestError::Cache(e.to_string()))?;
-        if cache.format != CACHE_FORMAT {
+        // Un cache plus ancien reste utilisable en attendant le prochain téléchargement (sans clés de registre).
+        if cache.format == 0 || cache.format > CACHE_FORMAT {
             return Ok(None);
         }
         Ok(Some(cache))
+    }
+
+    /// Lu au début du fichier : le cache complet fait des dizaines de Mo.
+    pub fn is_current(&self) -> bool {
+        let mut head = [0u8; 32];
+        let read = fs::File::open(self.path()).and_then(|mut file| std::io::Read::read(&mut file, &mut head));
+        let Ok(read) = read else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&head[..read]);
+        let digits: String = text
+            .strip_prefix("{\"format\":")
+            .unwrap_or_default()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<u32>().is_ok_and(|format| format == CACHE_FORMAT)
     }
 
     pub fn load(&self) -> Result<Option<Manifest>, ManifestError> {
@@ -69,7 +87,11 @@ impl ManifestCache {
     }
 
     pub fn update(&self, fetcher: &dyn ManifestFetcher, url: &str) -> Result<UpdateOutcome, ManifestError> {
-        let current = self.read().ok().flatten().filter(|cache| cache.url == url);
+        let current = self
+            .read()
+            .ok()
+            .flatten()
+            .filter(|cache| cache.url == url && cache.format == CACHE_FORMAT);
         let etag = current.as_ref().and_then(|cache| cache.etag.as_deref());
         match fetcher.fetch(url, etag).map_err(ManifestError::Fetch)? {
             Fetched::NotModified if current.is_some() => Ok(UpdateOutcome::Unchanged),
@@ -228,6 +250,24 @@ mod tests {
         assert_eq!(server.requests.borrow()[1], None);
         fs::write(cache.path(), br#"{"format":0,"url":"u","etag":null,"games":[]}"#).unwrap();
         assert!(cache.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_cache_without_registry_keys_is_used_then_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ManifestCache::new(tmp.path());
+        let server = FakeServer::new(MINI, "\"v1\"");
+        cache.update(&server, MANIFEST_URL).unwrap();
+        assert!(cache.is_current());
+        let current = fs::read_to_string(cache.path()).unwrap();
+        let old = current.replacen(&format!("{{\"format\":{CACHE_FORMAT}"), "{\"format\":1", 1);
+        fs::write(cache.path(), old).unwrap();
+        assert!(!cache.is_current());
+        assert!(cache.load().unwrap().is_some(), "toujours utilisable en attendant");
+        cache.update(&server, MANIFEST_URL).unwrap();
+        assert_eq!(server.requests.borrow()[1], None, "pas d'ETag : téléchargement complet");
+        assert!(cache.is_current());
+        assert!(!ManifestCache::new(tmp.path().join("absent")).is_current());
     }
 
     #[test]

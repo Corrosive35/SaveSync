@@ -1,18 +1,77 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use savesync_core::{GameKey, SnapshotReason};
 
 use super::{BackupOutcome, Engine, FlushReport};
-use crate::detect::{DetectedGame, Host};
+use crate::detect::{DetectedGame, GameSource, Host};
 use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Syncer};
 
 /// Observe seulement : jamais de mise en pause de processus (anti-triche).
 pub trait GameProbe: Send {
     fn running(&mut self) -> io::Result<BTreeSet<u32>>;
+
+    /// Jeu lancé hors de Steam : un programme rangé sous l'un de `dirs`, ou Wine sur l'un des `prefixes`.
+    fn running_from(&mut self, _dirs: &[PathBuf], _prefixes: &[PathBuf]) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Faux si `running_from` ne voit rien ici : un jeu lancé hors de Steam n'est alors jamais récupéré tout seul.
+    fn sees_processes(&self) -> bool {
+        false
+    }
+}
+
+/// Ce qui trahit le jeu ouvert hors de Steam : son dossier d'installation et son prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessHints {
+    pub dirs: Vec<PathBuf>,
+    pub prefixes: Vec<PathBuf>,
+}
+
+impl ProcessHints {
+    /// Ni le dossier d'un raccourci Steam (`/usr/bin`, un lanceur), ni celui d'un jeu ajouté à la main (ses saves).
+    pub fn of(game: &DetectedGame, host: &Host) -> Self {
+        let system: Vec<PathBuf> = match host {
+            Host::Windows(dirs) => vec![dirs.windows.clone()],
+            Host::Linux(_) => ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        };
+        let usable = |dir: &&PathBuf| {
+            dir.is_absolute()
+                && dir.parent().is_some()
+                && !host.home().starts_with(dir)
+                && !system.iter().any(|s| dir.starts_with(s))
+        };
+        let dirs = game
+            .install_dir
+            .iter()
+            .filter(|_| !matches!(game.source, GameSource::Manual | GameSource::NonSteam))
+            .filter(usable)
+            .cloned()
+            .collect();
+        let prefixes = game.proton_prefix.iter().filter(usable).cloned().collect();
+        Self { dirs, prefixes }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.prefixes.is_empty()
+    }
+}
+
+/// Jeu Steam ou raccourci Steam : `RunningAppID` ou l'environnement des processus disent s'il est ouvert.
+pub fn launched_by_steam(game: &DetectedGame) -> bool {
+    game.steam_appid.is_some()
+        && matches!(
+            game.source,
+            GameSource::Steam | GameSource::NonSteam | GameSource::ProtonPrefix
+        )
 }
 
 #[derive(Debug, Clone)]
@@ -317,7 +376,7 @@ pub fn system_probe() -> Box<dyn GameProbe> {
     }
     #[cfg(windows)]
     {
-        Box::new(registry::SteamRegistryProbe)
+        Box::new(registry::SteamRegistryProbe::default())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -363,9 +422,11 @@ pub fn appid_from_environ(environ: &[u8]) -> Option<u32> {
 #[cfg(target_os = "linux")]
 pub mod proc {
     use std::collections::{BTreeSet, HashMap};
+    use std::ffi::OsStr;
     use std::fs;
     use std::io;
-    use std::path::PathBuf;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
     use super::{GameProbe, appid_from_environ};
 
@@ -421,6 +482,57 @@ pub mod proc {
             self.known = alive;
             Ok(running)
         }
+
+        fn running_from(&mut self, dirs: &[PathBuf], prefixes: &[PathBuf]) -> io::Result<bool> {
+            running_from(&self.root, dirs, prefixes)
+        }
+
+        fn sees_processes(&self) -> bool {
+            true
+        }
+    }
+
+    fn real(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
+    }
+
+    /// Programme ou dossier courant sous `dirs` (jeu natif, Java, scripts), ou `WINEPREFIX` sur l'un des `prefixes`.
+    pub fn running_from(root: &Path, dirs: &[PathBuf], prefixes: &[PathBuf]) -> io::Result<bool> {
+        if dirs.is_empty() && prefixes.is_empty() {
+            return Ok(false);
+        }
+        let dirs: Vec<PathBuf> = dirs.iter().flat_map(|d| [d.clone(), real(d)]).collect();
+        let prefixes: Vec<PathBuf> = prefixes.iter().flat_map(|p| [real(p), real(&p.join("pfx"))]).collect();
+        let me = std::process::id();
+        for entry in fs::read_dir(root)?.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == me {
+                continue;
+            }
+            let dir = entry.path();
+            let under = |link: &str| {
+                fs::read_link(dir.join(link)).is_ok_and(|target| dirs.iter().any(|d| target.starts_with(d)))
+            };
+            if under("exe") || under("cwd") {
+                return Ok(true);
+            }
+            if prefixes.is_empty() {
+                continue;
+            }
+            let Ok(environ) = fs::read(dir.join("environ")) else {
+                continue;
+            };
+            let prefix = environ
+                .split(|b| *b == 0)
+                .find_map(|var| var.strip_prefix(b"WINEPREFIX="))
+                .filter(|value| !value.is_empty());
+            if prefix.is_some_and(|value| prefixes.contains(&real(Path::new(OsStr::from_bytes(value))))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Compté après la parenthèse fermante : le nom du processus peut contenir espaces et parenthèses.
@@ -434,14 +546,51 @@ pub mod proc {
 pub mod registry {
     use std::collections::BTreeSet;
     use std::io;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
 
-    use super::GameProbe;
+    use super::{GameProbe, exe_names, tasklist_names};
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// La liste des processus sert quelques secondes : un aperçu de 50 jeux ne lance pas 50 fois `tasklist`.
     #[derive(Debug, Default)]
-    pub struct SteamRegistryProbe;
+    pub struct SteamRegistryProbe {
+        processes: Option<(Instant, BTreeSet<String>)>,
+    }
+
+    impl SteamRegistryProbe {
+        fn processes(&mut self) -> io::Result<&BTreeSet<String>> {
+            let recent = self
+                .processes
+                .take()
+                .filter(|(at, _)| at.elapsed() <= Duration::from_secs(5));
+            let listed = match recent {
+                Some(listed) => listed,
+                None => (Instant::now(), tasklist()?),
+            };
+            Ok(&self.processes.insert(listed).1)
+        }
+    }
+
+    fn tasklist() -> io::Result<BTreeSet<String>> {
+        let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let output = Command::new(windows.join("System32").join("tasklist.exe"))
+            .args(["/fo", "csv", "/nh"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("liste des processus indisponible"));
+        }
+        Ok(tasklist_names(&String::from_utf8_lossy(&output.stdout)))
+    }
 
     impl GameProbe for SteamRegistryProbe {
         fn running(&mut self) -> io::Result<BTreeSet<u32>> {
@@ -457,7 +606,61 @@ pub mod registry {
                 BTreeSet::from([running])
             })
         }
+
+        fn running_from(&mut self, dirs: &[PathBuf], _: &[PathBuf]) -> io::Result<bool> {
+            if dirs.is_empty() {
+                return Ok(false);
+            }
+            let names = exe_names(dirs);
+            if names.is_empty() {
+                return Err(io::Error::other("aucun programme trouvé dans le dossier du jeu"));
+            }
+            Ok(!self.processes()?.is_disjoint(&names))
+        }
+
+        fn sees_processes(&self) -> bool {
+            true
+        }
     }
+}
+
+/// Présents dans le dossier de presque chaque jeu Unity ou Unreal : ils trahiraient n'importe quel autre jeu ouvert.
+#[cfg(any(windows, test))]
+const SHARED_HELPERS: &[&str] = &["unitycrashhandler", "crashreportclient", "unins0"];
+
+/// Le nom suffit : aucune poignée n'est ouverte sur le processus du jeu (anti-triche).
+#[cfg(any(windows, test))]
+fn exe_names(dirs: &[PathBuf]) -> BTreeSet<String> {
+    const MAX_DEPTH: usize = 6;
+    const MAX_ENTRIES: usize = 50_000;
+    let mut names = BTreeSet::new();
+    let mut seen = 0;
+    let mut pending: Vec<(PathBuf, usize)> = dirs.iter().map(|d| (d.clone(), 0)).collect();
+    while let Some((dir, depth)) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return names;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if kind.is_dir() && depth < MAX_DEPTH {
+                pending.push((entry.path(), depth + 1));
+            } else if kind.is_file() && name.ends_with(".exe") && !SHARED_HELPERS.iter().any(|h| name.starts_with(h)) {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
+#[cfg(any(windows, test))]
+fn tasklist_names(csv: &str) -> BTreeSet<String> {
+    csv.lines()
+        .filter_map(|line| Some(line.strip_prefix('"')?.split_once('"')?.0.to_lowercase()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -587,6 +790,167 @@ mod tests {
         );
         assert_eq!(appid_from_environ(&env(&["PATH=/usr/bin", "SteamAppId=abc"])), None);
         assert_eq!(appid_from_environ(b""), None);
+    }
+
+    fn hints_game(source: GameSource, install: Option<PathBuf>, prefix: Option<PathBuf>) -> DetectedGame {
+        DetectedGame {
+            key: "nonsteam:jeu".parse().unwrap(),
+            name: "Jeu".into(),
+            source,
+            installed: true,
+            steam_cloud: false,
+            steam_appid: None,
+            steam_root: PathBuf::new(),
+            install_dir: install,
+            proton_prefix: prefix,
+            manifest_titles: Vec::new(),
+            registry_ignored: false,
+            confidence: crate::detect::Confidence::Manifest,
+            files: Vec::new(),
+            save_locations: Vec::new(),
+            truncated: false,
+            key_collision: false,
+            suggested_key: None,
+            aliases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_real_game_folder_tells_the_game_is_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home/deck");
+        let host = Host::Linux(crate::detect::LinuxDirs::under_home(&home, "deck"));
+        let hints = |game: &DetectedGame| ProcessHints::of(game, &host);
+        let install = home.join("Games/Heroic/Jeu");
+        let prefix = home.join("Games/Heroic/Prefixes/Jeu");
+        let heroic = hints_game(GameSource::HeroicEpic, Some(install.clone()), Some(prefix.clone()));
+        assert_eq!(
+            hints(&heroic),
+            ProcessHints {
+                dirs: vec![install],
+                prefixes: vec![prefix],
+            }
+        );
+        assert!(!launched_by_steam(&heroic));
+        let root = home.ancestors().last().unwrap().to_path_buf();
+        for (source, dir) in [
+            (GameSource::Manual, home.join("Jeux/Saves")),
+            (GameSource::NonSteam, tmp.path().join("opt/heroic")),
+            (GameSource::Lutris, home.clone()),
+            (GameSource::Lutris, home.parent().unwrap().to_path_buf()),
+            (GameSource::Lutris, root),
+            (GameSource::Lutris, PathBuf::from("/usr/games")),
+            (GameSource::Lutris, PathBuf::from("Jeux/relatif")),
+        ] {
+            assert!(
+                hints(&hints_game(source, Some(dir.clone()), None)).is_empty(),
+                "{source:?} {dir:?}"
+            );
+        }
+        let mut shortcut = hints_game(GameSource::NonSteam, Some(PathBuf::from("/usr/bin")), None);
+        assert!(!launched_by_steam(&shortcut));
+        shortcut.steam_appid = Some(3_000_000_001);
+        assert!(launched_by_steam(&shortcut));
+    }
+
+    #[test]
+    fn windows_programs_are_recognised_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("Jeu");
+        for file in [
+            "Jeu.exe",
+            "Binaries/Win64/Jeu-Win64-Shipping.EXE",
+            "readme.txt",
+            "a/b/c/d/e/f/g/loin.exe",
+            "UnityCrashHandler64.exe",
+            "unins000.exe",
+        ] {
+            let path = game.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"MZ").unwrap();
+        }
+        assert_eq!(
+            exe_names(std::slice::from_ref(&game)),
+            BTreeSet::from(["jeu.exe".to_owned(), "jeu-win64-shipping.exe".to_owned()])
+        );
+        let csv = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\"Jeu-Win64-Shipping.exe\",\"4242\",\"Console\",\"1\",\"1 024 K\"\r\n\r\n";
+        let running = tasklist_names(csv);
+        assert!(running.contains("jeu-win64-shipping.exe"));
+        assert!(running.contains("system idle process"));
+        assert_eq!(running.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_game_started_outside_steam_is_seen() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let proc_root = root.path().join("proc");
+        let install = root.path().join("Jeux/Jeu");
+        let prefix = root.path().join("Prefixes/Jeu");
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("pfx")).unwrap();
+        let process = |pid: u32, exe: &std::path::Path, cwd: &std::path::Path, environ: &[u8]| {
+            let dir = proc_root.join(pid.to_string());
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            symlink(exe, dir.join("exe")).unwrap();
+            symlink(cwd, dir.join("cwd")).unwrap();
+            std::fs::write(dir.join("environ"), environ).unwrap();
+        };
+        let dirs = std::slice::from_ref(&install);
+        let prefixes = std::slice::from_ref(&prefix);
+        process(
+            10,
+            std::path::Path::new("/usr/bin/bash"),
+            root.path(),
+            b"HOME=/home/deck",
+        );
+        assert!(!proc::running_from(&proc_root, dirs, prefixes).unwrap());
+        assert!(!proc::running_from(&proc_root, &[], &[]).unwrap());
+
+        process(11, &install.join("bin/jeu (deleted)"), root.path(), b"");
+        assert!(proc::running_from(&proc_root, dirs, &[]).unwrap(), "programme du jeu");
+        process(11, std::path::Path::new("/usr/bin/java"), &install.join("bin"), b"");
+        assert!(
+            proc::running_from(&proc_root, dirs, &[]).unwrap(),
+            "lancé depuis son dossier"
+        );
+        assert!(!proc::running_from(&proc_root, &[], prefixes).unwrap());
+
+        let wine = |value: &std::path::Path| format!("WINEPREFIX={}/\0HOME=/home/deck", value.display()).into_bytes();
+        process(
+            11,
+            std::path::Path::new("/usr/bin/wine64-preloader"),
+            root.path(),
+            &wine(&prefix.join("pfx")),
+        );
+        assert!(proc::running_from(&proc_root, &[], prefixes).unwrap(), "Proton");
+        process(
+            11,
+            std::path::Path::new("/usr/bin/wine64-preloader"),
+            root.path(),
+            &wine(&prefix),
+        );
+        assert!(proc::running_from(&proc_root, &[], prefixes).unwrap(), "Wine ou umu");
+        process(
+            11,
+            std::path::Path::new("/usr/bin/wine64-preloader"),
+            root.path(),
+            &wine(&root.path().join("Prefixes/Autre")),
+        );
+        assert!(!proc::running_from(&proc_root, dirs, prefixes).unwrap());
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&install)
+            .spawn()
+            .unwrap();
+        let seen = proc::running_from(std::path::Path::new("/proc"), dirs, &[]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(seen.unwrap(), "vrai /proc");
     }
 
     #[cfg(target_os = "linux")]

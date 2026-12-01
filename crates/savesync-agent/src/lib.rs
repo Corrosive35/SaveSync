@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod custom;
 pub mod detect;
 pub mod engine;
 pub mod launch;
+pub mod registry;
 pub mod restore;
 pub mod retry;
 pub mod state;

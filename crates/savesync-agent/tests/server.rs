@@ -69,6 +69,7 @@ impl Device {
             truncated: false,
             key_collision: false,
             suggested_key: None,
+            aliases: Vec::new(),
         }
     }
 

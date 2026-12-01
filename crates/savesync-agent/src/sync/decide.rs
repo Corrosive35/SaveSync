@@ -36,6 +36,8 @@ pub enum Hold {
     Queued,
     Busy,
     TooManyFiles,
+    /// Rien ne dit s'il est ouvert : une version mise en place pendant la partie serait recouverte.
+    Unwatched,
 }
 
 impl Hold {
@@ -51,6 +53,7 @@ pub struct Guards {
     pub review: bool,
     pub running: bool,
     pub queued: bool,
+    pub unwatched: bool,
 }
 
 pub fn local_side(local: &[Entry], base: Option<&[Entry]>) -> LocalSide {
@@ -101,6 +104,8 @@ pub fn hold(decision: Decision, guards: Guards) -> Option<Hold> {
         Some(Hold::Queued)
     } else if guards.running {
         Some(Hold::Running)
+    } else if guards.unwatched {
+        Some(Hold::Unwatched)
     } else {
         None
     }

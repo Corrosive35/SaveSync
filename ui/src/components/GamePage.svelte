@@ -5,6 +5,7 @@
   import { groupByDay, plural, relativeTime, size, timeOfDay, versionDate } from '../lib/format';
   import { t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
+  import Confirm from './Confirm.svelte';
   import Header from './Header.svelte';
   import Icon from './Icon.svelte';
   import RestorePreview from './RestorePreview.svelte';
@@ -21,6 +22,7 @@
   let loadingMore = $state(false);
   let previewing = $state<VersionView | null>(null);
   let editing = $state<VersionView | null>(null);
+  let removing = $state(false);
   let now = $state(Date.now());
 
   const groups = $derived(groupByDay(versions, (v) => v.createdAtMs, now));
@@ -109,6 +111,17 @@
     if (version) document.querySelector<HTMLElement>(`[data-options="${version.seq}"]`)?.focus();
   }
 
+  async function remove() {
+    removing = false;
+    try {
+      const done = await api.removeGame(key);
+      showToast({ message: done.message });
+      onBack();
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+  }
+
   /** Une version « conflit » est la partie qui a pris la place de l'actuelle : c'est la précédente qui a été gardée. */
   function tags(version: VersionView): string[] {
     const list: string[] = [];
@@ -189,7 +202,7 @@
       {#if detail.manualWaiting}
         {@const waiting = detail.manualWaiting}
         <div class="notice warn stack">
-          <p>{t.manualWaiting(waiting.deviceName)}</p>
+          <p>{t.manualWaiting(waiting.deviceName, detail.manualUnwatched)}</p>
           <div class="actions">
             <button onclick={() => (previewing = waiting)}>{t.checkVersion}</button>
           </div>
@@ -306,7 +319,17 @@
               <p class="muted small">{t.moreLocations(detail.moreLocations)}</p>
             {/if}
           </div>
+          {#if detail.steamCloudLocations}
+            <p class="muted small">{t.steamCloudLocations}</p>
+          {/if}
+          <p class="muted small">{t.launcher} : {detail.launcher}</p>
           <p class="muted small">{t.gameId} : <span class="mono">{detail.key}</span></p>
+          {#if detail.otherKeys.length > 0}
+            <p class="muted small">{t.otherKeys} : <span class="mono">{detail.otherKeys.join(', ')}</span></p>
+          {/if}
+          {#if detail.addedByHand}
+            <button onclick={() => (removing = true)}>{t.removeGame}</button>
+          {/if}
         </div>
       </details>
     {/if}
@@ -315,6 +338,16 @@
 
 {#if editing}
   <VersionOptions gameKey={key} version={editing} onClose={closeOptions} />
+{/if}
+
+{#if removing && detail}
+  <Confirm
+    title={t.removeTitle(detail.name)}
+    body={t.removeBody}
+    confirmLabel={t.remove}
+    onConfirm={remove}
+    onCancel={() => (removing = false)}
+  />
 {/if}
 
 <style>

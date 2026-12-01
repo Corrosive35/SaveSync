@@ -1,0 +1,62 @@
+# Écrit à la main : jamais d'extrait du vrai manifeste (données PCGamingWiki, CC BY-NC-SA 3.0).
+---
+Épique Aventure:
+  files:
+    <winLocalAppData>/EpiqueAventure/Saved/SaveGames:
+      tags:
+        - save
+      when:
+        - os: windows
+    <base>/Profiles/*.sav:
+      tags:
+        - save
+  installDir:
+    EpiqueAventure: {}
+Chevalier Creux:
+  files:
+    <winLocalAppDataLow>/Team Cherry/Chevalier:
+      tags:
+        - save
+      when:
+        - os: windows
+    <xdgConfig>/unity3d/Team Cherry/Chevalier:
+      tags:
+        - save
+      when:
+        - os: linux
+  gog:
+    id: 1234
+Ори:
+  files:
+    <winAppData>/Ori/<osUserName>/save.dat:
+      tags:
+        - save
+  id:
+    lutris: ori-lutris
+Amazonie:
+  files:
+    <winDocuments>/My Games/Amazonie:
+      tags:
+        - save
+      when:
+        - os: windows
+          store: prime
+    <winDocuments>/My Games/Amazonie Steam:
+      tags:
+        - save
+      when:
+        - store: steam
+Dossier Partagé:
+  files:
+    <base>/save.dat:
+      tags:
+        - save
+  installDir:
+    Commun: {}
+Autre Dossier Partagé:
+  files:
+    <base>/other.dat:
+      tags:
+        - save
+  installDir:
+    Commun: {}

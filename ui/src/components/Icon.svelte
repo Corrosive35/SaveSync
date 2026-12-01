@@ -15,7 +15,8 @@
     | 'search'
     | 'pin'
     | 'more'
-    | 'device';
+    | 'device'
+    | 'plus';
 
   let { name, size = 20 }: { name: Name; size?: number } = $props();
 </script>
@@ -83,5 +84,7 @@
   {:else if name === 'device'}
     <rect x="3" y="5" width="18" height="12" rx="2" />
     <path d="M8 20h8" />
+  {:else if name === 'plus'}
+    <path d="M12 5v14M5 12h14" />
   {/if}
 </svg>

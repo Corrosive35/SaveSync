@@ -5,6 +5,7 @@ use savesync_agent::detect::MANIFEST_ATTRIBUTION;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::agent::Agent;
@@ -108,6 +109,37 @@ pub async fn restore_all(agent: Agents<'_>, keys: Option<Vec<String>>) -> Res<Ba
 #[tauri::command]
 pub async fn list_games(agent: Agents<'_>) -> Res<DashboardView> {
     Ok(agent.dashboard().await)
+}
+
+/// `None` si la fenêtre est fermée sans choix.
+#[tauri::command]
+pub async fn pick_folder(agent: Agents<'_>, app: AppHandle, window: tauri::WebviewWindow) -> Res<Option<String>> {
+    let (sender, chosen) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title(crate::text::PICK_FOLDER)
+        .set_directory(agent.home())
+        .set_parent(&window)
+        .pick_folder(move |folder| {
+            let _ = sender.send(folder);
+        });
+    let folder = chosen.await.ok().flatten();
+    Ok(folder.and_then(|f| f.into_path().ok()).map(|p| p.display().to_string()))
+}
+
+#[tauri::command]
+pub async fn add_game(agent: Agents<'_>, name: String, folder: String) -> Res<ActionDone> {
+    agent.add_game(&name, &folder).await
+}
+
+#[tauri::command]
+pub async fn associate_game(agent: Agents<'_>, key: String, folder: String) -> Res<ActionDone> {
+    agent.associate_game(&key, &folder).await
+}
+
+#[tauri::command]
+pub async fn remove_game(agent: Agents<'_>, key: String) -> Res<ActionDone> {
+    agent.remove_game(&key).await
 }
 
 #[tauri::command]

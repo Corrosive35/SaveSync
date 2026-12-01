@@ -10,6 +10,7 @@ import {
   plural,
   relativeTime,
   size,
+  suggestedName,
   timeOfDay,
   versionDate,
 } from './format';
@@ -110,5 +111,16 @@ describe('date et heure', () => {
     expect(dayAndTime(at(29, 13, 43), now)).toBe("Aujourd'hui à 13:43");
     expect(dayAndTime(at(28, 21, 40), now)).toBe('Hier à 21:40');
     expect(dayAndTime(at(26, 9, 5), now)).toBe('Jeudi 26 novembre à 09:05');
+  });
+});
+
+describe('nom proposé pour un jeu ajouté à la main', () => {
+  it('prend le dossier du jeu plutôt que « Saves »', () => {
+    expect(suggestedName('/home/deck/Games/Petit Jeu/Saves')).toBe('Petit Jeu');
+    expect(suggestedName('C:\\Users\\Ana\\Documents\\Ведьмак\\saved games\\profiles')).toBe('Ведьмак');
+    expect(suggestedName('/jeux/Celeste/')).toBe('Celeste');
+    expect(suggestedName('/home/ana/Jeux/Mon jeu/Sauvegardes')).toBe('Mon jeu');
+    expect(suggestedName('D:\\Saves')).toBe('Saves');
+    expect(suggestedName('')).toBe('');
   });
 });

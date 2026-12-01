@@ -116,8 +116,29 @@
         </ul>
       </section>
     {/if}
+    {#if preview.ignored.length > 0}
+      <section class="notice stack ignored">
+        <p><strong>{t.ignoredTitle}</strong></p>
+        <p class="small">{t.ignoredHelp}</p>
+        <ul>
+          {#each preview.ignored as item (item)}
+            <li class="mono">{item}</li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
     <section class="card stack">
       <p class="counts">{fileCounts(preview.added, preview.replaced)}</p>
+      {#if preview.registry.length > 0}
+        <div class="stack registry">
+          <p>{t.registryRestored}</p>
+          <ul>
+            {#each preview.registry as key (key)}
+              <li class="mono">{key}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
       <ul class="promises">
         {#if preview.currentKept}
           <li><Icon name="check" size={18} />{t.currentKept}</li>
@@ -182,6 +203,17 @@
   .unusual li {
     display: flex;
     flex-direction: column;
+  }
+
+  .ignored ul,
+  .registry ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow-wrap: anywhere;
   }
 
   .promises,

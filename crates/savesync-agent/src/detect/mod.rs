@@ -5,21 +5,27 @@ use std::time::SystemTime;
 use savesync_core::snapshot::MAX_ENTRIES;
 use savesync_core::{GameKey, LogicalPath, RootToken};
 
+pub mod custom;
 pub mod heuristic;
 pub mod host;
+pub mod launchers;
 pub mod manifest;
 pub mod manifest_cache;
 pub mod paths;
 pub mod steam;
+mod steam_cloud;
 pub mod vdf;
 
+mod case;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod glob;
 #[cfg(test)]
 mod tests;
 
+pub use custom::CustomGame;
 pub use host::{Host, HostError, LinuxDirs, WindowsDirs};
+pub use launchers::LauncherRoots;
 pub use manifest::{ATTRIBUTION as MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestError, ManifestGame};
 pub use manifest_cache::{Fetched, ManifestCache, ManifestFetcher, UpdateOutcome};
 pub use paths::{EnvKind, Environment, MappingError};
@@ -37,6 +43,10 @@ pub struct ScanOptions<'a> {
     pub include_config: bool,
     pub key_overrides: BTreeMap<u32, GameKey>,
     pub max_files_per_game: usize,
+    /// `None` : emplacements habituels de Heroic, Lutris, Epic Games Launcher et GOG Galaxy.
+    pub launchers: Option<LauncherRoots>,
+    pub custom_games: Vec<CustomGame>,
+    pub registry: Option<crate::registry::RegistryAccess>,
 }
 
 impl<'a> ScanOptions<'a> {
@@ -48,6 +58,9 @@ impl<'a> ScanOptions<'a> {
             include_config: false,
             key_overrides: BTreeMap::new(),
             max_files_per_game: DEFAULT_MAX_FILES_PER_GAME,
+            launchers: None,
+            custom_games: Vec::new(),
+            registry: None,
         }
     }
 
@@ -67,6 +80,14 @@ pub enum GameSource {
     Steam,
     NonSteam,
     ProtonPrefix,
+    HeroicEpic,
+    HeroicGog,
+    HeroicAmazon,
+    HeroicSideload,
+    EpicLauncher,
+    GogGalaxy,
+    Lutris,
+    Manual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -76,6 +97,8 @@ pub enum Confidence {
     SteamRemote,
     Heuristic,
     Unknown,
+    Manual,
+    SteamCloud,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +189,8 @@ pub struct DetectedGame {
     pub truncated: bool,
     pub key_collision: bool,
     pub suggested_key: Option<GameKey>,
+    /// Autres clés du même jeu sur cet appareil (raccourci Steam vers Heroic…), enregistrées comme alias.
+    pub aliases: Vec<GameKey>,
 }
 
 impl DetectedGame {
@@ -239,6 +264,10 @@ pub enum ScanWarning {
     InvalidAppId {
         appid: u32,
     },
+    LauncherFile {
+        path: PathBuf,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -299,6 +328,7 @@ pub fn install_fingerprint(host: &Host, steam_roots: Option<&[PathBuf]>) -> u64 
             }
         }
     }
+    launchers::fingerprint(&LauncherRoots::from_host(host), &mut hasher);
     hasher.finish()
 }
 
@@ -324,6 +354,9 @@ pub fn scan(options: &ScanOptions<'_>) -> ScanReport {
             error: e.error,
         }));
     report.steam_installs = installs;
+    launchers::scan(options, &mut report);
+    custom::scan(options, &mut report);
+    launchers::merge_duplicates(&mut report);
     dedupe_and_flag_collisions(&mut report);
     report
         .games
@@ -331,6 +364,7 @@ pub fn scan(options: &ScanOptions<'_>) -> ScanReport {
     report
 }
 
+#[derive(Clone)]
 struct GameContext<'a> {
     install: &'a SteamInstall,
     key: GameKey,
@@ -362,6 +396,11 @@ fn scan_install(
     } else {
         BTreeMap::new()
     };
+    let cloud = steam_cloud::CloudRules::load(
+        install,
+        apps.iter().map(|a| a.appid).chain(prefixes.keys().copied()),
+        errors,
+    );
     let mut seen: BTreeSet<u32> = tools;
 
     for app in apps {
@@ -398,7 +437,9 @@ fn scan_install(
             steam_cloud: install.uses_cloud(app.appid),
             steam_remote: true,
         };
-        report.games.push(build_game(ctx, options, &mut report.warnings));
+        report
+            .games
+            .push(steam_cloud::build(ctx, &cloud, options, &mut report.warnings));
     }
 
     for shortcut in shortcuts {
@@ -477,7 +518,9 @@ fn scan_install(
             steam_cloud: install.uses_cloud(appid),
             steam_remote: true,
         };
-        report.games.push(build_game(ctx, options, &mut report.warnings));
+        report
+            .games
+            .push(steam_cloud::build(ctx, &cloud, options, &mut report.warnings));
     }
 }
 
@@ -504,7 +547,7 @@ fn game_environments(
         Host::Windows(dirs) => envs.push(Environment::windows_native(dirs)),
         Host::Linux(dirs) => {
             if let Some(prefix) = prefix {
-                envs.push(Environment::proton(prefix));
+                envs.push(Environment::wine_prefix(prefix, &dirs.user_name));
             }
             let dirs = match sandbox_home {
                 Some(home) => dirs.sandboxed(home),
@@ -610,6 +653,15 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
             set.add(collector, env, Confidence::Manifest, &ctx.key, warnings);
         }
     }
+    let registry_keys = crate::registry::manifest_keys(&ctx.candidates, ctx.store, options.include_config);
+    if let Some(access) = &options.registry {
+        let found = crate::registry::collect(access, &options.host, &ctx.key, &envs, &registry_keys.keys, warnings);
+        applicable_rules += found.locations.len();
+        save_locations.extend(found.locations);
+        for file in found.files {
+            set.files.entry(file.logical.clone()).or_insert(file);
+        }
+    }
 
     let mut heuristic_used = false;
     if applicable_rules == 0
@@ -668,6 +720,7 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
     } else {
         Confidence::Unknown
     };
+    let files = case::keep_one_variant(set.files, &ctx.key, warnings);
     DetectedGame {
         key: ctx.key,
         name: ctx.name,
@@ -679,13 +732,14 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
         install_dir: ctx.base,
         proton_prefix: ctx.prefix,
         manifest_titles: ctx.candidates.iter().map(|g| g.title.clone()).collect(),
-        registry_ignored: ctx.candidates.iter().any(|g| g.has_registry),
+        registry_ignored: registry_keys.refused || (options.registry.is_none() && !registry_keys.keys.is_empty()),
         confidence,
-        files: set.files.into_values().collect(),
+        files,
         save_locations,
         truncated: set.truncated,
         key_collision: false,
         suggested_key: None,
+        aliases: Vec::new(),
     }
 }
 

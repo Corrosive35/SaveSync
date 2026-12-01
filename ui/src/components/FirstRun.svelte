@@ -87,7 +87,7 @@
       case 'up_to_date':
         return 'Déjà à jour';
       case 'not_installed':
-        return 'Pas encore installé sur cet appareil';
+        return game.detail ?? 'Pas encore installé sur cet appareil';
       case 'steam_cloud':
         return 'Remis en place par Steam Cloud';
       default:
@@ -100,7 +100,10 @@
     if (view.notInstalled > 0) {
       parts.push(`${view.notInstalled} pas encore installé${view.notInstalled > 1 ? 's' : ''}`);
     }
-    const others = view.total - view.restorable - view.notInstalled;
+    if (view.toAssociate > 0) {
+      parts.push(`${view.toAssociate} ajouté${view.toAssociate > 1 ? 's' : ''} à la main, dossier à choisir`);
+    }
+    const others = view.total - view.restorable - view.notInstalled - view.toAssociate;
     if (others > 0) parts.push(`${others} autre${others > 1 ? 's' : ''}`);
     return parts.join(', ');
   }
@@ -169,6 +172,7 @@
       <div class="card stack">
         <p><strong>{t.nothingToRestore}</strong></p>
         <p class="muted">{t.nothingToRestoreHelp}</p>
+        {#if view.toAssociate > 0}<p class="muted">{t.associateLater}</p>{/if}
       </div>
       <button class="primary wide" data-autofocus disabled={finishing} onclick={finish}>{t.continue}</button>
     {/if}

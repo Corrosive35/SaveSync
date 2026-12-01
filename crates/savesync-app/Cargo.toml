@@ -24,6 +24,7 @@ tauri-plugin-autostart.workspace = true
 tauri-plugin-single-instance.workspace = true
 tauri-plugin-notification.workspace = true
 tauri-plugin-opener.workspace = true
+tauri-plugin-dialog.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

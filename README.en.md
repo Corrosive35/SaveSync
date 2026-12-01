@@ -12,8 +12,9 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 > Steam Deck yet. The `savesync` command (see [The savesync command](#the-savesync-command))
 > does the same from a terminal.
 >
-> The main branch prepares V1: **automatic retrieval between devices** (PC ↔ Steam Deck), described below. It is not
-> in v0.1.0 and has not been tried on a real Deck yet.
+> The main branch prepares V1: **automatic retrieval between devices** (PC ↔ Steam Deck), **other launchers**
+> (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) and **adding a game by hand**, described below. They are not in
+> v0.1.0 and have not been tried on a real Windows PC or a real Deck yet.
 
 ## The app
 
@@ -25,11 +26,17 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   **new device** assistant offers to **restore everything** (or to pick games); a different save on the device is
   always kept before being replaced.
 - **Dashboard**: the status in one line ("Everything is backed up · Tower server · 3 min ago", server unreachable,
-  game to review) and the list of games. Games without saves found are folded away.
+  game to review) and the list of games. Games without saves found are folded away. **Add a game** is for a game
+  SaveSync does not find on its own: choose the folder where it keeps its saves and give it a name; everything in that
+  folder is backed up. On your other devices, the game shows up with **Choose the folder**: once its folder is
+  chosen, its latest version is restored there (your files are copied first), and it is then backed up like the
+  others. Its later versions are not retrieved without you: SaveSync cannot tell whether that game is open, so its
+  page shows the version that is waiting.
 - **Game page**: its versions day by day (device, current, kept during a conflict, before restore), **Back up now**,
   **Restore** with a preview of added and replaced files, then **Undo**. Each version can get a **label** ("before
   the final boss") and be **pinned**: a pinned version is never deleted automatically. The "Advanced" section opens
-  the save folder and lists file locations.
+  the save folder, lists file locations and shows which launcher found the game. A game added by hand can be removed
+  from the device there: neither its files nor its versions on the server are deleted.
 - **Automatic retrieval**: when another device has backed up more recent progress, SaveSync puts it in place on
   this one, with the game closed, if you have not played here in the meantime ("Récupéré depuis Steam Deck · il y a
   2 min"). The server is asked every 2 min (an empty answer most of the time), at startup and as soon as it is back.
@@ -38,7 +45,8 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   Only saves, in the game's known save folders, are put in place without you: a version containing a program, a
   shortcut or a file elsewhere waits for you to check it in the restore preview. Replaced files are always copied
   first (30 days, **Undo** button). Games followed by Steam Cloud are never retrieved this way: Steam takes care of
-  them.
+  them. A game started outside Steam (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) is seen as open when a program
+  from its install folder is running, or, on Linux, when Wine is using its prefix.
 - **Two different playthroughs**: if you played on two devices without the second one receiving the first one's
   progress (offline, for instance), both playthroughs are kept on the server, no file is replaced and the game shows
   "⚠ À vérifier". Tapping the badge opens the comparison: device, time, size and file count of each playthrough, and
@@ -83,12 +91,37 @@ Download the installer of the latest version from the
 - **Windows games run with Proton** (Steam Deck, Linux): their saves are found in the game's prefix, without Windows
   files, caches or logs.
 - **Steam Cloud**: games it already tracks are flagged, so SaveSync never restores over it.
+- **Heroic Games Launcher** on Linux (Flatpak included) and Windows: installed Epic Games, GOG and Amazon Games games,
+  and games added in Heroic. On Linux, the saves of a Windows game run with Wine or Proton are looked for in its own
+  prefix.
+- **Lutris** on Linux (Flatpak included): installed Windows (Wine, Proton) and Linux games, with each game's prefix.
+  Games run by an emulator are not supported yet.
+- **Epic Games Launcher** and **GOG Galaxy** on Windows.
+- **Games added by hand**, with the save folder chosen on each device.
+- **Windows registry**: for games that keep their progress there (`HKEY_CURRENT_USER\Software\…` keys listed in the
+  manifest), on Windows as well as in the `user.reg` file of a game run with Proton. Each key is backed up as a
+  readable `.reg` file that the Windows Registry Editor can import, and restores from Windows to Proton and the other
+  way around. Only the keys known for that game are written, never keys that start programs or configure Windows;
+  the restore preview lists them ("Registre Windows : HKEY_CURRENT_USER\Software\…"), and the previous state can be
+  brought back with **Annuler** (with Proton, a full copy of `user.reg` is kept for 30 days). With Proton, writing
+  waits until the game and Wine have stopped. The registry is only backed up if your server supports it; otherwise
+  files are sent on their own, as before. Update SaveSync on all your devices: an older version refuses to restore a
+  version that contains registry keys.
 
-Save locations come from the community Ludusavi manifest (see [Data](#save-location-data)). For a Proton game missing
-from the manifest, SaveSync keeps the game's Windows profile and marks the result "to confirm".
+A GOG or Epic game keeps the same identifier on all your devices, whatever the launcher; an Amazon, Lutris or
+Heroic-added game is identified by its name, like a non-Steam game. A game seen twice on a device (for example a Steam
+shortcut to a Heroic game) shows up once, and both its identifiers point to the same game on the server.
+
+Save locations come from the community Ludusavi manifest (see [Data](#save-location-data)), matched by Steam, GOG or
+Lutris identifier, by install folder, then by name. For a Steam game missing from the manifest, SaveSync reads the
+game's Steam Cloud locations from the information Steam keeps on the device (`appcache/appinfo.vdf`), without
+contacting Steam. Failing that, for a Proton game, it keeps the game's Windows profile and marks the result "to
+confirm".
 
 Each file gets a **portable path** (for example `<winDocuments>/My Games/Game/save.sav`): a save backed up on Windows
-can be restored on a Steam Deck, and the other way around.
+can be restored on a Steam Deck, and the other way around. In a game run with Proton, existing folders are reused
+whatever their case (`My Games` or `my games`), as Wine does: never a duplicate. If two variants of the same file
+already exist, only the most recently modified one is backed up.
 
 ## Trying the detection
 
@@ -179,6 +212,8 @@ cargo run -p savesync-cli -- find
 | `savesync restore <game> [--version n]` | Restores the game's latest version, or the given one (number shown by `savesync versions`). A preview lists the files added and replaced, then asks for confirmation |
 | `savesync restore --all` | New device: restores the latest version of every game installed here. Games not installed yet, or never launched on this device, wait: run the command again once they are installed |
 | `savesync undo <game>` | Undoes the game's last restore: its previous files are put back. An undo can itself be undone |
+| `savesync add <folder> [--name name]` | Adds a game by hand: everything in the folder is backed up. Without a name, the game folder's is used ("Petit Jeu" for `…/Petit Jeu/Saves`). If a game with the same name was added by hand on another device, this folder is linked to it and its latest version is restored there; `savesync status` lists such games |
+| `savesync remove <game>` | Removes a game added by hand from this device: neither its files nor its versions on the server are deleted |
 | `savesync unlink` | Unlinks this device from the server: it forgets the server's address and its access. Nothing is deleted on the server |
 
 `restore` accepts `--dry-run` (preview only, nothing is written), `--yes` (no question) and `--steam-cloud`: a game

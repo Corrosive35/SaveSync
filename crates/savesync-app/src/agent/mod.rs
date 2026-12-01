@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 
 use savesync_agent::client::manifest::HttpManifestFetcher;
 use savesync_agent::client::{ClientError, DiscoveredServer, Probe, ServerClient};
+use savesync_agent::custom;
 use savesync_agent::detect::{
     DetectedGame, Host, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, install_fingerprint, scan,
 };
 use savesync_agent::engine::watch::{self, GameProbe, SyncSetup, Watch, WatchConfig, WatchEvent};
 use savesync_agent::engine::{BackupOutcome, Engine, FlushReport, SentVersion};
+use savesync_agent::registry;
 use savesync_agent::restore::{Blocker, NewDeviceOverview, RestoreError, RestorePlan};
 use savesync_agent::state::{LocalState, ServerLink, TokenStore};
-use savesync_agent::sync::{CheckReport, SyncOutcome};
+use savesync_agent::sync::{CheckReport, Hold, SyncOutcome};
 use savesync_core::api::GameSummary;
 use savesync_core::pairing::DeviceToken;
 use savesync_core::{GameKey, SnapshotId, SnapshotReason, UnixMillis};
@@ -26,6 +28,7 @@ use crate::status::{self, Facts, StatusView};
 use crate::text;
 use crate::view::{PairingResult, ProgressView, untracked_reason};
 
+mod added;
 mod games;
 mod setup;
 #[cfg(test)]
@@ -80,7 +83,7 @@ struct Inner {
     stopped: BTreeMap<u32, Instant>,
     restoring: Option<String>,
     errors: BTreeMap<GameKey, String>,
-    manual_waiting: BTreeMap<GameKey, SnapshotId>,
+    manual_waiting: BTreeMap<GameKey, (SnapshotId, bool)>,
     notified_offline: BTreeSet<GameKey>,
     notified_error: BTreeSet<GameKey>,
     plans: HashMap<u64, RestorePlan>,
@@ -145,6 +148,10 @@ impl Agent {
 
     pub fn state(&self) -> &LocalState {
         &self.state
+    }
+
+    pub fn home(&self) -> &Path {
+        self.host.home()
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -300,7 +307,8 @@ impl Agent {
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age < MANIFEST_MAX_AGE);
+                .is_some_and(|age| age < MANIFEST_MAX_AGE)
+                && cache.is_current();
             if download && !fresh {
                 let updated = HttpManifestFetcher::new(handle)
                     .and_then(|fetcher| cache.update(&fetcher, MANIFEST_URL).map_err(|e| e.to_string()));
@@ -339,6 +347,8 @@ impl Agent {
         let manifest = self.manifest.read().unwrap_or_else(PoisonError::into_inner).clone();
         let mut options = ScanOptions::new(self.host.clone());
         options.manifest = manifest.as_deref();
+        options.custom_games = custom::list(&self.state).unwrap_or_default();
+        options.registry = registry::scan_access(&self.state);
         if let Some(root) = self.steam_override() {
             options.steam_roots = Some(vec![root]);
         }
@@ -360,9 +370,13 @@ impl Agent {
         let manifest = self.manifest.read().unwrap_or_else(PoisonError::into_inner).clone();
         let host = self.host.clone();
         let root = self.steam_override();
+        let custom_games = custom::list(&self.state).unwrap_or_default();
+        let access = registry::scan_access(&self.state);
         let report = tokio::task::spawn_blocking(move || {
             let mut options = ScanOptions::new(host);
             options.manifest = manifest.as_deref();
+            options.custom_games = custom_games;
+            options.registry = access;
             if let Some(root) = root {
                 options.steam_roots = Some(vec![root]);
             }
@@ -418,6 +432,8 @@ impl Agent {
         let Ok(engine) = self.engine() else {
             return;
         };
+        // Un serveur mis à jour accepte le registre : il est lu dès le scan suivant.
+        let _ = registry::refresh_server_support(engine.client(), &self.state).await;
         let result = engine.client().games().await;
         match result {
             Ok(list) => {
@@ -670,7 +686,8 @@ impl Agent {
         }
     }
 
-    pub(crate) fn manual_waiting(&self, game: &GameKey) -> Option<SnapshotId> {
+    /// Le booléen : rien ne dit ici si le jeu est ouvert.
+    pub(crate) fn manual_waiting(&self, game: &GameKey) -> Option<(SnapshotId, bool)> {
         self.lock().manual_waiting.get(game).copied()
     }
 
@@ -705,7 +722,9 @@ impl Agent {
             {
                 let mut inner = self.lock();
                 inner.retrieving.remove(key);
-                let manual = matches!(result, Ok(SyncOutcome::Blocked(blockers))
+                let unwatched = matches!(result, Ok(SyncOutcome::Held(Hold::Unwatched)));
+                let manual = unwatched
+                    || matches!(result, Ok(SyncOutcome::Blocked(blockers))
                     if blockers.iter().any(|b| matches!(b, Blocker::UnusualFiles(_) | Blocker::UnknownLocations)));
                 let head = inner
                     .server
@@ -714,7 +733,7 @@ impl Agent {
                     .and_then(|g| g.head.as_ref())
                     .map(|h| h.id);
                 match head.filter(|_| manual) {
-                    Some(head) => inner.manual_waiting.insert(key.clone(), head),
+                    Some(head) => inner.manual_waiting.insert(key.clone(), (head, unwatched)),
                     None => inner.manual_waiting.remove(key),
                 };
             }

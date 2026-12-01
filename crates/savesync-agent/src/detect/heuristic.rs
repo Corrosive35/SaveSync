@@ -92,6 +92,12 @@ pub fn save_folder_labels<'a>(paths: impl IntoIterator<Item = &'a LogicalPath>, 
         if found.len() >= limit {
             break;
         }
+        if *path.root() == RootToken::WinRegistry {
+            if !found.iter().any(|f| f == crate::registry::LABEL) {
+                found.push(crate::registry::LABEL.to_owned());
+            }
+            continue;
+        }
         let parts: Vec<&str> = path.components().collect();
         let dirs = &parts[..parts.len().saturating_sub(1)];
         let low = *path.root() == RootToken::WinLocalAppDataLow;
@@ -203,5 +209,10 @@ mod tests {
             ["Team Cherry/Hollow Knight", "Hades", "Larian", "Éditeur/Jeu", "Celeste"]
         );
         assert_eq!(save_folder_labels(&paths, 2).len(), 2);
+        let registry = [
+            LogicalPath::parse("<winRegistry>/HKEY_CURRENT_USER/Software/Studio/Jeu.reg").unwrap(),
+            LogicalPath::parse("<winRegistry>/HKEY_CURRENT_USER/Software/Studio/Autre.reg").unwrap(),
+        ];
+        assert_eq!(save_folder_labels(&registry, 10), ["Registre Windows"]);
     }
 }

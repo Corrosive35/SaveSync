@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use savesync_core::api::SnapshotSummary;
 use savesync_core::logical_path::case_collisions;
+use savesync_core::registry::RegistryKeyPath;
 use savesync_core::snapshot::Entry;
 use savesync_core::{LogicalPath, RootToken, Sha256, UnixMillis};
 
@@ -14,6 +15,7 @@ use super::{
 };
 use crate::detect::{DetectedGame, EnvKind, Environment, Host};
 use crate::engine::prepare::{is_racy, same_content};
+use crate::registry::{self, Link, RegistryAccess, Target};
 use crate::state::LocalState;
 
 pub(crate) const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
@@ -28,6 +30,7 @@ pub(crate) struct PlanInput {
     pub known_head: Option<Vec<Entry>>,
     pub running: Result<bool, String>,
     pub options: RestoreOptions,
+    pub registry: RegistryAccess,
 }
 
 pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan, RestoreError> {
@@ -41,6 +44,7 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         known_head,
         running,
         options,
+        registry: access,
     } = input;
     let mut blockers = Vec::new();
     match running {
@@ -60,7 +64,7 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
 
     let envs = game.environments(&host);
     if envs.iter().any(|env| env.kind() == EnvKind::WindowsNative) {
-        for entry in &entries {
+        for entry in entries.iter().filter(|e| is_file_path(&e.path)) {
             if let Some(issue) = entry.path.windows_issues().into_iter().next() {
                 blockers.push(Blocker::WindowsName {
                     path: entry.path.clone(),
@@ -68,30 +72,80 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
                 });
             }
         }
-        for collision in case_collisions(entries.iter().map(|e| &e.path)) {
+        for collision in case_collisions(entries.iter().map(|e| &e.path).filter(|p| is_file_path(p))) {
             blockers.push(Blocker::CaseCollision(collision));
         }
+    }
+
+    // Les copies miroir reflètent le registre d'à présent : copie de sécurité et vérifications portent sur lui.
+    let mut keys: Vec<registry::Resolved> = Vec::new();
+    for path in entries
+        .iter()
+        .map(|e| &e.path)
+        .chain(game.files.iter().map(|f| &f.logical))
+    {
+        if let Some(found) = registry::resolve(&host, &game.key, &envs, path)
+            && is_known(&game, &found.mirror)
+            && !keys.iter().any(|k| k.mirror == found.mirror)
+        {
+            keys.push(found);
+        }
+    }
+    if let Err((path, error)) = registry::refresh(&access, &keys) {
+        blockers.push(Blocker::Unreadable { path, error });
     }
 
     let mut hashes = Hashes::new(state);
     let mut targets: BTreeMap<String, LogicalPath> = BTreeMap::new();
     let mut prefix_missing = false;
     let mut planned = Vec::with_capacity(entries.len());
+    let mut ignored = Vec::new();
+    let mut links = Vec::new();
     for entry in &entries {
-        let Some((env, target)) = resolve(&envs, &entry.path) else {
-            if matches!(host, Host::Linux(_)) && is_windows_token(entry.path.root()) {
-                prefix_missing = true;
-            } else {
-                blockers.push(Blocker::Unresolvable(entry.path.clone()));
-            }
-            planned.push(PlannedFile::unresolved(entry.clone()));
-            continue;
+        let mut link = None;
+        let place = match entry.path.root() {
+            RootToken::Other(_) => Place::Ignored,
+            RootToken::WinRegistry if RegistryKeyPath::from_logical(&entry.path).is_err() => Place::Ignored,
+            RootToken::WinRegistry => match registry::resolve(&host, &game.key, &envs, &entry.path) {
+                Some(found) if is_known(&game, &found.mirror) => {
+                    link = Some(Link {
+                        mirror: found.mirror.clone(),
+                        logical: entry.path.clone(),
+                        target: found.target,
+                    });
+                    Place::Found(Located {
+                        target: found.mirror,
+                        jail: None,
+                        case_insensitive: true,
+                    })
+                }
+                Some(_) => Place::Ignored,
+                None => Place::Missing,
+            },
+            _ => locate(&envs, &entry.path).map_or(Place::Missing, Place::Found),
         };
-        let jail = env
-            .jail()
-            .filter(|jail| target.starts_with(jail))
-            .map(Path::to_path_buf);
-        let key = if env.kind().case_insensitive() {
+        let Located {
+            target,
+            jail,
+            case_insensitive,
+        } = match place {
+            Place::Found(located) => located,
+            Place::Ignored => {
+                ignored.push(entry.path.clone());
+                planned.push(PlannedFile::ignored(entry.clone()));
+                continue;
+            }
+            Place::Missing => {
+                if matches!(host, Host::Linux(_)) && is_windows_token(entry.path.root()) {
+                    prefix_missing = true;
+                } else {
+                    blockers.push(Blocker::Unresolvable(entry.path.clone()));
+                }
+                planned.push(PlannedFile::unresolved(entry.clone()));
+                continue;
+            }
+        };
+        let key = if case_insensitive {
             target.to_string_lossy().to_lowercase()
         } else {
             target.to_string_lossy().into_owned()
@@ -118,10 +172,22 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
             }
             Err(blocker) => blockers.push(blocker),
         }
+        if file.action != FileAction::Same {
+            links.extend(link);
+        }
         planned.push(file);
     }
     if prefix_missing {
         blockers.push(Blocker::PrefixMissing);
+    }
+    let mut wine: Vec<&Target> = links
+        .iter()
+        .map(|l| &l.target)
+        .filter(|t| matches!(t, Target::Wine { .. }))
+        .collect();
+    wine.dedup();
+    if wine.into_iter().any(registry::in_use) && !blockers.contains(&Blocker::GameRunning) {
+        blockers.push(Blocker::GameRunning);
     }
 
     let version_paths: BTreeSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
@@ -149,8 +215,12 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         }
     }
     if options.retrieval || options.prune {
-        for entry in base.iter().filter(|e| !version_paths.contains(e.path.as_str())) {
-            let Some((env, target)) = resolve(&envs, &entry.path) else {
+        // Une clé de registre absente de la version n'est jamais supprimée : un appareil plus ancien ne l'efface pas.
+        for entry in base
+            .iter()
+            .filter(|e| !version_paths.contains(e.path.as_str()) && is_file_path(&e.path))
+        {
+            let Some(Located { target, jail, .. }) = locate(&envs, &entry.path) else {
                 continue;
             };
             // Même fichier sous une autre casse (Windows, exFAT) : la version vient de le remplacer.
@@ -163,10 +233,6 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
             }) {
                 continue;
             }
-            let jail = env
-                .jail()
-                .filter(|jail| target.starts_with(jail))
-                .map(Path::to_path_buf);
             match files::inspect_target(&target, jail.as_deref()) {
                 Ok(TargetState::Absent) => {}
                 Ok(existing @ TargetState::File { .. }) => {
@@ -196,8 +262,8 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
     if options.retrieval || options.guarded {
         if game.save_locations.is_empty() {
             blockers.push(Blocker::UnknownLocations);
-        } else if !unusual.is_empty() {
-            blockers.push(Blocker::UnusualFiles(unusual.len()));
+        } else if !unusual.is_empty() || !ignored.is_empty() {
+            blockers.push(Blocker::UnusualFiles(unusual.len() + ignored.len()));
         }
     }
 
@@ -209,6 +275,7 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         files: planned,
         removals,
         unusual,
+        ignored,
         kept,
         local_saves,
         blockers,
@@ -216,7 +283,19 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         detected: game,
         head_entries,
         entries,
+        registry: links,
     })
+}
+
+/// Clé du manifeste de ce jeu ici, même à la main : pas un fichier d'un dossier de saves qui contiendrait le cache.
+fn is_known(game: &DetectedGame, mirror: &Path) -> bool {
+    game.save_locations
+        .iter()
+        .any(|l| l.pattern.is_empty() && l.root == mirror)
+}
+
+fn is_file_path(path: &LogicalPath) -> bool {
+    !matches!(path.root(), RootToken::WinRegistry | RootToken::Other(_))
 }
 
 /// Sans dossiers connus (jeu trouvé par déduction), seuls les programmes sont signalés : tout le reste serait suspect.
@@ -254,10 +333,29 @@ fn executable_bit(_: &Path) -> bool {
     false
 }
 
-fn resolve<'e>(envs: &'e [Environment], path: &LogicalPath) -> Option<(&'e Environment, PathBuf)> {
+enum Place {
+    Found(Located),
+    Missing,
+    Ignored,
+}
+
+struct Located {
+    target: PathBuf,
+    jail: Option<PathBuf>,
+    case_insensitive: bool,
+}
+
+fn locate(envs: &[Environment], path: &LogicalPath) -> Option<Located> {
     envs.iter().find_map(|env| {
         let target = env.resolve(path)?;
-        target.is_absolute().then_some((env, target))
+        target.is_absolute().then(|| Located {
+            jail: env
+                .jail()
+                .filter(|jail| target.starts_with(jail))
+                .map(Path::to_path_buf),
+            case_insensitive: env.kind().case_insensitive(),
+            target,
+        })
     })
 }
 
@@ -271,6 +369,7 @@ fn is_windows_token(token: &RootToken) -> bool {
             | RootToken::WinPublic
             | RootToken::WinProgramData
             | RootToken::WinDir
+            | RootToken::WinRegistry
     )
 }
 

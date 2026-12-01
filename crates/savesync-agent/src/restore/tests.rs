@@ -68,6 +68,7 @@ impl Fixture {
             known_head: None,
             running,
             options,
+            registry: RegistryAccess::system(),
         };
         plan::build(&self.state, input).unwrap()
     }
@@ -130,6 +131,7 @@ fn game(files: &[(&str, &Path)]) -> DetectedGame {
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        aliases: Vec::new(),
     }
 }
 
@@ -212,6 +214,7 @@ fn local_saves_already_on_the_server_are_not_sent_again() {
         known_head: None,
         running: Ok(false),
         options: RestoreOptions::default(),
+        registry: RegistryAccess::system(),
     };
     let plan = plan::build(&fx.state, input).unwrap();
     assert_eq!(plan.local_saves, LocalSaves::OnServer);
@@ -293,13 +296,11 @@ fn what_blocks_a_restore() {
             other => panic!("{other:?}"),
         })
         .collect();
+    assert_eq!(unresolved, ["<xdgData>/Celeste/0.sav", "<base>/Saves/1.sav"]);
     assert_eq!(
-        unresolved,
-        [
-            "<xdgData>/Celeste/0.sav",
-            "<base>/Saves/1.sav",
-            "<steamCloudRoot>/2.sav"
-        ]
+        plan.ignored,
+        [LogicalPath::parse("<steamCloudRoot>/2.sav").unwrap()],
+        "jeton d'une version plus récente : montré, jamais écrit, sans bloquer le reste"
     );
     assert!(plan.files.iter().all(|f| f.target.is_none()));
     assert!(!plan.is_waiting());
@@ -559,7 +560,7 @@ fn undo_restores_the_safety_copy_and_can_itself_be_undone() {
     let key: GameKey = "steam:504230".parse().unwrap();
     let (dir, record) = safety::latest(&fx.state, &key).unwrap();
     assert!(record.finished);
-    let report = apply::undo(&fx.state, &dir, record, &apply::no_hook).unwrap();
+    let report = apply::undo(&fx.state, &dir, record, &apply::no_hook, &RegistryAccess::system()).unwrap();
     assert_eq!((report.restored_files, report.removed_files), (1, 1));
     assert_eq!(fs::read(&existing).unwrap(), b"partie d'avant");
     assert_eq!(mtime(&existing), before);
@@ -569,7 +570,7 @@ fn undo_restores_the_safety_copy_and_can_itself_be_undone() {
 
     let (dir, record) = safety::latest(&fx.state, &key).unwrap();
     assert_eq!(record.cause, SafetyCause::Undo);
-    let redo = apply::undo(&fx.state, &dir, record, &apply::no_hook).unwrap();
+    let redo = apply::undo(&fx.state, &dir, record, &apply::no_hook, &RegistryAccess::system()).unwrap();
     assert_eq!((redo.restored_files, redo.removed_files), (2, 0));
     assert_eq!(fs::read(&existing).unwrap(), b"partie restauree");
     assert_eq!(fs::read(&new).unwrap(), b"slot 1");
@@ -586,7 +587,7 @@ fn a_damaged_safety_copy_is_never_put_back() {
     fs::write(&stored, b"abime").unwrap();
     let key: GameKey = "steam:504230".parse().unwrap();
     let (dir, record) = safety::latest(&fx.state, &key).unwrap();
-    let error = apply::undo(&fx.state, &dir, record, &apply::no_hook).unwrap_err();
+    let error = apply::undo(&fx.state, &dir, record, &apply::no_hook, &RegistryAccess::system()).unwrap_err();
     assert!(matches!(error, RestoreError::SafetyCopyDamaged(_)), "{error:?}");
     assert_eq!(fs::read(&existing).unwrap(), b"partie restauree");
 }
@@ -688,6 +689,7 @@ fn a_save_renamed_by_case_only_is_replaced_and_never_removed_afterwards() {
             retrieval: true,
             ..RestoreOptions::default()
         },
+        registry: RegistryAccess::system(),
     };
     let plan = plan::build(&fx.state, input).unwrap();
     assert!(plan.is_ready(), "{:?}", plan.blockers);
@@ -743,6 +745,7 @@ fn unattended_writes_stay_in_save_folders_and_never_bring_programs() {
         known_head: None,
         running: Ok(false),
         options,
+        registry: RegistryAccess::system(),
     };
     let unattended = RestoreOptions {
         retrieval: true,

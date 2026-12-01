@@ -108,6 +108,48 @@ impl Environment {
         }
     }
 
+    /// Proton si `pfx/` est un vrai dossier, sinon Wine (`steamuser` quand Proton l'a créé hors de Steam).
+    pub fn wine_prefix(prefix: &Path, linux_user: &str) -> Self {
+        let drive_c = prefix.join("drive_c");
+        if is_real_dir(&prefix.join("pfx")) || !is_real_dir(&drive_c) {
+            return Self::proton(prefix);
+        }
+        let users = drive_c.join("users");
+        let others = || {
+            let mut found: Vec<String> = std::fs::read_dir(&users)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .filter(|name| !name.eq_ignore_ascii_case("public"))
+                .collect();
+            (found.len() == 1).then(|| found.remove(0))
+        };
+        let user = ["steamuser", linux_user]
+            .into_iter()
+            .find(|name| !name.is_empty() && is_real_dir(&users.join(name)))
+            .map(str::to_owned)
+            .or_else(others)
+            .unwrap_or_else(|| linux_user.to_owned());
+        Self {
+            kind: EnvKind::Proton,
+            roots: prefix_roots(&drive_c, &user),
+            jail: Some(prefix.to_path_buf()),
+            os_user_name: user,
+        }
+    }
+
+    /// Dossier choisi à la main : tout y est rangé sous `<base>`, même s'il contient un dossier connu.
+    pub fn only_base(kind: EnvKind, dir: &Path) -> Self {
+        Self {
+            kind,
+            roots: vec![(RootToken::Base, vec![dir.to_path_buf()])],
+            jail: None,
+            os_user_name: String::new(),
+        }
+    }
+
     pub fn with_root(mut self, token: RootToken, dir: PathBuf) -> Self {
         self.roots.retain(|(t, _)| *t != token);
         self.roots.push((token, vec![dir]));
@@ -166,6 +208,13 @@ impl Environment {
     }
 
     pub fn resolve(&self, path: &LogicalPath) -> Option<PathBuf> {
+        if let Some(jail) = self.jail.as_deref().filter(|_| self.kind.case_insensitive()) {
+            return Some(super::case::resolve_in(
+                jail,
+                self.root_dir(path.root())?,
+                path.components(),
+            ));
+        }
         let mut out = self.root_dir(path.root())?.to_path_buf();
         for component in path.components() {
             out.push(component);
@@ -198,6 +247,35 @@ impl Environment {
         let (token, rel, _) = best.ok_or_else(|| MappingError::Outside(file.to_path_buf()))?;
         LogicalPath::from_components(token.clone(), rel).map_err(MappingError::Path)
     }
+}
+
+fn prefix_roots(drive_c: &Path, user: &str) -> Vec<(RootToken, Vec<PathBuf>)> {
+    let home = drive_c.join("users").join(user);
+    vec![
+        (RootToken::Home, vec![home.clone()]),
+        (
+            RootToken::WinAppData,
+            vec![home.join("AppData").join("Roaming"), home.join("Application Data")],
+        ),
+        (
+            RootToken::WinLocalAppData,
+            vec![
+                home.join("AppData").join("Local"),
+                home.join("Local Settings").join("Application Data"),
+            ],
+        ),
+        (
+            RootToken::WinLocalAppDataLow,
+            vec![home.join("AppData").join("LocalLow")],
+        ),
+        (
+            RootToken::WinDocuments,
+            vec![home.join("Documents"), home.join("My Documents")],
+        ),
+        (RootToken::WinPublic, vec![drive_c.join("users").join("Public")]),
+        (RootToken::WinProgramData, vec![drive_c.join("ProgramData")]),
+        (RootToken::WinDir, vec![drive_c.join("windows")]),
+    ]
 }
 
 fn strip_prefix<'a>(file: &'a Path, dir: &Path, case_insensitive: bool) -> Option<Vec<&'a std::ffi::OsStr>> {

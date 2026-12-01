@@ -14,13 +14,15 @@ use thiserror::Error;
 use crate::client::{ClientError, ServerClient};
 use crate::detect::{DetectedGame, Host};
 use crate::engine::prepare::copy_and_hash;
-use crate::engine::watch::GameProbe;
+use crate::engine::watch::{GameProbe, ProcessHints, launched_by_steam};
 use crate::engine::{BackupOutcome, Engine, EngineError, SkipReason};
+use crate::registry::{Link, RegistryAccess};
 use crate::state::{BRIEF_LOCK_WAIT, GameLock, KnownHead, LocalState, StateError};
 
 mod apply;
 mod files;
 pub(crate) mod plan;
+mod registry_writes;
 pub(crate) mod safety;
 #[cfg(test)]
 mod tests;
@@ -116,6 +118,14 @@ impl PlannedFile {
             action: FileAction::Add,
             existing: None,
             jail: None,
+        }
+    }
+
+    /// Sans cible ni changement : ni écrit, ni compté.
+    fn ignored(entry: Entry) -> Self {
+        Self {
+            action: FileAction::Same,
+            ..Self::unresolved(entry)
         }
     }
 }
@@ -215,6 +225,8 @@ pub struct RestorePlan {
     pub files: Vec<PlannedFile>,
     pub removals: Vec<PlannedRemoval>,
     pub unusual: Vec<UnusualFile>,
+    /// Jamais écrits ici : clé de registre inconnue de ce jeu sur cet appareil, ou emplacement d'un format plus récent.
+    pub ignored: Vec<LogicalPath>,
     /// Jamais retirées par une restauration : rien ne se perd.
     pub kept: Vec<PathBuf>,
     pub local_saves: LocalSaves,
@@ -223,6 +235,7 @@ pub struct RestorePlan {
     detected: DetectedGame,
     head_entries: Option<Vec<Entry>>,
     entries: Vec<Entry>,
+    registry: Vec<Link>,
 }
 
 impl RestorePlan {
@@ -455,6 +468,7 @@ pub struct Restorer<'a> {
     probe: Mutex<Box<dyn GameProbe>>,
     retention: Duration,
     lock_wait: Duration,
+    registry: RegistryAccess,
 }
 
 impl<'a> Restorer<'a> {
@@ -465,7 +479,13 @@ impl<'a> Restorer<'a> {
             probe: Mutex::new(probe),
             retention: SAFETY_RETENTION,
             lock_wait: LOCK_WAIT,
+            registry: RegistryAccess::system(),
         }
+    }
+
+    pub fn with_registry(mut self, registry: RegistryAccess) -> Self {
+        self.registry = registry;
+        self
     }
 
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
@@ -481,15 +501,28 @@ impl<'a> Restorer<'a> {
         self.engine.client()
     }
 
-    fn is_running(&self, appid: Option<u32>) -> Result<bool, String> {
-        let Some(appid) = appid else {
-            return Ok(false);
-        };
+    fn is_running(&self, game: &DetectedGame) -> Result<bool, String> {
         let mut probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(appid) = game.steam_appid
+            && probe.running().map_err(|e| e.to_string())?.contains(&appid)
+        {
+            return Ok(true);
+        }
+        if launched_by_steam(game) {
+            return Ok(false);
+        }
+        let hints = ProcessHints::of(game, &self.host);
         probe
-            .running()
-            .map(|running| running.contains(&appid))
+            .running_from(&hints.dirs, &hints.prefixes)
             .map_err(|e| e.to_string())
+    }
+
+    /// Faux quand rien ne dira si le jeu est ouvert : aucune écriture ne doit alors se faire sans l'utilisateur.
+    pub fn watches(&self, game: &DetectedGame) -> bool {
+        launched_by_steam(game) || {
+            let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+            probe.sees_processes() && !ProcessHints::of(game, &self.host).is_empty()
+        }
     }
 
     pub(crate) async fn lock(&self, game: &GameKey) -> Result<GameLock, RestoreError> {
@@ -565,7 +598,7 @@ impl<'a> Restorer<'a> {
         head_entries: Option<Vec<Entry>>,
         options: RestoreOptions,
     ) -> Result<RestorePlan, RestoreError> {
-        let running = self.is_running(game.steam_appid);
+        let running = self.is_running(&game);
         let state = Arc::clone(self.state());
         let known_head = state.head(&game.key)?.map(|h| h.entries);
         let input = plan::PlanInput {
@@ -578,6 +611,7 @@ impl<'a> Restorer<'a> {
             known_head,
             running,
             options,
+            registry: self.registry.clone(),
         };
         blocking(move || plan::build(&state, input)).await
     }
@@ -730,9 +764,10 @@ impl<'a> Restorer<'a> {
             },
         };
         let state = Arc::clone(self.state());
-        let (plan, blobs) = (plan.clone(), blobs.to_path_buf());
+        let (plan, blobs, access) = (plan.clone(), blobs.to_path_buf(), self.registry.clone());
         blocking(move || {
             let mut pending = safety::create(&state, header, &touched)?;
+            pending.record.registry = plan.registry.clone();
             let mut staged = Staged {
                 removes: plan
                     .removals
@@ -746,24 +781,18 @@ impl<'a> Restorer<'a> {
             };
             let ready = stage_writes(&plan, &blobs, &mut staged).and_then(|()| {
                 pending.record.created_dirs = staged.created_dirs.clone();
-                pending.write()
+                pending.write()?;
+                registry_writes::changes(&plan.registry, &staged, &pending)
             });
-            if let Err(error) = ready {
-                staged.discard();
-                pending.discard();
-                return Err(error);
-            }
-            match apply::commit(&staged, &pending, &apply::no_hook) {
-                Ok(()) => {
-                    let _ = pending.finish();
-                    Ok(pending.info())
-                }
-                Err(error @ RestoreError::RolledBack(_)) => {
+            let keys = match ready {
+                Ok(keys) => keys,
+                Err(error) => {
+                    staged.discard();
                     pending.discard();
-                    Err(error)
+                    return Err(error);
                 }
-                Err(error) => Err(error),
-            }
+            };
+            commit_with_registry(&access, &keys, &staged, pending, &apply::no_hook)
         })
         .await
     }
@@ -802,9 +831,13 @@ impl<'a> Restorer<'a> {
         undo_with(
             self.state(),
             game,
-            |appid| self.is_running(appid),
+            |appid| {
+                let mut probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+                steam_running(probe.as_mut(), appid)
+            },
             self.lock_wait,
             self.retention,
+            &self.registry,
         )
         .await
     }
@@ -880,14 +913,26 @@ pub async fn undo_last_restore(
     game: &GameKey,
     probe: &mut dyn GameProbe,
 ) -> Result<UndoReport, RestoreError> {
-    let running = |appid: Option<u32>| match appid {
+    let running = |appid: Option<u32>| steam_running(probe, appid);
+    undo_with(
+        state,
+        game,
+        running,
+        LOCK_WAIT,
+        SAFETY_RETENTION,
+        &RegistryAccess::system(),
+    )
+    .await
+}
+
+fn steam_running(probe: &mut dyn GameProbe, appid: Option<u32>) -> Result<bool, String> {
+    match appid {
         Some(appid) => probe
             .running()
             .map(|running| running.contains(&appid))
             .map_err(|e| e.to_string()),
         None => Ok(false),
-    };
-    undo_with(state, game, running, LOCK_WAIT, SAFETY_RETENTION).await
+    }
 }
 
 async fn undo_with(
@@ -896,6 +941,7 @@ async fn undo_with(
     running: impl FnOnce(Option<u32>) -> Result<bool, String>,
     lock_wait: Duration,
     retention: Duration,
+    registry: &RegistryAccess,
 ) -> Result<UndoReport, RestoreError> {
     let _lock = lock_game(state, game, lock_wait).await?;
     let (shared, key) = (Arc::clone(state), game.clone());
@@ -907,10 +953,45 @@ async fn undo_with(
         Ok(true) => return Err(RestoreError::Blocked(vec![Blocker::GameRunning])),
         Err(error) => return Err(RestoreError::Blocked(vec![Blocker::RunningUnknown(error)])),
     }
-    let shared = Arc::clone(state);
-    let report = blocking(move || apply::undo(&shared, &dir, record, &apply::no_hook)).await?;
+    let (shared, access) = (Arc::clone(state), registry.clone());
+    let report = blocking(move || apply::undo(&shared, &dir, record, &apply::no_hook, &access)).await?;
     purge(state, retention).await;
     Ok(report)
+}
+
+/// Le registre est écrit d'abord : s'il refuse, aucun fichier n'a bougé ; si les fichiers échouent, il est remis.
+fn commit_with_registry(
+    access: &RegistryAccess,
+    keys: &[registry_writes::Change],
+    staged: &Staged,
+    mut pending: safety::Pending,
+    hook: apply::Hook<'_>,
+) -> Result<SafetyCopy, RestoreError> {
+    if let Err(error) = registry_writes::apply(access, keys, &pending.dir) {
+        staged.discard();
+        if !matches!(error, RestoreError::RollbackFailed { .. }) {
+            pending.discard();
+        }
+        return Err(error);
+    }
+    match apply::commit(staged, &pending, hook) {
+        Ok(()) => {
+            let _ = pending.finish();
+            Ok(pending.info())
+        }
+        Err(error) if !registry_writes::revert(access, keys) => Err(RestoreError::RollbackFailed {
+            safety_copy: pending.dir.clone(),
+            cause: Box::new(match error {
+                RestoreError::RolledBack(cause) => *cause,
+                other => other,
+            }),
+        }),
+        Err(error @ RestoreError::RolledBack(_)) => {
+            pending.discard();
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn lock_game(state: &LocalState, game: &GameKey, wait: Duration) -> Result<GameLock, RestoreError> {
@@ -935,7 +1016,7 @@ pub fn safety_copies(state: &LocalState) -> Vec<SafetyCopy> {
 pub(crate) fn local_game<'g>(games: &'g [DetectedGame], summary: &GameSummary) -> Option<&'g DetectedGame> {
     let matching: Vec<&DetectedGame> = games
         .iter()
-        .filter(|g| g.key == summary.key || summary.aliases.contains(&g.key))
+        .filter(|g| g.key == summary.key || summary.aliases.contains(&g.key) || g.aliases.contains(&summary.key))
         .collect();
     matching
         .iter()

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::RestoreError;
 use super::files::{self, TargetState};
 use crate::engine::prepare::copy_and_hash;
+use crate::registry::Link;
 use crate::state::{LocalState, game_dir_name};
 
 pub const RECORD_FILE: &str = "record.json";
@@ -57,6 +58,8 @@ pub(crate) struct Record {
     pub created: Vec<CreatedFile>,
     #[serde(default)]
     pub created_dirs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry: Vec<Link>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +111,7 @@ pub(crate) fn create(state: &LocalState, header: Header, touched: &[Touched]) ->
         saved: Vec::new(),
         created: Vec::new(),
         created_dirs: Vec::new(),
+        registry: Vec::new(),
     };
     let result = fill(&dir, &mut record, touched);
     if let Err(error) = result {

@@ -7,8 +7,9 @@ use savesync_core::Sha256;
 use super::files::{self, TargetState};
 use super::plan::{RACY_WINDOW, hash_with_cache};
 use super::safety::{self, Header, Pending, Record, SafetyCause, SavedFile, Touched};
-use super::{Blocker, RestoreError, UndoReport};
+use super::{Blocker, RestoreError, UndoReport, registry_writes};
 use crate::engine::prepare::{copy_and_hash, is_racy};
+use crate::registry::{RegistryAccess, refresh_links};
 use crate::state::LocalState;
 
 #[derive(Debug)]
@@ -173,7 +174,13 @@ pub(crate) fn remember_hashes(state: &LocalState, files: &[(PathBuf, Sha256, u64
     Ok(())
 }
 
-pub(crate) fn undo(state: &LocalState, dir: &Path, record: Record, hook: Hook<'_>) -> Result<UndoReport, RestoreError> {
+pub(crate) fn undo(
+    state: &LocalState,
+    dir: &Path,
+    record: Record,
+    hook: Hook<'_>,
+    registry: &RegistryAccess,
+) -> Result<UndoReport, RestoreError> {
     for saved in &record.saved {
         let stored = dir.join(&saved.stored);
         match files::hash_file(&stored) {
@@ -182,6 +189,7 @@ pub(crate) fn undo(state: &LocalState, dir: &Path, record: Record, hook: Hook<'_
         }
     }
     let from = safety::info(dir, &record);
+    refresh_links(registry, &record.registry).map_err(|(path, error)| blocked(Blocker::Unreadable { path, error }))?;
     let mut touched = Vec::new();
     for saved in &record.saved {
         let now = files::inspect_target(&saved.path, saved.jail.as_deref()).map_err(blocked)?;
@@ -228,27 +236,22 @@ pub(crate) fn undo(state: &LocalState, dir: &Path, record: Record, hook: Hook<'_
         cause: SafetyCause::Undo,
     };
     let mut pending = safety::create(state, header, &touched)?;
+    pending.record.registry = record.registry.clone();
     let mut staged = Staged::default();
-    if let Err(error) = stage_from_safety(dir, &record, &touched, &mut staged) {
-        staged.discard();
-        pending.discard();
-        return Err(error);
-    }
-    pending.record.created_dirs = staged.created_dirs.clone();
-    if let Err(error) = pending.write() {
-        staged.discard();
-        pending.discard();
-        return Err(error);
-    }
-    match commit(&staged, &pending, hook) {
-        Ok(()) => {}
-        Err(error @ RestoreError::RolledBack(_)) => {
+    let ready = stage_from_safety(dir, &record, &touched, &mut staged).and_then(|()| {
+        pending.record.created_dirs = staged.created_dirs.clone();
+        pending.write()?;
+        registry_writes::changes(&record.registry, &staged, &pending)
+    });
+    let keys = match ready {
+        Ok(keys) => keys,
+        Err(error) => {
+            staged.discard();
             pending.discard();
             return Err(error);
         }
-        Err(error) => return Err(error),
-    }
-    let _ = pending.finish();
+    };
+    let safety_copy = super::commit_with_registry(registry, &keys, &staged, pending, hook)?;
     files::remove_dirs(&record.created_dirs);
     let written: Vec<(PathBuf, Sha256, u64)> = staged
         .writes
@@ -258,7 +261,7 @@ pub(crate) fn undo(state: &LocalState, dir: &Path, record: Record, hook: Hook<'_
     remember_hashes(state, &written)?;
     report.restored_files = staged.writes.len();
     report.removed_files = staged.removes.len();
-    report.safety_copy = Some(pending.info());
+    report.safety_copy = Some(safety_copy);
     Ok(report)
 }
 

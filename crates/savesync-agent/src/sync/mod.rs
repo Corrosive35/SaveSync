@@ -30,8 +30,15 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
-    Background { running: bool, reinstalled: bool },
-    BeforeLaunch { reinstalled: bool },
+    Background {
+        running: bool,
+        reinstalled: bool,
+    },
+    BeforeLaunch {
+        reinstalled: bool,
+    },
+    /// Geste de l'utilisateur dans l'app (dossier tout juste choisi) : comme `Background`, sans exiger de voir le jeu.
+    Requested,
     Manual,
 }
 
@@ -131,6 +138,11 @@ impl<'a> Syncer<'a> {
         self
     }
 
+    pub fn with_registry(mut self, registry: crate::registry::RegistryAccess) -> Self {
+        self.restorer = self.restorer.with_registry(registry);
+        self
+    }
+
     pub fn restorer(&self) -> &Restorer<'a> {
         &self.restorer
     }
@@ -168,6 +180,7 @@ impl<'a> Syncer<'a> {
             review: server.is_some_and(|s| s.needs_review),
             running: matches!(mode, SyncMode::Background { running: true, .. }),
             queued: !state.queued_for(&game.key)?.is_empty(),
+            unwatched: matches!(mode, SyncMode::Background { .. }) && !self.restorer.watches(game),
         };
         let hold = if game.truncated {
             Some(Hold::TooManyFiles)

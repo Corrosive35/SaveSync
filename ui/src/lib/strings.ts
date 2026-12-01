@@ -59,13 +59,34 @@ export const t = {
     'Les jeux de cet appareil ont déjà leurs sauvegardes. Les autres pourront être restaurés depuis leur fiche une fois installés.',
   restoreSelected: 'Restaurer la sélection',
   waitingForInstall: 'Pas encore installés ici',
+  associateLater:
+    'Les jeux ajoutés à la main sur vos autres appareils attendent que vous choisissiez leur dossier, depuis la liste de vos jeux.',
 
   upToDateGames: 'Vos jeux',
   untracked: (count: number) => `${plural(count, 'jeu non suivi', 'jeux non suivis')}`,
   emptyList: 'Aucun jeu avec des sauvegardes trouvé',
   emptyListHelp:
-    'SaveSync cherche les jeux Steam de cet appareil. Si Steam est installé ailleurs, indiquez son dossier dans les réglages.',
+    'SaveSync cherche les jeux de Steam, Heroic, Lutris, Epic Games Launcher et GOG Galaxy. Si Steam est installé ailleurs, indiquez son dossier dans les réglages ; pour un autre jeu, ajoutez-le à la main.',
   openSettings: 'Ouvrir les réglages',
+  addGame: 'Ajouter un jeu',
+  addGameTitle: 'Ajouter un jeu',
+  addGameHelp:
+    "Pour un jeu que SaveSync ne trouve pas tout seul : choisissez le dossier où il range ses sauvegardes, tout ce qu'il contient sera sauvegardé.",
+  saveFolder: 'Dossier des sauvegardes',
+  chooseFolder: 'Choisir le dossier',
+  changeFolder: 'Changer',
+  noFolderYet: 'Aucun dossier choisi',
+  gameNameField: 'Nom du jeu',
+  gameNameHelp: 'Le même nom sur vos autres appareils retrouve ce jeu.',
+  add: 'Ajouter',
+  toAssociate: 'Ajoutés sur vos autres appareils',
+  associateLine: (device: string | null) =>
+    device ? `Ajouté à la main sur ${device}` : 'Ajouté à la main sur un autre appareil',
+  associateAction: 'Choisir le dossier',
+  associateHelp: (device: string | null) =>
+    `Ce jeu a été ajouté à la main sur ${device ?? 'un autre appareil'}. Choisissez son dossier de sauvegarde sur cet appareil : sa dernière version y sera restaurée, après une copie des fichiers déjà présents.`,
+  associateLong: 'Choisir le dossier de sauvegarde sur cet appareil',
+  associate: 'Utiliser ce dossier',
   relinkAction: 'Relier à nouveau',
   setupAction: 'Terminer la configuration',
 
@@ -109,6 +130,14 @@ export const t = {
   locations: 'Emplacements des fichiers',
   moreLocations: (count: number) => `… et ${plural(count, 'autre fichier', 'autres fichiers')}`,
   gameId: 'Identifiant du jeu',
+  launcher: 'Trouvé par',
+  otherKeys: 'Aussi connu sous',
+  steamCloudLocations: 'Emplacements lus dans les informations Steam Cloud du jeu.',
+  removeGame: 'Retirer ce jeu de cet appareil',
+  removeTitle: (name: string) => `Retirer « ${name} » de cet appareil ?`,
+  removeBody:
+    "Il ne sera plus sauvegardé ici. Rien n'est supprimé : ses fichiers restent sur cet appareil et ses versions sur le serveur.",
+  remove: 'Retirer',
   restored: 'Restauré',
 
   reviewTitle: 'Deux parties différentes',
@@ -146,8 +175,10 @@ export const t = {
     "Restaurez seulement si vous savez d'où vient cette version : un programme ou un fichier hors des dossiers de sauvegarde du jeu peut être dangereux.",
   unusualProgram: 'programme ou raccourci',
   unusualOutside: 'hors des dossiers de sauvegarde du jeu',
-  manualWaiting: (device: string | null) =>
-    `Une version de ${device ?? 'un autre appareil'} n'a pas été mise en place automatiquement : elle contient des fichiers inhabituels pour une sauvegarde, ou les dossiers de ce jeu sont à confirmer.`,
+  manualWaiting: (device: string | null, unwatched: boolean) =>
+    unwatched
+      ? `Une version de ${device ?? 'un autre appareil'} attend : SaveSync ne peut pas savoir si ce jeu est ouvert, elle n'est donc pas mise en place automatiquement. Fermez le jeu, puis restaurez-la.`
+      : `Une version de ${device ?? 'un autre appareil'} n'a pas été mise en place automatiquement : elle contient des fichiers inhabituels pour une sauvegarde, ou les dossiers de ce jeu sont à confirmer.`,
   checkVersion: 'Vérifier cette version',
 
   previewTitle: (when: string) => `Restaurer la version ${when} ?`,
@@ -162,6 +193,10 @@ export const t = {
   undoable: 'Les fichiers remplacés restent récupérables pendant 30 jours : le bouton Annuler les remet en place.',
   kept: (count: number) =>
     `${plural(count, 'fichier', 'fichiers')} de cet appareil, absent${count > 1 ? 's' : ''} de cette version, ${count > 1 ? 'restent' : 'reste'} en place.`,
+  registryRestored: 'Le registre Windows de ce jeu est aussi remis en place :',
+  ignoredTitle: 'Non restauré sur cet appareil',
+  ignoredHelp:
+    "Ces éléments de la version ne font pas partie des emplacements connus de ce jeu ici, ou viennent d'une version plus récente de SaveSync : ils ne sont pas écrits.",
   showFiles: 'Voir les fichiers',
   moreFiles: (count: number) => `… et ${plural(count, 'autre', 'autres')}`,
   added: 'ajouté',

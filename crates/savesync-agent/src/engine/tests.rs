@@ -37,6 +37,7 @@ pub(crate) fn fake_game(key: &str, files: &[(&str, &Path)]) -> DetectedGame {
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        aliases: Vec::new(),
     }
 }
 

@@ -36,6 +36,7 @@ fn game(key: &str, name: &str, files: &[&str]) -> DetectedGame {
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        aliases: Vec::new(),
     }
 }
 
@@ -233,4 +234,50 @@ fn pairing_and_first_run_serialize_for_the_interface() {
         overview_status(&OverviewStatus::Waiting(Blocker::NotInstalled)).0,
         "not_installed"
     );
+}
+
+#[test]
+fn games_added_by_hand_elsewhere_wait_for_a_folder_here() {
+    let custom = "custom:4f0c2a1e-1111-4222-8333-944455556666";
+    let other = "custom:4f0c2a1e-1111-4222-8333-000000000000";
+    let mut mine = game(other, "Mon jeu", &[]);
+    mine.source = GameSource::Manual;
+    let mut merged = game("epic:EpiqueApp", "Épique Aventure", &["/home/deck/epique/s.sav"]);
+    merged.aliases = vec!["nonsteam:epique-aventure".parse().unwrap()];
+    let mut named = summary(custom, Some(snapshot(custom, 1, 1_000, SnapshotReason::Manual)), false);
+    named.name = "Petit Jeu".into();
+    let server = vec![
+        named,
+        summary(custom.replace("6666", "7777").as_str(), None, false),
+        summary(other, Some(snapshot(other, 1, 1_000, SnapshotReason::Manual)), false),
+        summary(
+            "nonsteam:epique-aventure",
+            Some(snapshot("nonsteam:epique-aventure", 4, 4_000, SnapshotReason::Auto)),
+            false,
+        ),
+    ];
+    let view = dashboard(&[mine, merged], &server, &GameFacts::default());
+    assert_eq!(
+        view.to_associate,
+        [AssociateRow {
+            key: custom.into(),
+            name: "Petit Jeu".into(),
+            device_name: Some("PC Salon".into()),
+            last_backup_ms: Some(1_000),
+        }]
+    );
+    let rows: Vec<(&str, RowState, Option<i64>)> = view
+        .games
+        .iter()
+        .map(|r| (r.name.as_str(), r.state, r.last_backup_ms))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Épique Aventure", RowState::Ok, Some(4_000)),
+            ("Mon jeu", RowState::Ok, Some(1_000)),
+        ],
+        "un jeu ajouté à la main sans fichier reste dans la liste"
+    );
+    assert!(view.untracked.is_empty());
 }

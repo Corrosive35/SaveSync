@@ -20,6 +20,8 @@ pub struct Manifest {
     games: Vec<ManifestGame>,
     by_steam: HashMap<u32, Vec<usize>>,
     by_gog: HashMap<u64, Vec<usize>>,
+    by_lutris: HashMap<String, Vec<usize>>,
+    by_install_dir: HashMap<String, Vec<usize>>,
     by_name: HashMap<String, Vec<usize>>,
 }
 
@@ -34,12 +36,16 @@ pub struct ManifestGame {
     pub steam_ids: Vec<u32>,
     #[serde(default)]
     pub gog_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lutris_id: Option<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default)]
     pub steam_cloud: bool,
     #[serde(default)]
     pub has_registry: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry: Vec<FileRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,32 +149,35 @@ impl Manifest {
                 aliases.push((title, target));
                 continue;
             }
-            let files: Vec<FileRule> = entry
-                .files
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(path, file)| {
-                    let file = file.unwrap_or_default();
-                    FileRule {
-                        path,
-                        tags: file.tags.unwrap_or_default(),
-                        when: file
-                            .when
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|c| Constraint {
-                                os: c.os,
-                                store: c.store,
-                            })
-                            .collect(),
-                    }
-                })
-                .collect();
-            let has_registry = entry.registry.is_some_and(|r| !r.is_empty());
+            let rules = |map: Option<indexmap_like::OrderedMap<Option<RawFile>>>| -> Vec<FileRule> {
+                map.unwrap_or_default()
+                    .into_iter()
+                    .map(|(path, file)| {
+                        let file = file.unwrap_or_default();
+                        FileRule {
+                            path,
+                            tags: file.tags.unwrap_or_default(),
+                            when: file
+                                .when
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|c| Constraint {
+                                    os: c.os,
+                                    store: c.store,
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect()
+            };
+            let files = rules(entry.files);
+            let registry = rules(entry.registry);
+            let has_registry = !registry.is_empty();
             if files.is_empty() && !has_registry {
                 continue;
             }
             let ids = entry.id.unwrap_or_default();
+            let lutris_id = ids.lutris.clone().filter(|id| !id.is_empty());
             let steam_ids = entry
                 .steam
                 .and_then(|s| s.id)
@@ -192,9 +201,11 @@ impl Manifest {
                     .unwrap_or_default(),
                 steam_ids,
                 gog_ids,
+                lutris_id,
                 aliases: Vec::new(),
                 steam_cloud: entry.cloud.and_then(|c| c.steam).unwrap_or(false),
                 has_registry,
+                registry,
             });
         }
         let positions: HashMap<String, usize> = games.iter().enumerate().map(|(i, g)| (g.title.clone(), i)).collect();
@@ -213,6 +224,8 @@ impl Manifest {
     fn reindex(&mut self) {
         self.by_steam.clear();
         self.by_gog.clear();
+        self.by_lutris.clear();
+        self.by_install_dir.clear();
         self.by_name.clear();
         for (index, game) in self.games.iter().enumerate() {
             for &id in &game.steam_ids {
@@ -220,6 +233,15 @@ impl Manifest {
             }
             for &id in &game.gog_ids {
                 self.by_gog.entry(id).or_default().push(index);
+            }
+            if let Some(id) = &game.lutris_id {
+                self.by_lutris.entry(id.clone()).or_default().push(index);
+            }
+            for dir in &game.install_dirs {
+                let slots = self.by_install_dir.entry(dir.to_lowercase()).or_default();
+                if !slots.contains(&index) {
+                    slots.push(index);
+                }
             }
             for name in std::iter::once(&game.title).chain(&game.aliases) {
                 let slots = self.by_name.entry(name_key(name)).or_default();
@@ -248,6 +270,17 @@ impl Manifest {
 
     pub fn by_gog_id(&self, id: u64) -> Vec<&ManifestGame> {
         self.lookup(self.by_gog.get(&id))
+    }
+
+    pub fn by_lutris_id(&self, slug: &str) -> Vec<&ManifestGame> {
+        self.lookup(self.by_lutris.get(slug))
+    }
+
+    /// Nom de dossier d'installation (`installDir`), sans tenir compte de la casse.
+    pub fn by_install_dir(&self, folder: &str) -> Vec<&ManifestGame> {
+        let mut found = self.lookup(self.by_install_dir.get(&folder.to_lowercase()));
+        found.truncate(MAX_NAME_CANDIDATES);
+        found
     }
 
     pub fn by_name(&self, name: &str) -> Vec<&ManifestGame> {
@@ -343,7 +376,7 @@ struct RawGame {
     files: Option<indexmap_like::OrderedMap<Option<RawFile>>>,
     #[serde(rename = "installDir")]
     install_dir: Option<yaml_serde::Mapping>,
-    registry: Option<yaml_serde::Mapping>,
+    registry: Option<indexmap_like::OrderedMap<Option<RawFile>>>,
     steam: Option<RawStore>,
     gog: Option<RawStore>,
     id: Option<RawIds>,
@@ -378,6 +411,7 @@ struct RawIds {
     steam_extra: Option<Vec<u64>>,
     #[serde(rename = "gogExtra")]
     gog_extra: Option<Vec<u64>>,
+    lutris: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -465,8 +499,11 @@ pub(crate) mod tests {
         assert_eq!(m.by_gog_id(1_234)[0].title, "Hollow Knight");
         assert_eq!(m.by_name("2048")[0].title, "2048");
         assert!(m.by_name("Sans infos").is_empty());
-        assert!(m.by_name("Unity Prefs")[0].has_registry);
-        assert!(m.by_name("Unity Prefs")[0].files.is_empty());
+        let prefs = m.by_name("Unity Prefs")[0];
+        assert!(prefs.has_registry);
+        assert!(prefs.files.is_empty());
+        assert_eq!(prefs.registry[0].path, "HKEY_CURRENT_USER/Software/Studio/Unity Prefs");
+        assert!(prefs.registry[0].wanted(false));
         assert!(
             m.for_steam_game(1, "Hollow Knight")
                 .iter()

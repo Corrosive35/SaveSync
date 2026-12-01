@@ -12,13 +12,15 @@ use savesync_agent::client::manifest::HttpManifestFetcher;
 use savesync_agent::client::{
     ClientError, DISCOVERY_TIMEOUT, DeviceIdentity, PairingOutcome, Probe, ServerAddress, ServerClient, discover, probe,
 };
+use savesync_agent::custom;
 use savesync_agent::detect::install_fingerprint;
 use savesync_agent::detect::{
-    DetectedGame, Host, MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, scan,
+    DetectedGame, GameSource, Host, MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, scan,
 };
 use savesync_agent::engine::watch::{self, SyncSetup, Watch, WatchConfig, WatchEvent};
 use savesync_agent::engine::{BackupOutcome, Engine, SkipReason};
 use savesync_agent::launch::{self, LaunchRequest, Launcher};
+use savesync_agent::registry::{self, RegistryAccess};
 use savesync_agent::restore::{
     self, Blocker, FileAction, LocalSaves, NewDeviceOverview, OverviewStatus, RestoreError, RestoreOptions,
     RestorePlan, Restorer, SafetyCause, VersionChoice,
@@ -49,6 +51,9 @@ Utilisation :
   savesync restore --all [--dry-run] [--yes]
                                        Nouvel appareil : restaure tous les jeux installés ici
   savesync undo <jeu>                  Annule la dernière restauration d'un jeu
+  savesync add <dossier> [--name nom]  Ajoute un jeu à la main : ses sauvegardes sont prises dans ce dossier.
+                                       Même nom qu'un jeu ajouté sur un autre appareil : ce dossier lui est associé
+  savesync remove <jeu>                Retire un jeu ajouté à la main (rien n'est supprimé, ni ici ni sur le serveur)
   savesync unlink                      Délie cet appareil du serveur (rien n'est supprimé sur le serveur)
 
 Options :
@@ -60,6 +65,7 @@ Options :
 L'adresse peut être un nom (tower, tower.local), une adresse IP (192.168.1.20, 192.168.1.20:7420) ou une URL.";
 
 const MANIFEST_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+const SUPPORT_CHECK_LIMIT: Duration = Duration::from_secs(3);
 
 struct Fail(String);
 
@@ -98,6 +104,13 @@ enum Command {
         flags: RestoreFlags,
     },
     Undo {
+        game: String,
+    },
+    Add {
+        folder: PathBuf,
+        name: Option<String>,
+    },
+    Remove {
         game: String,
     },
     Unlink,
@@ -228,6 +241,13 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         "undo" => Command::Undo {
             game: one(&rest, "jeu")?,
         },
+        "add" => Command::Add {
+            folder: PathBuf::from(one(&rest, "dossier")?),
+            name,
+        },
+        "remove" => Command::Remove {
+            game: one(&rest, "jeu")?,
+        },
         "unlink" if rest.is_empty() => Command::Unlink,
         "find" | "link" | "status" | "backup" | "watch" | "sync" | "run" | "restore" | "unlink" => {
             return Err(format!("{verb} : arguments en trop"));
@@ -281,6 +301,8 @@ async fn main() -> ExitCode {
             Command::Run { .. } => Ok(ExitCode::FAILURE),
             Command::Restore { game, version, flags } => app.restore(game, version, flags).await,
             Command::Undo { game } => app.undo(&game).await,
+            Command::Add { folder, name } => app.add(folder, name).await,
+            Command::Remove { game } => app.remove(&game).await,
             Command::Unlink => app.unlink().await,
         },
         Err(error) => Err(error),
@@ -328,6 +350,17 @@ impl App {
             )
         })?;
         let client = ServerClient::new(link.url.clone(), link.fingerprint)?.with_token(token);
+        Ok((link, client))
+    }
+
+    /// Le serveur peut avoir été mis à jour : sa prise en charge du registre est relue, sans retarder un appareil hors ligne.
+    async fn connected(&self) -> Result<(ServerLink, ServerClient), Fail> {
+        let (link, client) = self.linked()?;
+        let _ = tokio::time::timeout(
+            SUPPORT_CHECK_LIMIT,
+            registry::refresh_server_support(&client, &self.state),
+        )
+        .await;
         Ok((link, client))
     }
 
@@ -528,7 +561,10 @@ impl App {
         );
         for game in &games {
             let mut notes = Vec::new();
-            let on_server = server_games.iter().find(|g| g.key == game.key);
+            if !matches!(game.source, GameSource::Steam | GameSource::ProtonPrefix) {
+                notes.push(game.source.label().to_owned());
+            }
+            let on_server = server_game(&server_games, game);
             if on_server.is_some_and(|g| g.needs_review) {
                 notes.push("⚠ À vérifier".to_owned());
             }
@@ -557,6 +593,14 @@ impl App {
             }
             println!("  {:<36} {}", game.name, notes.join(" · "));
         }
+        let waiting = custom::waiting(&server_games, &games);
+        if !waiting.is_empty() {
+            println!();
+            println!("Ajoutés à la main sur un autre appareil, sans dossier choisi ici :");
+            for game in waiting {
+                println!("  {:<36} savesync add <dossier> --name \"{}\"", game.name, game.name);
+            }
+        }
         if manifest_used {
             println!();
             println!("{MANIFEST_ATTRIBUTION}");
@@ -564,8 +608,61 @@ impl App {
         Ok(ExitCode::SUCCESS)
     }
 
+    async fn add(&self, folder: PathBuf, name: Option<String>) -> CliResult {
+        let folder = if folder.is_absolute() {
+            folder
+        } else {
+            std::env::current_dir()?.join(folder)
+        };
+        let name = name.unwrap_or_else(|| custom::suggested_name(&folder));
+        let server = match self.linked() {
+            Ok((_, client)) => client.games().await.map(|list| list.games).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let (games, _) = self.scan().await?;
+        let added = custom::add(&self.state, &self.host, &name, &folder, &server, &games)?;
+        let game = &added.game;
+        if added.associated {
+            let from = server
+                .iter()
+                .find(|s| s.key == game.key)
+                .and_then(|s| s.head.as_ref()?.device_name.clone());
+            println!(
+                "« {} » existait déjà sur le serveur{} : ce dossier lui est associé.",
+                game.name,
+                from.map(|device| format!(" (ajouté sur {device})")).unwrap_or_default()
+            );
+            return self.sync(Some(game.key.to_string())).await;
+        }
+        println!(
+            "« {} » est ajouté : ses sauvegardes seront prises dans {}.",
+            game.name,
+            game.folder.display()
+        );
+        println!("Pour le sauvegarder maintenant : savesync backup \"{}\"", game.name);
+        Ok(ExitCode::SUCCESS)
+    }
+
+    async fn remove(&self, query: &str) -> CliResult {
+        let (games, _) = self.scan().await?;
+        let game = pick_game(&games, query)?;
+        if game.source != GameSource::Manual {
+            return Err(Fail(format!(
+                "« {} » est trouvé tout seul ({}) : seul un jeu ajouté à la main peut être retiré.",
+                game.name,
+                game.source.label()
+            )));
+        }
+        custom::remove(&self.state, &game.key)?;
+        println!(
+            "« {} » est retiré de cet appareil. Ses fichiers et ses versions sur le serveur sont gardés.",
+            game.name
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+
     async fn backup(&self, query: Option<String>) -> CliResult {
-        let (_, client) = self.linked()?;
+        let (_, client) = self.connected().await?;
         let engine = Engine::new(Arc::clone(&self.state), client);
         let (games, _) = self.scan().await?;
         let selected: Vec<&DetectedGame> = match &query {
@@ -688,14 +785,15 @@ impl App {
     }
 
     async fn watch(&self) -> CliResult {
-        let (link, client) = self.linked()?;
+        let (link, client) = self.connected().await?;
         let engine = Engine::new(Arc::clone(&self.state), client);
         let manifest = Arc::new(self.manifest().await);
         let names: Arc<Mutex<HashMap<u32, String>>> = Arc::default();
         let scan_names = Arc::clone(&names);
-        let (host, steam) = (self.host.clone(), self.steam.clone());
+        let (host, steam, state) = (self.host.clone(), self.steam.clone(), Arc::clone(&self.state));
+        let access = registry::scan_access(&self.state);
         let scan: watch::Scan = Arc::new(move || {
-            let games = scan_with(&host, &steam, manifest.as_ref().as_ref());
+            let games = scan_with(&host, &state, &steam, manifest.as_ref().as_ref(), access.clone());
             let mut names = scan_names.lock().unwrap_or_else(PoisonError::into_inner);
             for game in &games {
                 if let Some(appid) = game.steam_appid {
@@ -785,7 +883,7 @@ impl App {
     }
 
     async fn sync(&self, query: Option<String>) -> CliResult {
-        let (_, client) = self.linked()?;
+        let (_, client) = self.connected().await?;
         let engine = Engine::new(Arc::clone(&self.state), client);
         let server = engine.client().games().await?.games;
         let syncer = Syncer::new(&engine, self.host.clone(), watch::system_probe());
@@ -842,7 +940,8 @@ impl App {
                 .map(|client| client.with_token(token))
                 .map_err(|e| e.to_string())
         });
-        let (host, steam) = (self.host.clone(), self.steam.clone());
+        let (host, steam, state) = (self.host.clone(), self.steam.clone(), Arc::clone(&self.state));
+        let access = registry::scan_access(&self.state);
         let launcher = Launcher {
             host: self.host.clone(),
             state: Arc::clone(&self.state),
@@ -850,7 +949,7 @@ impl App {
             // Lu dans le temps imparti : un gros manifeste ne doit pas retarder le jeu au-delà.
             scan: Arc::new(move || {
                 let manifest = ManifestCache::new(host.cache_dir()).load().ok().flatten();
-                scan_with(&host, &steam, manifest.as_ref())
+                scan_with(&host, &state, &steam, manifest.as_ref(), access.clone())
             }),
             budget: launch::DECISION_LIMIT,
         };
@@ -858,7 +957,7 @@ impl App {
     }
 
     async fn restore(&self, query: Option<String>, version: Option<u64>, flags: RestoreFlags) -> CliResult {
-        let (link, client) = self.linked()?;
+        let (link, client) = self.connected().await?;
         let engine = Engine::new(Arc::clone(&self.state), client);
         let restorer = Restorer::new(&engine, self.host.clone(), watch::system_probe());
         let (games, _) = self.scan().await?;
@@ -1058,7 +1157,8 @@ impl App {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age < MANIFEST_MAX_AGE);
+            .is_some_and(|age| age < MANIFEST_MAX_AGE)
+            && cache.is_current();
         let handle = tokio::runtime::Handle::current();
         let loaded = tokio::task::spawn_blocking(move || {
             if !fresh {
@@ -1085,8 +1185,10 @@ impl App {
     async fn scan(&self) -> Result<(Vec<DetectedGame>, bool), Fail> {
         let manifest = self.manifest().await;
         let used = manifest.is_some();
-        let (host, steam) = (self.host.clone(), self.steam.clone());
-        let games = tokio::task::spawn_blocking(move || scan_with(&host, &steam, manifest.as_ref())).await?;
+        let (host, steam, state) = (self.host.clone(), self.steam.clone(), Arc::clone(&self.state));
+        let access = registry::scan_access(&self.state);
+        let games =
+            tokio::task::spawn_blocking(move || scan_with(&host, &state, &steam, manifest.as_ref(), access)).await?;
         Ok((games, used))
     }
 }
@@ -1177,18 +1279,29 @@ fn print_plan(plan: &RestorePlan, all_files: bool) {
         .files
         .iter()
         .filter(|f| f.action != FileAction::Same)
-        .filter_map(|f| Some((f.action, f.target.as_ref()?)))
+        .filter_map(|f| {
+            let shown = registry::describe(&f.entry.path).unwrap_or(f.target.as_ref()?.display().to_string());
+            Some((f.action, shown))
+        })
         .collect();
     let shown = if all_files { changed.len() } else { 10 };
     for (action, path) in changed.iter().take(shown) {
         let mark = if *action == FileAction::Add { "+" } else { "~" };
-        println!("    {mark} {}", path.display());
+        println!("    {mark} {path}");
     }
     if changed.len() > shown {
         println!(
             "    … et {} (--dry-run les liste tous)",
             text::plural(changed.len() - shown, "autre", "autres")
         );
+    }
+    if !plan.ignored.is_empty() {
+        println!(
+            "  Non restauré sur cet appareil (hors des emplacements connus de ce jeu ici, ou format plus récent) :"
+        );
+        for path in &plan.ignored {
+            println!("    - {}", registry::describe(path).unwrap_or_else(|| path.to_string()));
+        }
     }
     if !plan.kept.is_empty() {
         println!(
@@ -1305,12 +1418,20 @@ fn server_game<'a>(
 ) -> Option<&'a savesync_core::api::GameSummary> {
     server
         .iter()
-        .find(|s| s.key == game.key || s.aliases.contains(&game.key))
+        .find(|s| s.key == game.key || s.aliases.contains(&game.key) || game.aliases.contains(&s.key))
 }
 
-fn scan_with(host: &Host, steam: &[PathBuf], manifest: Option<&Manifest>) -> Vec<DetectedGame> {
+fn scan_with(
+    host: &Host,
+    state: &LocalState,
+    steam: &[PathBuf],
+    manifest: Option<&Manifest>,
+    registry: Option<RegistryAccess>,
+) -> Vec<DetectedGame> {
     let mut options = ScanOptions::new(host.clone());
     options.manifest = manifest;
+    options.custom_games = custom::list(state).unwrap_or_default();
+    options.registry = registry;
     if !steam.is_empty() {
         options.steam_roots = Some(steam.to_vec());
     }
@@ -1349,6 +1470,8 @@ fn pick_game<'a>(games: &'a [DetectedGame], query: &str) -> Result<&'a DetectedG
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn parse(line: &str) -> Result<Args, String> {
@@ -1407,6 +1530,20 @@ mod tests {
         assert!(parse("undo").is_err());
         assert!(matches!(parse("unlink").unwrap().command, Command::Unlink));
         assert!(parse("unlink maintenant").is_err());
+        assert!(matches!(
+            parse("add /jeux/saves --name Indé").unwrap().command,
+            Command::Add { folder, name: Some(n) } if folder == Path::new("/jeux/saves") && n == "Indé"
+        ));
+        assert!(matches!(
+            parse("add saves").unwrap().command,
+            Command::Add { name: None, .. }
+        ));
+        assert!(parse("add").is_err());
+        assert!(parse("add a b").is_err());
+        assert!(matches!(
+            parse("remove indé").unwrap().command,
+            Command::Remove { game } if game == "indé"
+        ));
         assert!(parse("backup --all --yes").is_err(), "option réservée à restore");
         assert!(matches!(
             parse("sync --all").unwrap().command,

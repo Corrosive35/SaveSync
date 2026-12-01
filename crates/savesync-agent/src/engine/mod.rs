@@ -14,6 +14,7 @@ use crate::detect::DetectedGame;
 use crate::retry::RetryBook;
 use crate::state::{BRIEF_LOCK_WAIT, GameLock, KnownHead, LocalState, QueuedVersion, StateError, remove_staging};
 
+mod aliases;
 pub(crate) mod prepare;
 pub mod watch;
 
@@ -131,6 +132,7 @@ pub struct Engine {
     options: PrepareOptions,
     busy: Mutex<()>,
     refusals: SyncMutex<RetryBook<GameKey>>,
+    linked: SyncMutex<BTreeSet<GameKey>>,
 }
 
 impl Engine {
@@ -145,6 +147,7 @@ impl Engine {
             options,
             busy: Mutex::new(()),
             refusals: SyncMutex::new(RetryBook::default()),
+            linked: SyncMutex::new(BTreeSet::new()),
         }
     }
 
@@ -158,6 +161,10 @@ impl Engine {
 
     fn refusals(&self) -> std::sync::MutexGuard<'_, RetryBook<GameKey>> {
         self.refusals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn linked(&self) -> std::sync::MutexGuard<'_, BTreeSet<GameKey>> {
+        self.linked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Les jeux sous Steam Cloud sont sauvegardés aussi (archive) : seule leur restauration automatique est exclue.
@@ -183,6 +190,7 @@ impl Engine {
         if game.files.is_empty() {
             return Ok(BackupOutcome::Skipped(SkipReason::NoSaves));
         }
+        self.remember_aliases(game);
         let _busy = self.busy.lock().await;
         let mut last_error = None;
         // Un fichier non copié a changé juste avant l'envoi : une nouvelle préparation suffit.
@@ -329,6 +337,7 @@ impl Engine {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let linked = self.link_aliases(&version.game).await?;
         let missing = self.client.missing_blobs(&hashes).await?;
         let (mut blobs_sent, mut bytes_sent) = self.upload(queued, &missing).await?;
 
@@ -385,6 +394,9 @@ impl Engine {
                 updated_at_ms: UnixMillis::now(),
             },
         )?;
+        if !linked {
+            let _ = self.link_aliases(&version.game).await;
+        }
         Ok(Sent::Version(Box::new(SentVersion {
             snapshot: response.snapshot,
             needs_review: response.needs_review,

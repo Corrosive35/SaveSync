@@ -138,6 +138,7 @@ fn run_game(runtime: &tokio::runtime::Runtime, args: Vec<OsString>) -> i32 {
     let steam = env_dir("SAVESYNC_STEAM_DIR")
         .or_else(|| settings::get::<Option<PathBuf>>(&state, settings::STEAM_DIR).filter(|p| p.is_absolute()));
     let scan_host = host.clone();
+    let access = savesync_agent::registry::scan_access(&state);
     let launcher = Launcher {
         host,
         state,
@@ -147,6 +148,7 @@ fn run_game(runtime: &tokio::runtime::Runtime, args: Vec<OsString>) -> i32 {
             let manifest = ManifestCache::new(scan_host.cache_dir()).load().ok().flatten();
             let mut options = ScanOptions::new(scan_host.clone());
             options.manifest = manifest.as_ref();
+            options.registry = access.clone();
             options.steam_roots = steam.clone().map(|root| vec![root]);
             scan(&options).games
         }),
@@ -179,6 +181,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::Builder::new().arg(HIDDEN_ARG).build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::discover_servers,
@@ -192,6 +195,10 @@ fn main() {
             commands::restore_all,
             commands::list_games,
             commands::game_detail,
+            commands::pick_folder,
+            commands::add_game,
+            commands::associate_game,
+            commands::remove_game,
             commands::game_versions,
             commands::backup_game,
             commands::plan_restore,

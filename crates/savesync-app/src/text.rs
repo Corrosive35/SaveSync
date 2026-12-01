@@ -45,6 +45,51 @@ pub fn kept_label(device: Option<&str>) -> String {
 pub const LABEL_TOO_LONG: &str = "Étiquette trop longue : 80 caractères au plus.";
 pub const LABEL_INVALID: &str = "Cette étiquette n'est pas acceptée par le serveur.";
 
+pub const PICK_FOLDER: &str = "Dossier où le jeu range ses sauvegardes";
+pub const CHOOSE_FOLDER_LATER: &str = "Ajouté à la main : choisissez son dossier depuis la liste de vos jeux";
+
+pub fn added(game: &str) -> String {
+    format!("« {game} » est ajouté : il sera sauvegardé comme vos autres jeux.")
+}
+
+pub fn added_and_saved(game: &str) -> String {
+    format!("« {game} » est ajouté et sauvegardé.")
+}
+
+pub fn added_offline(game: &str) -> String {
+    format!("« {game} » est ajouté : il sera sauvegardé dès le retour du serveur.")
+}
+
+pub fn associated(game: &str) -> String {
+    format!("Dossier choisi pour « {game} ».")
+}
+
+pub fn associated_restored(game: &str) -> String {
+    format!("Dossier choisi : la dernière version de « {game} » y est restaurée.")
+}
+
+pub fn associated_up_to_date(game: &str) -> String {
+    format!("Dossier choisi : il contient déjà la dernière version de « {game} ».")
+}
+
+pub fn associated_both(game: &str) -> String {
+    format!(
+        "Dossier choisi. Il contient déjà une autre partie de « {game} » : les deux seront gardées, \
+         vous pourrez choisir laquelle continuer."
+    )
+}
+
+pub fn associated_later(game: &str) -> String {
+    format!(
+        "Dossier choisi. La dernière version de « {game} » n'a pas été mise en place automatiquement : \
+         restaurez-la depuis sa fiche."
+    )
+}
+
+pub fn removed(game: &str) -> String {
+    format!("« {game} » est retiré de cet appareil. Ses fichiers restent ici et ses versions sur le serveur.")
+}
+
 pub const REASON_NO_SAVES: &str = "Aucune sauvegarde trouvée";
 pub const REASON_COLLISION: &str = "Deux jeux portent ce nom";
 pub const REASON_TOO_MANY: &str = "Trop de fichiers";
