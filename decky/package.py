@@ -3,7 +3,7 @@ import os
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-FILES = ("plugin.json", "package.json", "main.py", "dist/index.js", "dist/index.js.map")
+FILES = ("LICENSE", "plugin.json", "package.json", "main.py", "dist/index.js", "dist/index.js.map")
 # Dates et droits fixes : la même source donne la même archive, octet pour octet.
 FIXED_DATE = (1980, 1, 1, 0, 0, 0)
 

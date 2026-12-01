@@ -277,3 +277,12 @@ keyring, or failing that in a file only your account can read. App data lives in
 or `~/.local/share/savesync` (Linux); the `SAVESYNC_DATA_DIR` variable picks another folder, for example for a trial.
 
 The command's messages are in French for now.
+
+## License
+
+SaveSync is distributed under the [PolyForm Noncommercial 1.0.0](LICENSE.md) license: you may use, change and share
+it for personal or noncommercial purposes. Any commercial use requires the author's permission.
+
+The Ludusavi manifest keeps its own license (CC BY-NC-SA 3.0) and is not included. The Decky plugin contains
+`@decky/api` (LGPL-2.1) and follows the structure of decky-plugin-template (BSD-3-Clause): see
+[`decky/LICENSE`](decky/LICENSE).

@@ -4,6 +4,7 @@ description = "Commande savesync : trouver le serveur, relier l'appareil, sauveg
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 repository.workspace = true
 
 [[bin]]

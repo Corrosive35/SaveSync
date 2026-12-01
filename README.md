@@ -289,3 +289,13 @@ serveur est injoignable, la sauvegarde est gardée sur l'appareil et part plus t
 est rangé dans le trousseau du système, ou à défaut dans un fichier réservé à votre compte. Les données de l'app sont
 dans `%LOCALAPPDATA%\SaveSync` (Windows) ou `~/.local/share/savesync` (Linux) ; la variable `SAVESYNC_DATA_DIR`
 permet d'en choisir un autre, par exemple pour un essai.
+
+## Licence
+
+SaveSync est distribué sous la licence [PolyForm Noncommercial 1.0.0](LICENSE.md) : vous pouvez l'utiliser, le
+modifier et le partager pour un usage personnel ou non commercial. Toute utilisation commerciale demande l'accord de
+l'auteur.
+
+Le manifeste Ludusavi reste sous sa propre licence (CC BY-NC-SA 3.0) et n'est pas inclus. Le plugin Decky contient
+`@decky/api` (LGPL-2.1) et reprend la structure de decky-plugin-template (BSD-3-Clause) : voir
+[`decky/LICENSE`](decky/LICENSE).

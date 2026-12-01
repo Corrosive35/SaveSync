@@ -4,6 +4,7 @@ description = "Cœur de l'app SaveSync : détection des jeux et des saves, moteu
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 repository.workspace = true
 
 [dependencies]
