@@ -151,7 +151,7 @@ impl Agent {
         }
     }
 
-    async fn finish_link(
+    pub(super) async fn finish_link(
         self: &Arc<Self>,
         found: &Probe,
         identity: &DeviceIdentity,

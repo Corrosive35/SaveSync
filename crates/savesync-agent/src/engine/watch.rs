@@ -9,6 +9,7 @@ use savesync_core::{GameKey, SnapshotReason};
 
 use super::{BackupOutcome, Engine, FlushReport};
 use crate::detect::{DetectedGame, GameSource, Host};
+use crate::sync::live::{self, Live, LiveConfig};
 use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Syncer};
 
 /// Observe seulement : jamais de mise en pause de processus (anti-triche).
@@ -105,25 +106,32 @@ pub enum WatchAction {
     Flush,
 }
 
+/// Flux d'événements ouvert : la vérification périodique ne sert plus que de filet de sécurité.
+pub const LIVE_CHECK_FACTOR: u32 = 5;
+
 #[derive(Debug, Clone)]
 pub struct Scheduler {
     config: WatchConfig,
+    live: bool,
     running: BTreeSet<u32>,
     due: BTreeMap<u32, Instant>,
     next_catch_up: Instant,
     next_flush: Option<Instant>,
     next_check: Instant,
+    last_check: Option<Instant>,
 }
 
 impl Scheduler {
     pub fn new(config: WatchConfig, now: Instant) -> Self {
         Self {
             config,
+            live: false,
             running: BTreeSet::new(),
             due: BTreeMap::new(),
             next_catch_up: now,
             next_flush: None,
             next_check: now,
+            last_check: None,
         }
     }
 
@@ -161,7 +169,7 @@ impl Scheduler {
             actions.push(WatchAction::Backup(appid));
         }
         if now >= self.next_check {
-            self.next_check = now + self.config.check;
+            self.next_check = now + self.check_interval();
             actions.push(WatchAction::Check);
         }
         if now >= self.next_catch_up {
@@ -176,6 +184,7 @@ impl Scheduler {
     }
 
     pub fn checked(&mut self, now: Instant, reachable: bool) {
+        self.last_check = Some(now);
         if !reachable {
             self.next_check = self.next_check.min(now + self.config.retry);
         }
@@ -183,6 +192,24 @@ impl Scheduler {
 
     pub fn check_soon(&mut self, now: Instant) {
         self.next_check = now;
+    }
+
+    pub fn check_after_event(&mut self, now: Instant, gap: Duration) {
+        let earliest = self.last_check.map_or(now, |at| (at + gap).max(now));
+        self.next_check = self.next_check.min(earliest);
+    }
+
+    fn check_interval(&self) -> Duration {
+        if self.live {
+            self.config.check * LIVE_CHECK_FACTOR
+        } else {
+            self.config.check
+        }
+    }
+
+    pub fn set_live(&mut self, now: Instant, live: bool) {
+        self.live = live;
+        self.next_check = self.next_check.min(now + self.check_interval());
     }
 
     pub fn set_waiting(&mut self, now: Instant, waiting: bool) {
@@ -220,6 +247,7 @@ pub struct SyncSetup {
     pub host: Host,
     pub probe: fn() -> Box<dyn GameProbe>,
     pub fingerprint: Fingerprint,
+    pub live: Option<LiveConfig>,
 }
 
 pub struct Watch {
@@ -241,6 +269,18 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
     let mut scheduler = Scheduler::new(config.clone(), Instant::now());
     let mut checker = Checker::new();
     let mut probe_failed = false;
+    let check_gap = sync
+        .as_ref()
+        .and_then(|s| s.live.as_ref())
+        .map_or(Duration::ZERO, |live| live.check_gap);
+    let (mut signals, _listener) = match sync.as_ref().and_then(|s| s.live.clone()) {
+        Some(live_config) => {
+            let (sender, receiver) = tokio::sync::mpsc::channel(32);
+            let task = tokio::spawn(live::listen(engine.client().clone(), sender, live_config));
+            (Some(receiver), Some(AbortOnDrop(task)))
+        }
+        None => (None, None),
+    };
     tokio::pin!(stop);
     loop {
         let running = match probe.running() {
@@ -319,7 +359,44 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
         tokio::select! {
             () = &mut stop => break,
             () = tokio::time::sleep(config.poll) => {}
+            signal = next_signal(&mut signals) => match signal {
+                Some(first) => {
+                    let now = Instant::now();
+                    let mut batch = vec![first];
+                    if let Some(receiver) = signals.as_mut() {
+                        while let Ok(more) = receiver.try_recv() {
+                            batch.push(more);
+                        }
+                    }
+                    for signal in batch {
+                        if signal.wants_check() {
+                            scheduler.check_after_event(now, check_gap);
+                        }
+                        match signal {
+                            Live::Open => scheduler.set_live(now, true),
+                            Live::Closed | Live::Unsupported | Live::Refused(_) => scheduler.set_live(now, false),
+                            Live::Event(_) => {}
+                        }
+                    }
+                }
+                None => signals = None,
+            },
         }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn next_signal(signals: &mut Option<tokio::sync::mpsc::Receiver<Live>>) -> Option<Live> {
+    match signals {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -754,6 +831,30 @@ mod tests {
             [WatchAction::Check],
             "retour du réseau"
         );
+    }
+
+    #[test]
+    fn a_burst_of_events_checks_once() {
+        let start = Instant::now();
+        let config = WatchConfig {
+            catch_up: Duration::from_secs(24 * 3600),
+            ..WatchConfig::default()
+        };
+        let mut scheduler = Scheduler::new(config, start);
+        let t = |s: u64| start + Duration::from_secs(s);
+        let gap = Duration::from_secs(10);
+        scheduler.observe(t(0), set(&[]));
+        scheduler.checked(t(0), true);
+        scheduler.check_after_event(t(30), gap);
+        assert_eq!(scheduler.observe(t(30), set(&[])), [WatchAction::Check]);
+        scheduler.checked(t(31), true);
+        for second in 31..36 {
+            scheduler.check_after_event(t(second), gap);
+            assert!(scheduler.observe(t(second), set(&[])).is_empty(), "{second}");
+        }
+        assert_eq!(scheduler.observe(t(41), set(&[])), [WatchAction::Check]);
+        scheduler.checked(t(41), true);
+        assert!(scheduler.observe(t(60), set(&[])).is_empty());
     }
 
     #[test]

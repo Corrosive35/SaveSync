@@ -167,7 +167,7 @@
     {:else}
       <section class="card game-hero">
         <div class="row">
-          <Thumb name={detail.name} size={64} />
+          <Thumb name={detail.name} key={detail.key} size={96} />
           <div class="hero-text">
             <h1>{detail.name}</h1>
             <p class="muted">{summary || t.stateNew}</p>

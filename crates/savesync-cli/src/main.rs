@@ -26,6 +26,7 @@ use savesync_agent::restore::{
     RestorePlan, Restorer, SafetyCause, VersionChoice,
 };
 use savesync_agent::state::{LocalState, ServerLink, TokenLocation, TokenStore, default_data_dir};
+use savesync_agent::sync::live::LiveConfig;
 use savesync_agent::sync::{SyncMode, SyncOutcome, Syncer};
 use savesync_core::api::{ErrorCode, ListSnapshotsQuery};
 use savesync_core::{GameKey, SnapshotReason, UnixMillis};
@@ -875,6 +876,7 @@ impl App {
                 host: self.host.clone(),
                 probe: watch::system_probe,
                 fingerprint,
+                live: Some(LiveConfig::default()),
             }),
         };
         watch::run(&engine, setup, on_event, stop).await;

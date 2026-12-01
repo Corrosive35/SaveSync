@@ -78,7 +78,7 @@
   {:else}
     <section class="intro">
       <div class="row">
-        <Thumb name={review.name} size={48} />
+        <Thumb name={review.name} key={review.key} size={60} />
         <h1>{review.name}</h1>
       </div>
       <p class="muted">{review.sides.length > 1 ? t.reviewIntro : t.reviewOnlyOne}</p>

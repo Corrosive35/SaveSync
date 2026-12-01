@@ -1,0 +1,285 @@
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, Path as Segment, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+
+use crate::agent::Agent;
+use crate::status::StatusView;
+use crate::view::{ActionDone, BatchSummary, GameRow, LastRestoreView, PreviewView, ReviewView, RowState, VersionView};
+
+pub const ACCESS_FILE: &str = "local-api.json";
+pub const RECENT_VERSIONS: usize = 5;
+const ACCESS_VERSION: u32 = 1;
+const MAX_BODY: usize = 16 * 1024;
+const REFUSED: &str = "Accès refusé.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Access {
+    pub version: u32,
+    pub port: u16,
+    pub token: String,
+    pub executable: Option<String>,
+    pub pid: u32,
+}
+
+struct Guard {
+    token: String,
+    hosts: [String; 2],
+}
+
+struct Refusal(StatusCode, String);
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+type Reply<T> = Result<Json<T>, Refusal>;
+
+fn reply<T>(result: Result<T, String>) -> Reply<T> {
+    result
+        .map(Json)
+        .map_err(|message| Refusal(StatusCode::UNPROCESSABLE_ENTITY, message))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusReply {
+    #[serde(flatten)]
+    status: StatusView,
+    app_version: &'static str,
+    launch_option: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeckGame {
+    #[serde(flatten)]
+    row: GameRow,
+    steam_app_id: Option<u32>,
+    waiting: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GamesReply {
+    games: Vec<DeckGame>,
+    scanned: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GameReply {
+    key: String,
+    name: String,
+    state: RowState,
+    message: Option<String>,
+    last_backup_ms: Option<i64>,
+    reachable: bool,
+    steam_cloud: bool,
+    versions: Vec<VersionView>,
+    more_versions: bool,
+    manual_waiting: Option<VersionView>,
+    manual_unwatched: bool,
+    last_restore: Option<LastRestoreView>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionChoice {
+    version: String,
+    #[serde(default)]
+    steam_cloud: bool,
+}
+
+/// Le port est choisi par le système : seul le fichier d'accès, privé, permet de le joindre.
+pub async fn start(agent: Arc<Agent>, executable: Option<PathBuf>) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let token = new_token()?;
+    let access = Access {
+        version: ACCESS_VERSION,
+        port: addr.port(),
+        token: token.clone(),
+        executable: executable.map(|p| p.display().to_string()),
+        pid: std::process::id(),
+    };
+    let bytes = serde_json::to_vec_pretty(&access).map_err(io::Error::other)?;
+    write_private(&agent.data_dir().join(ACCESS_FILE), &bytes)?;
+    let guard = Arc::new(Guard {
+        token,
+        hosts: [
+            format!("127.0.0.1:{}", addr.port()),
+            format!("localhost:{}", addr.port()),
+        ],
+    });
+    let app = router(agent, guard);
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("Accès pour le mode Jeu interrompu : {error}");
+        }
+    });
+    Ok(addr)
+}
+
+fn router(agent: Arc<Agent>, guard: Arc<Guard>) -> Router {
+    Router::new()
+        .route("/v1/status", get(status))
+        .route("/v1/games", get(games))
+        .route("/v1/backup", post(backup_all))
+        .route("/v1/games/{key}", get(game))
+        .route("/v1/games/{key}/backup", post(backup_game))
+        .route("/v1/games/{key}/plan", post(plan))
+        .route("/v1/games/{key}/undo", post(undo))
+        .route("/v1/games/{key}/review", get(review))
+        .route("/v1/games/{key}/keep", post(keep))
+        .route("/v1/plans/{id}/apply", post(apply))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn_with_state(guard, check))
+        .with_state(agent)
+}
+
+/// `Host` contre le rebinding DNS, `Origin` absent : aucune page web ne peut s'en servir.
+async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    if !host.is_some_and(|h| guard.hosts.iter().any(|known| known == h)) || headers.contains_key(header::ORIGIN) {
+        return Refusal(StatusCode::FORBIDDEN, REFUSED.into()).into_response();
+    }
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if !given.is_some_and(|given| same(given.as_bytes(), guard.token.as_bytes())) {
+        return Refusal(StatusCode::UNAUTHORIZED, REFUSED.into()).into_response();
+    }
+    next.run(request).await
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.ct_eq(b).into()
+}
+
+fn new_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Le fichier naît en 0600 : le jeton n'est jamais lisible par un autre compte, même un instant.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let partial = path.with_extension("part");
+    let _ = std::fs::remove_file(&partial);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&partial)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&partial, path)
+}
+
+async fn status(State(agent): State<Arc<Agent>>) -> Json<StatusReply> {
+    Json(StatusReply {
+        status: agent.status(),
+        app_version: env!("CARGO_PKG_VERSION"),
+        launch_option: crate::commands::launch_option(),
+    })
+}
+
+async fn games(State(agent): State<Arc<Agent>>) -> Json<GamesReply> {
+    let dashboard = agent.dashboard().await;
+    let detected = agent.games(false).await;
+    let games = dashboard
+        .games
+        .into_iter()
+        .map(|row| {
+            let game = detected.iter().find(|g| g.key.to_string() == row.key);
+            DeckGame {
+                steam_app_id: game.and_then(|g| g.steam_appid),
+                waiting: game.is_some_and(|g| agent.manual_waiting(&g.key).is_some()),
+                row,
+            }
+        })
+        .collect();
+    Json(GamesReply {
+        games,
+        scanned: dashboard.scanned,
+    })
+}
+
+async fn backup_all(State(agent): State<Arc<Agent>>) -> Reply<BatchSummary> {
+    reply(agent.backup_all().await)
+}
+
+async fn game(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<GameReply> {
+    reply(agent.game_detail(&key).await.map(|detail| GameReply {
+        more_versions: detail.more_versions || detail.versions.len() > RECENT_VERSIONS,
+        versions: detail.versions.into_iter().take(RECENT_VERSIONS).collect(),
+        key: detail.key,
+        name: detail.name,
+        state: detail.state,
+        message: detail.message,
+        last_backup_ms: detail.last_backup_ms,
+        reachable: detail.reachable,
+        steam_cloud: detail.steam_cloud,
+        manual_waiting: detail.manual_waiting,
+        manual_unwatched: detail.manual_unwatched,
+        last_restore: detail.last_restore,
+    }))
+}
+
+async fn backup_game(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ActionDone> {
+    reply(agent.backup_game(&key).await)
+}
+
+async fn plan(
+    State(agent): State<Arc<Agent>>,
+    Segment(key): Segment<String>,
+    Json(choice): Json<VersionChoice>,
+) -> Reply<PreviewView> {
+    reply(agent.plan_restore(&key, &choice.version, choice.steam_cloud).await)
+}
+
+async fn apply(State(agent): State<Arc<Agent>>, Segment(id): Segment<u64>) -> Reply<ActionDone> {
+    reply(agent.apply_restore(id).await)
+}
+
+async fn undo(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ActionDone> {
+    reply(agent.undo_restore(&key).await)
+}
+
+async fn review(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ReviewView> {
+    reply(agent.review(&key).await)
+}
+
+async fn keep(
+    State(agent): State<Arc<Agent>>,
+    Segment(key): Segment<String>,
+    Json(choice): Json<VersionChoice>,
+) -> Reply<ActionDone> {
+    reply(agent.keep_version(&key, &choice.version).await)
+}
+
+#[cfg(test)]
+mod tests;

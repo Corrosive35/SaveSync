@@ -2,10 +2,11 @@
   import { onMount, tick } from 'svelte';
 
   import { api, errorText, on, type PairingResult, type PairingView, type ServerChoice } from '../lib/api';
+  import { ti } from '../lib/invite';
   import { t } from '../lib/strings';
   import Icon from './Icon.svelte';
 
-  let { onLinked }: { onLinked: () => void } = $props();
+  let { onLinked, onInvite }: { onLinked: () => void; onInvite: () => void } = $props();
 
   type Step =
     | { kind: 'searching' }
@@ -150,6 +151,7 @@
       {/each}
     </ul>
     <button class="ghost" onclick={() => (step = { kind: 'address', checks: false })}>{t.otherAddress}</button>
+    <button class="ghost" onclick={onInvite}>{ti.haveInvitation}</button>
   {:else if step.kind === 'address'}
     {#if step.checks}
       <div class="hero">
@@ -193,6 +195,7 @@
     {#if !step.checks}
       <button class="ghost" onclick={search}>{t.retry}</button>
     {/if}
+    <button class="ghost" onclick={onInvite}>{ti.haveInvitation}</button>
   {:else if step.kind === 'connecting'}
     <div class="hero">
       <div class="spinner large"></div>

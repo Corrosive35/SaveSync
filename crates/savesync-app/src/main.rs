@@ -3,6 +3,9 @@
 
 mod agent;
 mod commands;
+mod covers;
+mod invite;
+mod local_api;
 mod settings;
 mod status;
 mod text;
@@ -79,6 +82,8 @@ fn setup(app: &mut App, runtime: tokio::runtime::Handle, hidden: bool) -> Result
     };
     let agent = Agent::new(config, Arc::new(TauriEvents(handle.clone())), runtime)?;
     app.manage(Arc::clone(&agent));
+    app.manage(Arc::new(covers::Covers::new(Host::current()?, &agent)));
+    invite::setup(app);
 
     match tray::create(&handle) {
         Ok(ready) => {
@@ -99,6 +104,15 @@ fn setup(app: &mut App, runtime: tokio::runtime::Handle, hidden: bool) -> Result
     }
     agent.start();
     agent.changed();
+    // Seul client : le plugin Decky du Steam Deck.
+    if cfg!(target_os = "linux") {
+        let local = Arc::clone(&agent);
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = local_api::start(local, commands::executable()).await {
+                eprintln!("Accès pour le mode Jeu indisponible : {error}");
+            }
+        });
+    }
     Ok(())
 }
 
@@ -178,10 +192,12 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main(app)
         }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::Builder::new().arg(HIDDEN_ARG).build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol(covers::SCHEME, covers::protocol)
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::discover_servers,
@@ -216,6 +232,11 @@ fn main() {
             commands::set_theme,
             commands::set_steam_dir,
             commands::unlink,
+            invite::take_pending_invite,
+            invite::preview_invitation,
+            invite::accept_invitation,
+            covers::cover_settings,
+            covers::set_steamgriddb_key,
         ])
         .setup(move |app| setup(app, handle, hidden))
         .on_window_event(|window, event| {

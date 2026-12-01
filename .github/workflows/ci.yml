@@ -96,6 +96,47 @@ jobs:
               print(f"::error title=cargo test::{esc(chr(10).join(text.splitlines()[-40:]))}")
           PY
 
+  decky:
+    name: Plugin Decky
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: SaveSync/decky
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: SaveSync
+
+      # Version de pnpm lue dans le champ packageManager.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: SaveSync/decky/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: SaveSync/decky/pnpm-lock.yaml
+
+      - name: Interface du plugin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run check
+          pnpm test
+          pnpm run build
+
+      - name: Partie Python
+        run: python3 -I -m unittest discover -s tests -v
+
+      - name: Archive du plugin
+        run: python3 -I package.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SaveSync-decky
+          path: SaveSync/decky/out/*.zip
+          if-no-files-found: error
+
   installers:
     name: Installeurs ${{ matrix.os }}
     needs: check

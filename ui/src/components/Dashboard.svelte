@@ -197,7 +197,7 @@
       {#each view.games as row (row.key)}
         <li>
           <button class="game" onclick={() => (row.state === 'review' ? onOpenReview : onOpenGame)(row.key)}>
-            <Thumb name={row.name} />
+            <Thumb name={row.name} key={row.key} />
             <span class="info">
               <span class="name">{row.name}</span>
               <span class="sub" class:error={row.state === 'error'}>{subline(row)}</span>
@@ -228,7 +228,7 @@
               class="game"
               onclick={() => (adding = { kind: 'associate', key: row.key, name: row.name, deviceName: row.deviceName })}
             >
-              <Thumb name={row.name} />
+              <Thumb name={row.name} key={row.key} />
               <span class="info">
                 <span class="name">{row.name}</span>
                 <span class="sub">{t.associateLine(row.deviceName)}</span>

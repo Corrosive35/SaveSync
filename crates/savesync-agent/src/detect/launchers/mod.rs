@@ -63,6 +63,10 @@ impl LauncherRoots {
     }
 }
 
+pub(crate) fn lutris_slugs(dirs: &LutrisDirs) -> Vec<(String, String)> {
+    lutris::slugs(dirs)
+}
+
 impl GameSource {
     pub fn label(self) -> &'static str {
         match self {

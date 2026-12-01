@@ -118,6 +118,19 @@ fn read_rows(db: &Path) -> rusqlite::Result<Vec<Row>> {
     Ok(found)
 }
 
+/// Nom et identifiant court de chaque jeu installé : l'image de Lutris porte cet identifiant.
+pub(super) fn slugs(dirs: &LutrisDirs) -> Vec<(String, String)> {
+    let db = dirs.data.join("pga.db");
+    if !db.is_file() {
+        return Vec::new();
+    }
+    read_rows(&db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| Some((row.name, row.slug?)))
+        .collect()
+}
+
 /// Jeux Windows (Wine, Proton) et Linux installés par Lutris ; les autres moteurs (émulateurs, Steam) sont ignorés.
 pub(super) fn games(dirs: &LutrisDirs, home: &Path, errors: &mut FileErrors) -> Vec<LauncherGame> {
     let db = dirs.data.join("pga.db");

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod covers;
 pub mod custom;
 pub mod detect;
 pub mod engine;

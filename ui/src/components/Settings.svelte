@@ -2,6 +2,8 @@
   import { onMount, tick } from 'svelte';
 
   import { api, errorText, type NotifyMode, type SettingsView, type Theme } from '../lib/api';
+  import { coverApi, tc } from '../lib/covers.svelte';
+  import { ti } from '../lib/invite';
   import { t } from '../lib/strings';
   import { applyTheme } from '../lib/theme';
   import { showToast } from '../lib/toast.svelte';
@@ -9,7 +11,11 @@
   import Header from './Header.svelte';
   import Icon from './Icon.svelte';
 
-  let { onBack, onUnlinked }: { onBack: () => void; onUnlinked: () => void } = $props();
+  let {
+    onBack,
+    onUnlinked,
+    onInvite,
+  }: { onBack: () => void; onUnlinked: () => void; onInvite: () => void } = $props();
 
   let settings = $state<SettingsView | null>(null);
   let confirming = $state(false);
@@ -17,6 +23,9 @@
   let steamError = $state('');
   let steamBusy = $state(false);
   let copied = $state(false);
+  let gridKey = $state('');
+  let gridSaved = $state(false);
+  let gridError = $state('');
 
   const notifyOptions: { value: NotifyMode; label: string }[] = [
     { value: 'problems', label: t.notifyProblems },
@@ -32,6 +41,19 @@
   async function load() {
     settings = await api.getSettings();
     steamInput = settings.steamDir ?? '';
+    gridSaved = (await coverApi.settings()).steamgriddb;
+  }
+
+  async function setGridKey(key: string | null) {
+    gridError = '';
+    try {
+      await coverApi.setSteamGridDbKey(key);
+      gridKey = '';
+      gridSaved = key !== null;
+      if (key) showToast({ message: tc.steamGridDbSaved });
+    } catch (error) {
+      gridError = errorText(error);
+    }
   }
 
   async function save(action: () => Promise<void>) {
@@ -121,9 +143,12 @@
           <p class="value">Aucun serveur</p>
         {/if}
       </div>
-      {#if settings.linked}
-        <button onclick={() => (confirming = true)}>{t.change}</button>
-      {/if}
+      <div class="server-actions">
+        {#if settings.linked}
+          <button onclick={() => (confirming = true)}>{t.change}</button>
+        {/if}
+        <button class="ghost" onclick={onInvite}>{ti.haveInvitation}</button>
+      </div>
     </section>
 
     <section class="card setting">
@@ -248,6 +273,36 @@
             </div>
           </div>
         {/if}
+        <div class="stack tight">
+          <h3><label for="steamgriddb">{tc.steamGridDb}</label></h3>
+          <p class="muted small">{tc.steamGridDbHelp}</p>
+          {#if gridSaved}
+            <div class="row">
+              <p class="grow small">{tc.steamGridDbSaved}</p>
+              <button type="button" class="ghost" onclick={() => setGridKey(null)}>{tc.steamGridDbRemove}</button>
+            </div>
+          {:else}
+            <form
+              class="copy-row"
+              onsubmit={(event) => {
+                event.preventDefault();
+                setGridKey(gridKey);
+              }}
+            >
+              <input
+                id="steamgriddb"
+                type="text"
+                bind:value={gridKey}
+                autocomplete="off"
+                spellcheck="false"
+                aria-label={tc.steamGridDbLabel}
+                placeholder={tc.steamGridDbLabel}
+              />
+              <button type="submit" disabled={!gridKey.trim()}>{tc.save}</button>
+            </form>
+          {/if}
+          {#if gridError}<p class="error small" role="alert">{gridError}</p>{/if}
+        </div>
         <button onclick={() => api.openDataFolder().catch((e) => showToast({ message: errorText(e), error: true }))}>
           <Icon name="folder" />
           {t.openDataFolder}
@@ -275,6 +330,14 @@
     display: flex;
     align-items: center;
     gap: 16px;
+  }
+
+  .server-actions {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
   }
 
   .setting.column {
@@ -370,7 +433,7 @@
 
   .options label {
     flex: 1 1 120px;
-    min-height: 44px;
+    min-height: 48px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -437,6 +500,11 @@
     color: var(--text);
     resize: none;
     line-height: 1.5;
+  }
+
+  .grow {
+    flex: 1;
+    min-width: 0;
   }
 
   .copy-row button {

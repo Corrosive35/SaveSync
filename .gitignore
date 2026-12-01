@@ -14,4 +14,7 @@ node_modules/
 Thumbs.db
 
 /ui/dist/
+/decky/dist/
+/decky/out/
+__pycache__/
 /crates/savesync-app/gen/

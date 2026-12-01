@@ -1,0 +1,382 @@
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use savesync_agent::client::{ServerAddress, ServerClient, probe};
+use savesync_agent::detect::{Fetched, Host, LinuxDirs, MANIFEST_URL, ManifestCache, ManifestFetcher};
+use savesync_agent::engine::watch::{GameProbe, NoProbe, WatchConfig};
+use savesync_agent::state::TokenStore;
+use savesync_core::api::PairingRequestList;
+use savesync_server::{Config, RunningServer};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::Handle;
+
+use super::*;
+use crate::agent::{AgentConfig, Events};
+use crate::text;
+use crate::view::{PairingResult, ProgressView};
+
+const ADMIN_KEY: &str = "test-admin-key-0123456789";
+const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
+const CELESTE: &str = "steam:504230";
+
+#[derive(Default)]
+struct Recorder {
+    pairings: Mutex<Vec<PairingResult>>,
+}
+
+impl Events for Recorder {
+    fn status(&self, _status: &StatusView) {}
+
+    fn games_changed(&self) {}
+
+    fn progress(&self, _progress: &ProgressView) {}
+
+    fn pairing(&self, result: &PairingResult) {
+        self.pairings.lock().unwrap().push(result.clone());
+    }
+
+    fn notify(&self, _body: &str) {}
+}
+
+struct MiniManifest;
+
+impl ManifestFetcher for MiniManifest {
+    fn fetch(&self, _url: &str, _etag: Option<&str>) -> Result<Fetched, String> {
+        Ok(Fetched::Modified {
+            body: include_bytes!("../../../savesync-agent/testdata/ludusavi-mini.yaml").to_vec(),
+            etag: None,
+        })
+    }
+}
+
+fn idle() -> Box<dyn GameProbe> {
+    Box::new(NoProbe)
+}
+
+fn write_old(path: &Path, content: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+}
+
+struct Deck {
+    root: TempDir,
+    home: PathBuf,
+}
+
+impl Deck {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let steam = home.join(".local/share/Steam");
+        let users = format!(
+            "\"users\"\n{{\n\t\"{}\"\n\t{{\n\t\t\"AccountName\"\t\t\"ana\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t}}\n}}\n",
+            STEAM_ID64_BASE + 12_345
+        );
+        write_old(&steam.join("config/loginusers.vdf"), users.as_bytes());
+        fs::create_dir_all(steam.join("userdata/12345")).unwrap();
+        let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"504230\"\n\t\"name\"\t\t\"Celeste\"\n\t\"installdir\"\t\t\
+                   \"Celeste\"\n\t\"StateFlags\"\t\t\"4\"\n}\n";
+        write_old(&steam.join("steamapps/appmanifest_504230.acf"), acf.as_bytes());
+        fs::create_dir_all(steam.join("steamapps/common/Celeste")).unwrap();
+        let deck = Self { root, home };
+        write_old(&deck.save(), b"chapitre 1");
+        ManifestCache::new(deck.host().cache_dir())
+            .update(&MiniManifest, MANIFEST_URL)
+            .unwrap();
+        deck
+    }
+
+    fn save(&self) -> PathBuf {
+        self.home.join(".local/share/Celeste/Saves/0.celeste")
+    }
+
+    fn host(&self) -> Host {
+        Host::Linux(LinuxDirs::under_home(&self.home, "deck"))
+    }
+
+    fn agent(&self) -> (Arc<Agent>, Arc<Recorder>) {
+        let data_dir = self.root.path().join("state");
+        let config = AgentConfig {
+            host: self.host(),
+            tokens: TokenStore::file_only(&data_dir),
+            data_dir,
+            steam_dir: Some(self.home.join(".local/share/Steam")),
+            download_manifest: false,
+            probe: idle,
+            watch: WatchConfig::default(),
+        };
+        let events = Arc::new(Recorder::default());
+        let agent = Agent::new(config, Arc::clone(&events) as Arc<dyn Events>, Handle::current()).unwrap();
+        (agent, events)
+    }
+}
+
+struct Reply {
+    status: u16,
+    body: Value,
+}
+
+async fn call(port: u16, request: &str, token: Option<&str>, headers: &[(&str, &str)], body: Option<Value>) -> Reply {
+    let (method, path) = request.split_once(' ').unwrap();
+    let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+        head += &format!("Host: 127.0.0.1:{port}\r\n");
+    }
+    if let Some(token) = token {
+        head += &format!("Authorization: Bearer {token}\r\n");
+    }
+    for (name, value) in headers {
+        head += &format!("{name}: {value}\r\n");
+    }
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    head += &format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let status = text[9..12].parse().unwrap();
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    Reply {
+        status,
+        body: serde_json::from_str(body).unwrap_or(Value::Null),
+    }
+}
+
+fn access(agent: &Agent) -> Access {
+    serde_json::from_slice(&fs::read(agent.data_dir().join(ACCESS_FILE)).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_holder_of_the_private_file_gets_in() {
+    let deck = Deck::new();
+    let (agent, _) = deck.agent();
+    let addr = start(Arc::clone(&agent), Some(PathBuf::from("/opt/SaveSync.AppImage")))
+        .await
+        .unwrap();
+    assert_eq!(
+        addr.ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "jamais joignable depuis le réseau"
+    );
+    let file = access(&agent);
+    assert_eq!(file.port, addr.port());
+    assert_eq!(file.token.len(), 64);
+    assert_eq!(file.executable.as_deref(), Some("/opt/SaveSync.AppImage"));
+    assert_eq!(file.pid, std::process::id());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(agent.data_dir().join(ACCESS_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let port = file.port;
+    let token = file.token.as_str();
+
+    let ok = call(port, "GET /v1/status", Some(token), &[], None).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body["health"], "unlinked");
+    assert_eq!(ok.body["appVersion"], env!("CARGO_PKG_VERSION"));
+
+    let missing = call(port, "GET /v1/status", None, &[], None).await;
+    assert_eq!((missing.status, missing.body["error"].as_str()), (401, Some(REFUSED)));
+    let wrong = "0".repeat(64);
+    assert_eq!(call(port, "GET /v1/status", Some(&wrong), &[], None).await.status, 401);
+    let longer = format!("{token}0");
+    assert_eq!(call(port, "GET /v1/status", Some(&longer), &[], None).await.status, 401);
+    let basic = [("Authorization", "Basic Zm9vOmJhcg==")];
+    assert_eq!(call(port, "GET /v1/status", None, &basic, None).await.status, 401);
+    assert_eq!(call(port, "POST /v1/backup", None, &[], None).await.status, 401);
+
+    let page = [("Origin", "https://exemple.invalid")];
+    assert_eq!(
+        call(port, "GET /v1/status", Some(token), &page, None).await.status,
+        403,
+        "une page web ne passe pas, même avec le jeton"
+    );
+    let rebound = format!("exemple.invalid:{port}");
+    let rebinding = [("Host", rebound.as_str())];
+    assert_eq!(
+        call(port, "GET /v1/status", Some(token), &rebinding, None).await.status,
+        403
+    );
+    let named = format!("localhost:{port}");
+    assert_eq!(
+        call(port, "GET /v1/status", Some(token), &[("Host", named.as_str())], None)
+            .await
+            .status,
+        200
+    );
+
+    let huge = json!({ "version": "x".repeat(MAX_BODY) });
+    let refused = call(port, "POST /v1/games/steam:1/plan", Some(token), &[], Some(huge)).await;
+    assert_eq!(refused.status, 413);
+
+    let before = file.token.clone();
+    let again = start(Arc::clone(&agent), None).await.unwrap();
+    let renewed = access(&agent);
+    assert_ne!(renewed.token, before, "nouveau jeton à chaque démarrage");
+    assert_eq!(renewed.port, again.port());
+    assert_eq!(
+        call(again.port(), "GET /v1/status", Some(&before), &[], None)
+            .await
+            .status,
+        401
+    );
+}
+
+async fn start_server(data: &Path) -> RunningServer {
+    for _ in 0..40 {
+        match savesync_server::start(Config::for_tests(data)).await {
+            Ok(server) => return server,
+            Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+    panic!("le serveur de test ne démarre pas");
+}
+
+async fn approve(server: &RunningServer, code: &str) {
+    let address = ServerAddress::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), server.local_addr.port());
+    let found = probe(&address).await.unwrap();
+    let client = ServerClient::from_probe(&found).unwrap();
+    let list: PairingRequestList = client
+        .http()
+        .get(format!("{}/api/v1/pairing-requests", found.base_url))
+        .bearer_auth(ADMIN_KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let request = list
+        .requests
+        .iter()
+        .find(|r| r.verification_code.grouped() == code)
+        .unwrap();
+    let response = client
+        .http()
+        .post(format!(
+            "{}/api/v1/pairing-requests/{}/approve",
+            found.base_url, request.id
+        ))
+        .bearer_auth(ADMIN_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drives_the_same_agent_as_the_window() {
+    let deck = Deck::new();
+    let server = start_server(&deck.root.path().join("server")).await;
+    let (agent, events) = deck.agent();
+    agent.start();
+    agent
+        .check_address(&format!("https://127.0.0.1:{}/", server.local_addr.port()))
+        .await
+        .unwrap();
+    let pairing = agent.start_pairing(Some("Steam Deck".into())).await.unwrap();
+    approve(&server, &pairing.code).await;
+    for _ in 0..200 {
+        if !events.pairings.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(matches!(
+        events.pairings.lock().unwrap().last(),
+        Some(PairingResult::Approved { .. })
+    ));
+
+    let addr = start(Arc::clone(&agent), None).await.unwrap();
+    let token = access(&agent).token;
+    let port = addr.port();
+    let api = async |request: &str, body: Option<Value>| call(port, request, Some(&token), &[], body).await;
+
+    let status = api("GET /v1/status", None).await;
+    assert_eq!(
+        (status.body["serverName"].as_str(), status.body["deviceName"].as_str()),
+        (Some("Test"), Some("Steam Deck"))
+    );
+
+    let all = api("POST /v1/backup", None).await;
+    assert_eq!((all.status, all.body["done"].as_u64()), (200, Some(1)));
+
+    let games = api("GET /v1/games", None).await;
+    let celeste = &games.body["games"][0];
+    assert_eq!(celeste["key"], CELESTE);
+    assert_eq!(celeste["name"], "Celeste");
+    assert_eq!(celeste["state"], "ok");
+    assert_eq!(celeste["steamAppId"], 504_230);
+    assert_eq!(celeste["waiting"], false);
+    assert!(celeste["lastBackupMs"].as_i64().is_some());
+
+    for chapter in 2..=7 {
+        write_old(&deck.save(), format!("chapitre {chapter}").as_bytes());
+        let one = api("POST /v1/games/steam%3A504230/backup", None).await;
+        assert_eq!(one.body["message"], "« Celeste » est sauvegardé.");
+    }
+    let game = api(&format!("GET /v1/games/{CELESTE}"), None).await;
+    assert_eq!(game.status, 200);
+    let versions = game.body["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), RECENT_VERSIONS);
+    assert_eq!(game.body["moreVersions"], true);
+    assert_eq!(
+        (versions[0]["seq"].as_u64(), versions[0]["current"].as_bool()),
+        (Some(7), Some(true))
+    );
+
+    let older = versions[2]["id"].as_str().unwrap();
+    let preview = api(
+        &format!("POST /v1/games/{CELESTE}/plan"),
+        Some(json!({ "version": older })),
+    )
+    .await;
+    assert_eq!((preview.status, preview.body["ready"].as_bool()), (200, Some(true)));
+    assert_eq!(preview.body["replaced"], 1);
+    assert_eq!(fs::read(deck.save()).unwrap(), b"chapitre 7", "l'aperçu n'écrit rien");
+    let plan_id = preview.body["planId"].as_u64().unwrap();
+    let applied = api(&format!("POST /v1/plans/{plan_id}/apply"), None).await;
+    assert_eq!((applied.status, applied.body["undoKey"].as_str()), (200, Some(CELESTE)));
+    assert_eq!(fs::read(deck.save()).unwrap(), b"chapitre 5");
+    let twice = api(&format!("POST /v1/plans/{plan_id}/apply"), None).await;
+    assert_eq!(
+        (twice.status, twice.body["error"].as_str()),
+        (422, Some(text::PLAN_EXPIRED))
+    );
+
+    let undone = api(&format!("POST /v1/games/{CELESTE}/undo"), None).await;
+    assert_eq!(undone.status, 200);
+    assert_eq!(fs::read(deck.save()).unwrap(), b"chapitre 7");
+
+    let review = api(&format!("GET /v1/games/{CELESTE}/review"), None).await;
+    assert_eq!(
+        (review.status, review.body["needsReview"].as_bool()),
+        (200, Some(false))
+    );
+
+    let unknown = api("POST /v1/games/steam:1/backup", None).await;
+    assert_eq!(
+        (unknown.status, unknown.body["error"].as_str()),
+        (422, Some(text::UNKNOWN_GAME))
+    );
+}

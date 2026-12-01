@@ -186,7 +186,7 @@
         <li>
           <label class="pick" class:disabled={!game.restorable}>
             <input type="checkbox" bind:checked={picked[game.key]} disabled={!game.restorable} />
-            <Thumb name={game.name} size={36} />
+            <Thumb name={game.name} key={game.key} size={48} />
             <span class="grow">
               <span class="name">{game.name}</span>
               <span class="muted small">{statusText(game)}</span>
@@ -279,6 +279,12 @@
     padding: 6px;
     font-weight: 400;
     cursor: pointer;
+  }
+
+  .pick:has(input:focus-visible) {
+    outline: 3px solid var(--focus);
+    outline-offset: 2px;
+    border-radius: 10px;
   }
 
   .pick.disabled {

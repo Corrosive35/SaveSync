@@ -15,19 +15,27 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
 >
 > La branche principale prépare la V1 : **récupération automatique entre appareils** (PC ↔ Steam Deck), **autres
 > lanceurs** (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) et **ajout d'un jeu à la main**, décrits ci-dessous.
-> Ils ne sont pas dans la v0.1.0 et n'ont pas encore été essayés sur un vrai PC Windows ni sur un vrai Deck.
+> Ils ne sont pas dans la v0.1.0 et n'ont pas encore été essayés sur un vrai PC Windows ni sur un vrai Deck, pas plus
+> que le plugin du mode Jeu (Decky).
 
 ## L'application
 
 - **Premier lancement** : SaveSync cherche votre serveur sur le réseau local (5 s au plus) et propose
   « SaveSync sur Tower » ; s'il ne le trouve pas, il rappelle les trois vérifications utiles et accepte une adresse
   (`tower`, `192.168.1.20` ou une URL). L'app affiche ensuite un **code de vérification** à 6 chiffres : vérifiez
-  qu'il est identique dans l'interface web du serveur, puis autorisez l'appareil.
+  qu'il est identique dans l'interface web du serveur, puis autorisez l'appareil. Plus simple encore, avec une
+  **invitation** (serveur récent) : dans l'interface web du serveur, **Inviter un appareil** ; dans SaveSync,
+  **J'ai une invitation**, puis tapez le code de 10 caractères (le serveur doit être sur le même réseau) ou collez le
+  lien. L'appareil est relié sans autre validation. Un lien `savesync://` ouvert depuis le navigateur ouvre SaveSync
+  sur cet écran, déjà rempli : rien n'est relié avant que vous ne confirmiez.
 - **Première sauvegarde** : « 23 jeux avec des sauvegardes trouvés » → **Tout sauvegarder**. Si le serveur a déjà
   des sauvegardes, l'assistant **nouvel appareil** propose de **tout restaurer** (ou de choisir les jeux) ; une
   sauvegarde différente sur l'appareil est toujours gardée avant d'être remplacée.
 - **Tableau de bord** : l'état en une ligne (« Tout est sauvegardé · Serveur Tower · il y a 3 min », serveur
-  injoignable, jeu à vérifier) et la liste des jeux. Les jeux sans sauvegarde trouvée sont repliés à part.
+  injoignable, jeu à vérifier) et la liste des jeux, avec leur **jaquette** : celle que vous avez choisie dans Steam,
+  sinon celle du cache de Steam ou de Heroic et Lutris sur l'appareil, sinon celle du site de Steam (téléchargée une
+  fois, en arrière-plan) ; à défaut, l'initiale du jeu. Pour les jeux hors de Steam, une clé d'API SteamGridDB peut
+  être indiquée dans « Avancé ». Les jeux sans sauvegarde trouvée sont repliés à part.
   **Ajouter un jeu** sert pour un jeu que SaveSync ne trouve pas tout seul : choisissez le dossier où il range ses
   sauvegardes et donnez-lui un nom ; tout ce que contient ce dossier est sauvegardé. Sur vos autres appareils, ce jeu
   apparaît avec **Choisir le dossier** : une fois son dossier choisi, sa dernière version y est restaurée (vos fichiers
@@ -41,8 +49,9 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   de l'appareil : ni ses fichiers ni ses versions sur le serveur ne sont supprimés.
 - **Récupération automatique** : quand un autre appareil a sauvegardé une partie plus récente, SaveSync la met en
   place sur celui-ci, jeu fermé, si vous n'y avez pas joué entre-temps (« Récupéré depuis Steam Deck · il y a
-  2 min »). Le serveur est interrogé toutes les 2 min (une réponse vide la plupart du temps), au démarrage et dès son
-  retour. Un jeu tout juste installé, sans sauvegarde sur cet appareil, retrouve sa partie avant son premier
+  2 min »). Le serveur prévient l'app dès qu'une autre version arrive (serveur récent) : la récupération a lieu tout
+  de suite. Sinon, et en filet de sécurité, il est interrogé toutes les 2 min (toutes les 10 min quand il prévient ;
+  une réponse vide la plupart du temps), au démarrage et dès son retour. Un jeu tout juste installé, sans sauvegarde sur cet appareil, retrouve sa partie avant son premier
   lancement, et un jeu réinstallé dont les saves sont parties avec lui les retrouve ; un jeu Windows lancé avec Proton
   doit d'abord avoir été lancé une fois. Seules des saves, dans les dossiers de sauvegarde connus du jeu, sont mises
   en place sans vous : une version qui contient un programme, un raccourci ou un fichier ailleurs attend que vous la
@@ -58,11 +67,14 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   toutes les 30 min, et les sauvegardes en attente partent dès le retour du serveur. Fermer la fenêtre range l'app
   dans la zone de notification ; son icône indique l'état (à jour, sauvegarde en cours, à vérifier, serveur
   injoignable) et son menu propose « Ouvrir SaveSync », « Sauvegarder maintenant » et « Quitter ».
-- **Réglages** : serveur (changer de serveur délie l'appareil, rien n'est supprimé sur le serveur), nom de l'appareil,
+- **Réglages** : serveur (changer de serveur délie l'appareil, rien n'est supprimé sur le serveur ; **J'ai une
+  invitation** relie l'appareil au serveur de l'invitation, après confirmation s'il était relié ailleurs), nom de
+  l'appareil,
   démarrage avec l'ordinateur (activé par défaut, l'app démarre alors cachée), « Récupérer automatiquement les
   sauvegardes de vos autres appareils » (activé par défaut), notifications (problèmes seulement par défaut, toutes ou
   aucune ; une récupération réussie n'est annoncée qu'en mode « Toutes ») et thème. « Avancé » : dossier de Steam,
-  option de lancement Steam, dossier des données de l'app, version.
+  option de lancement Steam, clé d'API SteamGridDB (facultative, jaquettes des jeux hors de Steam), dossier des
+  données de l'app, version.
 
 ### Récupérer juste avant de jouer (option de lancement Steam)
 
@@ -78,8 +90,34 @@ Au lancement, SaveSync récupère la partie si besoin, lance le jeu, attend sa f
 jamais le jeu de démarrer : si le serveur ne répond pas dans les 15 s, le jeu démarre quand même. Ce qui s'est passé
 est noté dans `launch.log`, dans le dossier des données de l'app. Le code de sortie du jeu est rendu à Steam.
 
-L'interface est en français, utilisable au clavier et à la manette du Steam Deck (flèches, Entrée, Échap), avec des
-cibles larges et un thème clair ou sombre selon le système.
+L'interface est en français, utilisable au clavier (flèches, Entrée, Échap) et à la manette (croix ou stick, A, B),
+avec un focus toujours visible, des cibles larges et un thème clair ou sombre selon le système.
+
+### Dans le mode Jeu du Steam Deck (plugin Decky)
+
+En mode Jeu, un plugin [Decky Loader](https://decky.xyz) ajoute SaveSync au menu d'accès rapide (bouton « ⋯ ») :
+
+- l'état en une ligne (« ✓ Tout est sauvegardé · Tower · il y a 3 min », serveur injoignable, jeux à vérifier) et
+  **Sauvegarder maintenant** ;
+- les jeux à vérifier, puis les jeux récents, avec leur jaquette Steam quand elle est disponible ;
+- pour chaque jeu : **Sauvegarder maintenant**, ses 5 dernières versions avec **Restaurer** (aperçu, puis
+  confirmation ; **Annuler la restauration** remet les fichiers d'avant), la version d'un autre appareil qui attend
+  d'être vérifiée, et l'écran **Deux parties différentes** pour choisir celle à garder, le tout à la manette ;
+- pour un jeu Steam, **Ajouter l'option de lancement** : le plugin montre la ligne qui sera enregistrée (vos options
+  existantes sont gardées), puis l'applique après votre accord.
+
+Le plugin ne fonctionne qu'avec l'application : installez SaveSync et reliez-le à votre serveur une première fois en
+mode Bureau. Si « Démarrer avec l'ordinateur » est activé, le plugin démarre l'application, cachée, au début du mode
+Jeu ; sinon, le panneau propose **Démarrer SaveSync**. Il ne signale que les problèmes (deux parties différentes,
+sauvegarde impossible, appareil à relier), une fois chacun. Il parle à l'application seulement sur l'appareil
+lui-même (`127.0.0.1`), avec une clé renouvelée à chaque démarrage et lisible par votre compte seul ; il ne demande pas
+les droits root.
+
+Le plugin n'est pas encore dans le magasin de Decky. Pour l'installer depuis son archive `SaveSync-decky-<version>.zip`
+(produite par la CI, artefact « SaveSync-decky », ou construite comme indiqué dans [Développer](#développer)) :
+copiez-la sur le Deck, puis, dans les réglages de Decky, activez le **mode développeur** (« Developer mode ») ; dans la
+section **Développeur**, choisissez **Installer un plugin depuis un fichier ZIP** (« Install Plugin from ZIP File »)
+et sélectionnez l'archive.
 
 ## Installer l'application
 
@@ -171,10 +209,11 @@ projets/
 
 | Crate | Rôle |
 |---|---|
-| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties), `restore` (restauration, copies de sécurité, annulation), `sync` (récupération depuis les autres appareils, deux parties différentes), `launch` (option de lancement Steam) |
+| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties), `restore` (restauration, copies de sécurité, annulation), `sync` (récupération depuis les autres appareils, deux parties différentes), `launch` (option de lancement Steam), `covers` (jaquettes) |
 | `crates/savesync-cli` | Commande `savesync` : sauvegarde et restauration depuis un terminal |
 | `crates/savesync-app` | Application Tauri 2 (binaire `SaveSync`) : agent en arrière-plan, icône de notification, commandes appelées par l'interface |
 | `ui/` | Interface en Svelte 5, Vite et TypeScript, construite dans `ui/dist` |
+| `decky/` | Plugin Decky Loader pour le mode Jeu : panneau en React et TypeScript (rollup), partie Python qui relaie vers l'application |
 
 Il faut Rust stable récent et Node.js 22. Sous Linux, l'application a besoin de WebKitGTK et d'AppIndicator ; sous
 Debian ou Ubuntu :
@@ -197,6 +236,16 @@ Pour construire les installeurs du système courant (`target/release/bundle/`) :
 
 ```bash
 cd crates/savesync-app && ../../ui/node_modules/.bin/tauri build
+```
+
+Le plugin Decky se construit avec Node.js 22 et pnpm (version fixée dans `decky/package.json`, par exemple via
+`corepack enable`) ; l'archive à installer arrive dans `decky/out/` :
+
+```bash
+cd decky
+pnpm install --frozen-lockfile && pnpm run check && pnpm test && pnpm run build
+python3 -m unittest discover -s tests
+python3 package.py
 ```
 
 Pour un essai sans toucher à vos données, `SAVESYNC_DATA_DIR` choisit le dossier des données de l'app et

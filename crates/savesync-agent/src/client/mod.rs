@@ -16,6 +16,8 @@ use tokio::io::AsyncWriteExt;
 mod address;
 mod discover;
 mod error;
+mod events;
+mod invite;
 pub mod manifest;
 mod pairing;
 mod tls;
@@ -23,6 +25,8 @@ mod tls;
 pub use address::{AddressError, AddressHost, ServerAddress};
 pub use discover::{DISCOVERY_TIMEOUT, DiscoveredServer, DiscoveryError, discover};
 pub use error::ClientError;
+pub use events::EventStream;
+pub use invite::InviteError;
 pub use pairing::{DeviceIdentity, PairingOutcome, PendingPairing, clean_display_name};
 pub use tls::{CONNECT_TIMEOUT, READ_TIMEOUT};
 

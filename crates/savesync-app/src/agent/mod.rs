@@ -15,6 +15,7 @@ use savesync_agent::engine::{BackupOutcome, Engine, FlushReport, SentVersion};
 use savesync_agent::registry;
 use savesync_agent::restore::{Blocker, NewDeviceOverview, RestoreError, RestorePlan};
 use savesync_agent::state::{LocalState, ServerLink, TokenStore};
+use savesync_agent::sync::live::LiveConfig;
 use savesync_agent::sync::{CheckReport, Hold, SyncOutcome};
 use savesync_core::api::GameSummary;
 use savesync_core::pairing::DeviceToken;
@@ -29,7 +30,9 @@ use crate::text;
 use crate::view::{PairingResult, ProgressView, untracked_reason};
 
 mod added;
+mod covers;
 mod games;
+pub(crate) mod invite;
 mod setup;
 #[cfg(test)]
 mod tests;
@@ -264,6 +267,7 @@ impl Agent {
                 host: self.host.clone(),
                 probe: self.probe,
                 fingerprint,
+                live: Some(LiveConfig::default()),
             }),
         };
         let handle = self.rt.spawn(async move {

@@ -19,6 +19,7 @@ use crate::state::{BRIEF_LOCK_WAIT, KnownHead, LocalState, Retrieval, StateError
 
 mod check;
 pub mod decide;
+pub mod live;
 pub mod review;
 #[cfg(test)]
 mod tests;

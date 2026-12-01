@@ -40,11 +40,15 @@ pub struct SettingsView {
 }
 
 /// L'AppImage est montée ailleurs à chaque lancement : seul son propre chemin reste valable.
-pub fn launch_option() -> Option<String> {
-    let exe = std::env::var_os("APPIMAGE")
+pub fn executable() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())?;
+        .or_else(|| std::env::current_exe().ok())
+}
+
+pub fn launch_option() -> Option<String> {
+    let exe = executable()?;
     Some(format!("\"{}\" {} -- %command%", exe.display(), crate::RUN_ARG))
 }
 

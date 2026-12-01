@@ -186,6 +186,16 @@ button.wide {
   outline-offset: 2px;
 }
 
+/* Un focus donné par la manette n'est pas toujours « visible » pour le navigateur : on le montre quand même. */
+:root[data-nav='pad'] :focus,
+:root[data-nav='pad'] .options label:has(input:focus),
+:root[data-nav='pad'] .pin:has(input:focus),
+:root[data-nav='pad'] .pick:has(input:focus),
+:root[data-nav='pad'] .switch input:focus + .track {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
 input[type='text'] {
   width: 100%;
   min-height: 48px;

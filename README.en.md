@@ -15,19 +15,26 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 >
 > The main branch prepares V1: **automatic retrieval between devices** (PC ↔ Steam Deck), **other launchers**
 > (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) and **adding a game by hand**, described below. They are not in
-> v0.1.0 and have not been tried on a real Windows PC or a real Deck yet.
+> v0.1.0 and have not been tried on a real Windows PC or a real Deck yet, nor has the Game Mode plugin (Decky).
 
 ## The app
 
 - **First launch**: SaveSync looks for your server on the local network (5 s at most) and offers
   "SaveSync on Tower"; if none is found, it lists the three useful checks and accepts an address (`tower`,
   `192.168.1.20` or a URL). The app then shows a 6-digit **verification code**: check that it matches the one in the
-  server's web interface, then approve the device.
+  server's web interface, then approve the device. Even simpler, with an **invitation** (recent server): in the
+  server's web interface, **Inviter un appareil** (Invite a device); in SaveSync, **J'ai une invitation** (I have an
+  invitation), then type the 10-character code (the server must be on the same network) or paste the link. The device
+  is linked without any further approval. A `savesync://` link opened from the browser opens SaveSync on that screen,
+  already filled in: nothing is linked until you confirm.
 - **First backup**: "23 games with saves found" → **Back up everything**. When the server already holds backups, the
   **new device** assistant offers to **restore everything** (or to pick games); a different save on the device is
   always kept before being replaced.
 - **Dashboard**: the status in one line ("Everything is backed up · Tower server · 3 min ago", server unreachable,
-  game to review) and the list of games. Games without saves found are folded away. **Add a game** is for a game
+  game to review) and the list of games, with their **cover art**: the one you chose in Steam, otherwise the one in
+  the Steam, Heroic or Lutris cache on the device, otherwise the one from the Steam website (downloaded once, in the
+  background); failing that, the game's initial. For games outside Steam, a SteamGridDB API key can be entered under
+  "Advanced". Games without saves found are folded away. **Add a game** is for a game
   SaveSync does not find on its own: choose the folder where it keeps its saves and give it a name; everything in that
   folder is backed up. On your other devices, the game shows up with **Choose the folder**: once its folder is
   chosen, its latest version is restored there (your files are copied first), and it is then backed up like the
@@ -40,7 +47,9 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   from the device there: neither its files nor its versions on the server are deleted.
 - **Automatic retrieval**: when another device has backed up more recent progress, SaveSync puts it in place on
   this one, with the game closed, if you have not played here in the meantime ("Récupéré depuis Steam Deck · il y a
-  2 min"). The server is asked every 2 min (an empty answer most of the time), at startup and as soon as it is back.
+  2 min"). The server tells the app as soon as another version arrives (recent server): retrieval happens right away.
+  Otherwise, and as a safety net, the server is asked every 2 min (every 10 min when it sends notices; an empty answer
+  most of the time), at startup and as soon as it is back.
   A freshly installed game with no save on this device gets its progress back before its first launch; a Windows game
   run with Proton must have been launched once first; a reinstalled game whose saves left with it gets them back.
   Only saves, in the game's known save folders, are put in place without you: a version containing a program, a
@@ -52,10 +61,12 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   progress (offline, for instance), both playthroughs are kept on the server, no file is replaced and the game shows
   "⚠ À vérifier". Tapping the badge opens the comparison: device, time, size and file count of each playthrough, and
   **Garder celle-ci** (keep this one). The other one stays among the versions; nothing is deleted.
-- **Settings**: server (changing server unlinks the device, nothing is deleted on the server), device name, start with
+- **Settings**: server (changing server unlinks the device, nothing is deleted on the server; **J'ai une invitation**
+  links the device to the invitation's server, after confirmation if it was linked elsewhere), device name, start with
   the computer (on by default, the app then starts hidden), "retrieve backups from your other devices automatically"
   (on by default), notifications (problems only by default, all or none; a successful retrieval is only announced in
-  "all" mode) and theme. "Advanced": Steam folder, Steam launch option, app data folder, version.
+  "all" mode) and theme. "Advanced": Steam folder, Steam launch option, SteamGridDB API key (optional, cover art for
+  games outside Steam), app data folder, version.
 
 ### Retrieving right before playing (Steam launch option)
 
@@ -70,8 +81,32 @@ At launch, SaveSync retrieves the game if needed, starts it, waits for it to end
 the game from starting: if the server does not answer within 15 s, the game starts anyway. What happened is written to
 `launch.log`, in the app data folder. The game's exit code is handed back to Steam.
 
-The interface is in French, usable with a keyboard and the Steam Deck controller (arrows, Enter, Escape), with large
-targets and a light or dark theme following the system.
+The interface is in French, usable with a keyboard (arrows, Enter, Escape) and a controller (D-pad or stick, A, B),
+with an always visible focus, large targets and a light or dark theme following the system.
+
+### In the Steam Deck's Game Mode (Decky plugin)
+
+In Game Mode, a [Decky Loader](https://decky.xyz) plugin adds SaveSync to the Quick Access Menu ("⋯" button):
+
+- the status in one line ("✓ Tout est sauvegardé · Tower · il y a 3 min", server unreachable, games to check) and
+  **Sauvegarder maintenant** (back up now);
+- the games to check, then the recent games, with their Steam artwork when available;
+- for each game: back up now, its 5 latest versions with **Restaurer** (preview, then confirmation; **Annuler la
+  restauration** puts the previous files back), the version from another device waiting to be checked, and the
+  **Deux parties différentes** screen to choose which save to keep, all with the controller;
+- for a Steam game, **Ajouter l'option de lancement**: the plugin shows the line that will be saved (your existing
+  options are kept), then applies it once you agree.
+
+The plugin only works with the app: install SaveSync and link it to your server once in Desktop Mode. If "Démarrer
+avec l'ordinateur" (start with the computer) is on, the plugin starts the app, hidden, when Game Mode starts;
+otherwise the panel offers **Démarrer SaveSync**. It only reports problems (two different saves, backup failed,
+device to link again), once each. It talks to the app only on the device itself (`127.0.0.1`), with a key renewed at
+each start and readable by your account only; it does not ask for root rights.
+
+The plugin is not in the Decky store yet. To install it from its `SaveSync-decky-<version>.zip` archive (built by the
+CI, "SaveSync-decky" artifact, or built as shown in [Development](#development)): copy it to the Deck, then, in
+Decky's settings, turn on **Developer mode**; in the **Developer** section, choose **Install Plugin from ZIP File** and
+select the archive.
 
 ## Installing the app
 
@@ -162,10 +197,11 @@ projects/
 
 | Crate | Purpose |
 |---|---|
-| `crates/savesync-agent` | App core: `detect` (games and saves), `client` (discovery, pairing, server calls), `state` (local data), `engine` (backup and game session watching), `restore` (restore, safety copies, undo), `sync` (retrieval from other devices, two different playthroughs), `launch` (Steam launch option) |
+| `crates/savesync-agent` | App core: `detect` (games and saves), `client` (discovery, pairing, server calls), `state` (local data), `engine` (backup and game session watching), `restore` (restore, safety copies, undo), `sync` (retrieval from other devices, two different playthroughs), `launch` (Steam launch option), `covers` (cover art) |
 | `crates/savesync-cli` | The `savesync` command: backup and restore from a terminal |
 | `crates/savesync-app` | Tauri 2 app (`SaveSync` binary): background agent, notification icon, commands called by the interface |
 | `ui/` | Interface in Svelte 5, Vite and TypeScript, built into `ui/dist` |
+| `decky/` | Decky Loader plugin for Game Mode: React and TypeScript panel (rollup), Python part relaying to the app |
 
 You need recent stable Rust and Node.js 22. On Linux, the app needs WebKitGTK and AppIndicator; on Debian or Ubuntu:
 
@@ -187,6 +223,16 @@ To build the installers for the current system (`target/release/bundle/`):
 
 ```bash
 cd crates/savesync-app && ../../ui/node_modules/.bin/tauri build
+```
+
+The Decky plugin is built with Node.js 22 and pnpm (version pinned in `decky/package.json`, for instance through
+`corepack enable`); the archive to install lands in `decky/out/`:
+
+```bash
+cd decky
+pnpm install --frozen-lockfile && pnpm run check && pnpm test && pnpm run build
+python3 -m unittest discover -s tests
+python3 package.py
 ```
 
 To try it without touching your data, `SAVESYNC_DATA_DIR` picks the app data folder and `SAVESYNC_STEAM_DIR` the
