@@ -318,10 +318,12 @@ fn same_game(a: &DetectedGame, b: &DetectedGame) -> bool {
     {
         return false;
     }
+    // Le dossier du lanceur est canonique : un raccourci peut garder un nom court Windows (`RUNNER~1`) ou un lien.
     let inside = |shortcut: &DetectedGame, game: &DetectedGame| {
         shortcut.source == GameSource::NonSteam
             && matches!((&shortcut.install_dir, &game.install_dir),
-                (Some(dir), Some(install)) if install.is_absolute() && dir.starts_with(install))
+                (Some(dir), Some(install)) if install.is_absolute()
+                    && real_path(dir).unwrap_or_else(|_| dir.clone()).starts_with(install))
     };
     let both = from_launcher(a) && from_launcher(b);
     let same_dir = both && a.install_dir.is_some() && a.install_dir == b.install_dir;

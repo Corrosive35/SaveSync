@@ -481,6 +481,29 @@ fn a_game_seen_twice_becomes_one_game_with_an_alias() {
     assert_eq!(game(&report, "nonsteam:sans-rapport").source, GameSource::NonSteam);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_shortcut_through_a_link_still_finds_its_game() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home/deck");
+    heroic_linux(&home);
+    std::os::unix::fs::symlink(home.join("Games/Heroic"), home.join("Lien")).unwrap();
+    let tree = SteamTree::at(&home.join(".local/share/Steam"), &home);
+    tree.login_user(12_345, "Ana", true);
+    let through_link = home.join("Lien/Petit Jeu/jeu.exe");
+    tree.shortcut(12_345, 3_000_000_002, "Mon raccourci", &through_link.to_string_lossy());
+
+    let manifest = manifest();
+    let mut options = linux_options(&home, Some(&manifest));
+    options.steam_roots = Some(vec![tree.root.clone()]);
+    let report = scan(&options);
+    assert!(!report.games.iter().any(|g| g.key == key("nonsteam:mon-raccourci")));
+    assert_eq!(
+        game(&report, "nonsteam:petit-jeu").aliases,
+        [key("nonsteam:mon-raccourci")]
+    );
+}
+
 #[test]
 fn a_prefix_shared_by_several_games_is_never_guessed() {
     let tmp = tempfile::tempdir().unwrap();
