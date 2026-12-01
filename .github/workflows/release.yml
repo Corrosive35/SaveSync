@@ -82,9 +82,48 @@ jobs:
           path: ${{ matrix.files }}
           if-no-files-found: error
 
+  decky:
+    name: Plugin Decky
+    needs: version
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: SaveSync/decky
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: SaveSync
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: SaveSync/decky/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: SaveSync/decky/pnpm-lock.yaml
+
+      - name: Le plugin a la version de l'app
+        run: |
+          version=$(python3 -I -c 'import json; print(json.load(open("package.json"))["version"])')
+          test "${GITHUB_REF_NAME}" = "v${version}"
+
+      - name: Archive du plugin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          python3 -I package.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: decky
+          path: SaveSync/decky/out/*.zip
+          if-no-files-found: error
+
   release:
     name: Release GitHub
-    needs: installers
+    needs: [installers, decky]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -100,6 +139,7 @@ jobs:
           cat > notes.md <<EOF
           - **Windows 10/11** : \`SaveSync_*_x64-setup.exe\` (installation sans droits d'administrateur).
           - **Linux, Steam Deck** : \`SaveSync_*.AppImage\` (ou \`.deb\` pour Debian / Ubuntu).
+          - **Mode Jeu du Steam Deck** : \`SaveSync-decky-*.zip\`, à installer dans Decky Loader (avec l'AppImage).
 
           SaveSync a besoin d'un serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server) ${GITHUB_REF_NAME} :
           image Docker \`ghcr.io/corrosive35/savesync-server:${GITHUB_REF_NAME#v}\`.

@@ -6,8 +6,8 @@ Application de bureau qui **sauvegarde automatiquement les saves de vos jeux PC*
 propre serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). Elle garde leurs versions et remet
 tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamOS compris.
 
-> **État : version 0.1.0 publiée ; préversion de test 0.2.0-beta.1** (récupération automatique entre vos appareils,
-> autres lanceurs, registre Windows), à utiliser avec SaveSync-Server 0.2.0-beta.1. L'application avec son interface graphique fonctionne
+> **État : version 0.1.0 publiée ; préversion de test 0.2.0-beta.2** (récupération automatique entre vos appareils,
+> autres lanceurs, registre Windows, invitations, plugin Steam Deck), à utiliser avec SaveSync-Server 0.2.0-beta.2. L'application avec son interface graphique fonctionne
 > de bout en bout : trouver et relier votre serveur, sauvegarder chaque jeu à sa fermeture, consulter ses versions,
 > restaurer et annuler, et tout restaurer sur un nouvel appareil. Elle n'a pas encore été essayée sur un vrai PC
 > Windows ni sur un vrai Steam Deck. La commande `savesync`
