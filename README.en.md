@@ -6,8 +6,8 @@ Desktop app that **automatically backs up the saves of your PC games**, Steam an
 [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). It keeps their versions and puts everything back
 in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 
-> **Status: version 0.1.0 released; 0.2.0-beta.2 test pre-release** (automatic retrieval between your devices, other
-> launchers, Windows registry, invitations, Steam Deck plugin), to use with SaveSync-Server 0.2.0-beta.2. The app and its graphical interface work end to end:
+> **Status: version 0.1.0 released; 0.2.0-beta.3 test pre-release** (automatic retrieval between your devices, other
+> launchers, Windows registry, invitations, Steam Deck plugin, automatic updates), to use with SaveSync-Server 0.2.0-beta.3. The app and its graphical interface work end to end:
 > finding and linking your server, backing up each game when it closes, browsing its versions, restoring and undoing,
 > and restoring everything on a new device. It has not been tried on a real Windows PC or a real
 > Steam Deck yet. The `savesync` command (see [The savesync command](#the-savesync-command))
