@@ -40,10 +40,20 @@ mod tests;
 const MANIFEST_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const MANIFEST_RECHECK: Duration = Duration::from_secs(6 * 3600);
 const REFRESH_ONLINE: Duration = Duration::from_secs(5 * 60);
+/// Flux d'événements ouvert : la surveillance relit déjà la liste des jeux à chaque changement.
+const REFRESH_LIVE: Duration = Duration::from_secs(30 * 60);
 const REFRESH_OFFLINE: Duration = Duration::from_secs(60);
 const SERVER_FRESH: Duration = Duration::from_secs(30);
 /// Au-delà, une partie fermée sans sauvegarde (jeu sans saves connues) ne compte plus comme « en cours ».
 const STOPPED_GRACE: Duration = Duration::from_secs(60);
+
+fn refresh_pause(inner: &Inner) -> Duration {
+    match (inner.reachable, inner.live) {
+        (Some(false), _) => REFRESH_OFFLINE,
+        (_, true) => REFRESH_LIVE,
+        _ => REFRESH_ONLINE,
+    }
+}
 
 pub trait Events: Send + Sync + 'static {
     fn status(&self, status: &StatusView);
@@ -80,6 +90,7 @@ struct Inner {
     server: Option<(Vec<GameSummary>, Instant)>,
     server_stale: bool,
     reachable: Option<bool>,
+    live: bool,
     needs_user: Option<String>,
     busy: BTreeMap<GameKey, String>,
     retrieving: BTreeMap<GameKey, String>,
@@ -111,6 +122,7 @@ pub struct Agent {
     manifest_ready: tokio::sync::Mutex<bool>,
     inner: Mutex<Inner>,
     batch: AtomicBool,
+    live_closed: tokio::sync::Notify,
 }
 
 struct BatchGuard<'a>(&'a AtomicBool);
@@ -139,6 +151,7 @@ impl Agent {
             manifest_ready: tokio::sync::Mutex::new(false),
             inner: Mutex::new(Inner::default()),
             batch: AtomicBool::new(false),
+            live_closed: tokio::sync::Notify::new(),
         });
         agent.lock().link = link;
         Ok(agent)
@@ -236,12 +249,11 @@ impl Agent {
         let mut manifest_checked = Instant::now();
         loop {
             self.refresh_server().await;
-            let pause = if self.lock().reachable == Some(false) {
-                REFRESH_OFFLINE
-            } else {
-                REFRESH_ONLINE
-            };
-            tokio::time::sleep(pause).await;
+            let pause = refresh_pause(&self.lock());
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                () = self.live_closed.notified() => {}
+            }
             if manifest_checked.elapsed() >= MANIFEST_RECHECK {
                 manifest_checked = Instant::now();
                 self.load_manifest().await;
@@ -283,7 +295,9 @@ impl Agent {
     }
 
     fn stop_watch(&self) {
-        if let Some((stop, handle)) = self.lock().watch.take() {
+        let mut inner = self.lock();
+        inner.live = false;
+        if let Some((stop, handle)) = inner.watch.take() {
             let _ = stop.send(());
             handle.abort();
         }
@@ -548,6 +562,24 @@ impl Agent {
         self.events.status(&status);
     }
 
+    /// Ni sauvegarde, ni récupération, ni restauration en cours, ni partie tout juste fermée.
+    pub fn idle(&self) -> bool {
+        let mut inner = self.lock();
+        inner
+            .stopped
+            .retain(|_, at| at.elapsed() < self.watch_config.quiet + STOPPED_GRACE);
+        inner.busy.is_empty()
+            && inner.retrieving.is_empty()
+            && inner.restoring.is_none()
+            && inner.stopped.is_empty()
+            && !self.batch.load(Ordering::SeqCst)
+    }
+
+    /// Une sonde en échec compte comme un jeu ouvert.
+    pub fn game_running(&self) -> bool {
+        (self.probe)().running().map_or(true, |running| !running.is_empty())
+    }
+
     fn set_busy(&self, game: &DetectedGame, busy: bool) {
         {
             let mut inner = self.lock();
@@ -591,6 +623,13 @@ impl Agent {
                 if !self.record_check(report) {
                     return;
                 }
+            }
+            WatchEvent::Live(open) => {
+                let was = std::mem::replace(&mut self.lock().live, open);
+                if was && !open {
+                    self.live_closed.notify_one();
+                }
+                return;
             }
             WatchEvent::ProbeFailed(error) => eprintln!("Surveillance des parties impossible : {error}"),
             WatchEvent::ScanFailed(error) => eprintln!("Recherche des jeux impossible : {error}"),

@@ -10,6 +10,7 @@
   import Confirm from './Confirm.svelte';
   import Header from './Header.svelte';
   import Icon from './Icon.svelte';
+  import Updates from './Updates.svelte';
 
   let {
     onBack,
@@ -303,6 +304,7 @@
           {/if}
           {#if gridError}<p class="error small" role="alert">{gridError}</p>{/if}
         </div>
+        <Updates />
         <button onclick={() => api.openDataFolder().catch((e) => showToast({ message: errorText(e), error: true }))}>
           <Icon name="folder" />
           {t.openDataFolder}

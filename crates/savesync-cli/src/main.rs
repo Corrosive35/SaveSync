@@ -859,6 +859,7 @@ impl App {
                     }
                 }
             }
+            WatchEvent::Live(_) => {}
             WatchEvent::ProbeFailed(error) => println!("Surveillance des parties impossible : {error}"),
             WatchEvent::ScanFailed(error) => println!("Recherche des jeux impossible : {error}"),
         };

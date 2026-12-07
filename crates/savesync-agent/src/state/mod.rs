@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use savesync_core::ids::{DeviceId, ServerId};
 use savesync_core::pairing::CertFingerprint;
 use savesync_core::snapshot::Entry;
-use savesync_core::{GameKey, Sha256, SnapshotId, SnapshotReason, UnixMillis};
+use savesync_core::{GameKey, Sha256, SnapshotId, SnapshotReason, UnixMillis, UploadId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -29,6 +29,8 @@ const SCHEMA_VERSION: i64 = 1;
 const HASH_CACHE_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 /// Un autre processus peut être en train de préparer : seul un dossier ancien est orphelin.
 const ORPHAN_STAGING_AGE: Duration = Duration::from_secs(3600);
+/// Le serveur abandonne une session après 24 h sans activité.
+const PENDING_UPLOAD_TTL: Duration = Duration::from_secs(2 * 24 * 3600);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (
@@ -69,6 +71,13 @@ CREATE TABLE IF NOT EXISTS retrievals (
     seq INTEGER NOT NULL,
     device_name TEXT,
     at_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS uploads (
+    sha256 TEXT PRIMARY KEY,
+    upload_id TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
 ) STRICT;
 ";
 
@@ -133,6 +142,14 @@ pub struct Retrieval {
     pub at_ms: UnixMillis,
 }
 
+/// Envoi par morceaux en cours : `position` est la dernière confirmée par le serveur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingUpload {
+    pub id: UploadId,
+    pub size: u64,
+    pub position: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobSource {
     pub sha256: Sha256,
@@ -186,6 +203,8 @@ impl LocalState {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let expired = UnixMillis::now().0 - HASH_CACHE_TTL.as_millis() as i64;
         conn.execute("DELETE FROM hash_cache WHERE used_at_ms < ?1", [expired])?;
+        let stale = UnixMillis::now().0 - PENDING_UPLOAD_TTL.as_millis() as i64;
+        conn.execute("DELETE FROM uploads WHERE updated_at_ms < ?1", [stale])?;
         let state = Self {
             dir: dir.to_path_buf(),
             conn: Mutex::new(conn),
@@ -226,6 +245,7 @@ impl LocalState {
         if previous.is_some_and(|p| p.server_id != link.server_id) {
             tx.execute("DELETE FROM heads", [])?;
             tx.execute("DELETE FROM retrievals", [])?;
+            tx.execute("DELETE FROM uploads", [])?;
         }
         tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -247,7 +267,49 @@ impl LocalState {
         tx.execute("DELETE FROM settings WHERE key = ?1", [LINK_KEY])?;
         tx.execute("DELETE FROM heads", [])?;
         tx.execute("DELETE FROM retrievals", [])?;
+        tx.execute("DELETE FROM uploads", [])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_upload(&self, hash: &Sha256) -> Result<Option<PendingUpload>, StateError> {
+        let row: Option<(String, i64, i64)> = self
+            .conn()
+            .query_row(
+                "SELECT upload_id, size, position FROM uploads WHERE sha256 = ?1",
+                [hash.to_hex()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(id, size, position)| {
+            Ok(PendingUpload {
+                id: id.parse().map_err(|_| StateError::Corrupt(format!("envoi {id}")))?,
+                size: u64::try_from(size).unwrap_or_default(),
+                position: u64::try_from(position).unwrap_or_default(),
+            })
+        })
+        .transpose()
+    }
+
+    pub fn save_pending_upload(&self, hash: &Sha256, upload: &PendingUpload) -> Result<(), StateError> {
+        self.conn().execute(
+            "INSERT INTO uploads (sha256, upload_id, size, position, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (sha256) DO UPDATE SET upload_id = excluded.upload_id, size = excluded.size, \
+             position = excluded.position, updated_at_ms = excluded.updated_at_ms",
+            params![
+                hash.to_hex(),
+                upload.id.to_string(),
+                to_i64(upload.size),
+                to_i64(upload.position),
+                UnixMillis::now().0
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_pending_upload(&self, hash: &Sha256) -> Result<(), StateError> {
+        self.conn()
+            .execute("DELETE FROM uploads WHERE sha256 = ?1", [hash.to_hex()])?;
         Ok(())
     }
 

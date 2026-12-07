@@ -602,3 +602,31 @@ async fn two_different_games_are_announced_once_until_the_choice_is_made() {
         "nouveau désaccord après le choix"
     );
 }
+
+#[test]
+fn server_refreshes_are_spaced_while_events_flow() {
+    let mut inner = Inner {
+        reachable: Some(true),
+        ..Inner::default()
+    };
+    assert_eq!(refresh_pause(&inner), REFRESH_ONLINE);
+    inner.live = true;
+    assert_eq!(refresh_pause(&inner), REFRESH_LIVE);
+    inner.reachable = Some(false);
+    assert_eq!(refresh_pause(&inner), REFRESH_OFFLINE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_watch_no_longer_counts_as_a_live_stream() {
+    let fixture = Fixture::new();
+    let agent = Agent::new(fixture.config(), Arc::new(Recorder::default()), Handle::current()).unwrap();
+    agent.lock().reachable = Some(true);
+    agent.on_watch_event(WatchEvent::Live(true));
+    assert_eq!(refresh_pause(&agent.lock()), REFRESH_LIVE);
+    agent.shutdown();
+    assert_eq!(
+        refresh_pause(&agent.lock()),
+        REFRESH_ONLINE,
+        "un nouveau serveur sans flux d'événements est relu toutes les 5 min"
+    );
+}

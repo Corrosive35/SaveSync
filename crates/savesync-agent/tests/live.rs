@@ -114,11 +114,15 @@ async fn a_device_retrieves_at_once_when_the_server_says_so() {
         "bien avant la vérification périodique (1 h)"
     );
     let mut retrieved = 0;
+    let mut live = Vec::new();
     while retrieved < 2 {
         let event = tokio::time::timeout(Duration::from_secs(10), received.recv())
             .await
             .expect("compte rendu des récupérations")
             .unwrap();
+        if let WatchEvent::Live(open) = event {
+            live.push(open);
+        }
         if let WatchEvent::Checked(report) = event {
             retrieved += report
                 .outcomes
@@ -159,12 +163,16 @@ async fn a_device_retrieves_at_once_when_the_server_says_so() {
         .await
         .unwrap();
     assert!(revoked.status().is_success());
+    assert_eq!(live, [true], "l'agent apprend que le flux est ouvert");
     let start = Instant::now();
     let unauthorized = loop {
         let event = tokio::time::timeout(Duration::from_secs(10), received.recv())
             .await
             .expect("vérification après le retrait")
             .unwrap();
+        if let WatchEvent::Live(open) = event {
+            live.push(open);
+        }
         if let WatchEvent::Checked(report) = event
             && let Some(error) = report.error
         {
@@ -178,6 +186,15 @@ async fn a_device_retrieves_at_once_when_the_server_says_so() {
         state.events.clients() == 0
     })
     .await;
+    while live.last() != Some(&false) {
+        let event = tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("fermeture du flux signalée")
+            .unwrap();
+        if let WatchEvent::Live(open) = event {
+            live.push(open);
+        }
+    }
 
     let _ = halt.send(());
     watcher.await.unwrap();

@@ -10,6 +10,7 @@ mod settings;
 mod status;
 mod text;
 mod tray;
+mod updates;
 mod view;
 
 use std::ffi::OsString;
@@ -84,6 +85,7 @@ fn setup(app: &mut App, runtime: tokio::runtime::Handle, hidden: bool) -> Result
     app.manage(Arc::clone(&agent));
     app.manage(Arc::new(covers::Covers::new(Host::current()?, &agent)));
     invite::setup(app);
+    let hidden = updates::setup(app, &agent, hidden);
 
     match tray::create(&handle) {
         Ok(ready) => {
@@ -197,6 +199,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol(covers::SCHEME, covers::protocol)
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
@@ -237,6 +240,10 @@ fn main() {
             invite::accept_invitation,
             covers::cover_settings,
             covers::set_steamgriddb_key,
+            updates::update_status,
+            updates::check_update,
+            updates::install_update,
+            updates::set_prerelease,
         ])
         .setup(move |app| setup(app, handle, hidden))
         .on_window_event(|window, event| {

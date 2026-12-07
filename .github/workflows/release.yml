@@ -5,14 +5,16 @@ on:
     tags: ["v*.*.*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   version:
     name: Le tag correspond à la version de l'app
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           echo "tag : ${GITHUB_REF_NAME} · version : ${version}"
@@ -28,29 +30,34 @@ jobs:
             bundles: appimage,deb
             files: |
               SaveSync/target/release/bundle/appimage/*.AppImage
+              SaveSync/target/release/bundle/appimage/*.AppImage.sig
               SaveSync/target/release/bundle/deb/*.deb
           - os: windows-latest
             bundles: nsis
-            files: SaveSync/target/release/bundle/nsis/*.exe
+            files: |
+              SaveSync/target/release/bundle/nsis/*.exe
+              SaveSync/target/release/bundle/nsis/*.exe.sig
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: SaveSync
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: SaveSync
+          persist-credentials: false
 
       # Même tag côté serveur : l'app publiée embarque le contrat de la version correspondante.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: Corrosive35/SaveSync-Server
           ref: ${{ github.ref_name }}
           path: SaveSync-Server
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -68,15 +75,25 @@ jobs:
           npm ci
           npm run build
 
+      # Sans le secret, les Releases continuent de sortir, sans fichiers de mise à jour.
       - name: Installeurs
         working-directory: SaveSync/crates/savesync-app
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
           NO_STRIP: true
-        run: ../../ui/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          updater=()
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            updater=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          else
+            echo "::warning title=Mises à jour automatiques::Secret TAURI_SIGNING_PRIVATE_KEY absent : installeurs publiés sans fichiers de mise à jour."
+          fi
+          ../../ui/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }} "${updater[@]}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installers-${{ matrix.os }}
           path: ${{ matrix.files }}
@@ -90,15 +107,16 @@ jobs:
       run:
         working-directory: SaveSync/decky
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           path: SaveSync
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           package_json_file: SaveSync/decky/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: pnpm
@@ -115,7 +133,7 @@ jobs:
           pnpm run build
           python3 -I package.py
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: decky
           path: SaveSync/decky/out/*.zip
@@ -125,11 +143,40 @@ jobs:
     name: Release GitHub
     needs: [installers, decky]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: prerelease-channel
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: SaveSync
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            crates/savesync-app/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
+
+      # Chaque signature est vérifiée avec la clé publique embarquée dans l'app : un mauvais secret bloque ici.
+      - name: Fichier de mise à jour
+        id: updater
+        shell: bash
+        run: |
+          if ! find dist -name '*.sig' | grep -q .; then
+            echo "::warning title=Mises à jour automatiques::Installeurs non signés : cette version ne sera pas proposée aux appareils."
+            exit 0
+          fi
+          python3 -I SaveSync/.github/scripts/latest_json.py build \
+            --version "${GITHUB_REF_NAME#v}" \
+            --dist dist \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+            --config SaveSync/crates/savesync-app/tauri.conf.json \
+            --out latest.json
+          echo "manifest=latest.json" >> "$GITHUB_OUTPUT"
 
       - name: Création de la release
         shell: bash
@@ -140,14 +187,42 @@ jobs:
           - **Windows 10/11** : \`SaveSync_*_x64-setup.exe\` (installation sans droits d'administrateur).
           - **Linux, Steam Deck** : \`SaveSync_*.AppImage\` (ou \`.deb\` pour Debian / Ubuntu).
           - **Mode Jeu du Steam Deck** : \`SaveSync-decky-*.zip\`, à installer dans Decky Loader (avec l'AppImage).
+          - **Mises à jour** : installé par l'AppImage ou l'installeur Windows, SaveSync se met à jour tout seul. Le \`.deb\` et le plugin Decky se réinstallent à la main.
 
           SaveSync a besoin d'un serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server) ${GITHUB_REF_NAME} :
           image Docker \`ghcr.io/corrosive35/savesync-server:${GITHUB_REF_NAME#v}\`.
           EOF
-          mapfile -t files < <(find dist -type f | sort)
+          mapfile -t files < <(find dist -type f ! -name '*.sig' | sort)
+          [[ -f latest.json ]] && files+=(latest.json)
           prerelease=()
           [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
           gh release create "$GITHUB_REF_NAME" "${files[@]}" "${prerelease[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "SaveSync $GITHUB_REF_NAME" \
             --notes-file notes.md
+
+      # Release fixe : releases/latest ignore les préversions. Un testeur reçoit aussi les versions stables plus récentes.
+      - name: Canal des préversions
+        if: steps.updater.outputs.manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          channel=prerelease-channel
+          if ! gh release view "$channel" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$channel" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
+              --title "Canal des préversions (fichier de mise à jour)" \
+              --notes "Fichier lu par SaveSync quand « Recevoir les préversions » est activé. Rien à télécharger ici : les installeurs sont dans la Release de chaque version."
+          fi
+          mkdir -p current
+          # Un échec de lecture ne doit jamais passer pour un canal vide : la version annoncée pourrait reculer.
+          assets=$(gh release view "$channel" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if grep -qx latest.json <<< "$assets"; then
+            gh release download "$channel" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir current
+          fi
+          newer=$(python3 -I SaveSync/.github/scripts/latest_json.py newer latest.json current/latest.json)
+          if [ "$newer" = true ]; then
+            gh release upload "$channel" latest.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            echo "Le canal des préversions annonce déjà une version plus récente : inchangé."
+          fi

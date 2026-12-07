@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import pwd
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -80,15 +82,15 @@ class AccessFile(unittest.TestCase):
         self.dir.cleanup()
 
     def test_reads_a_private_file(self):
-        write(self.path, json.dumps({"port": 4242, "token": TOKEN, "executable": "/opt/SaveSync.AppImage"}))
+        write(self.path, json.dumps({"port": 4242, "token": TOKEN, "pid": 77, "executable": "/opt/SaveSync.AppImage"}))
         access = backend.read_access(self.path, self.uid)
-        self.assertEqual(access, {"port": 4242, "token": TOKEN, "executable": "/opt/SaveSync.AppImage"})
+        self.assertEqual(access, {"port": 4242, "token": TOKEN, "pid": 77, "executable": "/opt/SaveSync.AppImage"})
 
     def test_missing_file_means_never_started(self):
         self.assertIsNone(backend.read_access(self.path, self.uid))
 
     def test_refuses_what_others_could_have_written_or_read(self):
-        write(self.path, json.dumps({"port": 4242, "token": TOKEN}), mode=0o644)
+        write(self.path, json.dumps({"port": 4242, "token": TOKEN, "pid": 77}), mode=0o644)
         with self.assertRaises(backend.Unavailable):
             backend.read_access(self.path, self.uid)
         os.chmod(self.path, 0o600)
@@ -100,8 +102,11 @@ class AccessFile(unittest.TestCase):
             backend.read_access(link, self.uid)
 
     def test_refuses_a_malformed_file(self):
-        for content in ("{", json.dumps({"port": 0, "token": TOKEN}), json.dumps({"port": 1, "token": "court"}),
-                        json.dumps({"port": 1, "token": TOKEN.upper()}), json.dumps([1, 2])):
+        for content in ("{", json.dumps({"port": 0, "token": TOKEN, "pid": 7}),
+                        json.dumps({"port": 1, "token": "court", "pid": 7}),
+                        json.dumps({"port": 1, "token": TOKEN.upper(), "pid": 7}), json.dumps([1, 2]),
+                        json.dumps({"port": 1, "token": TOKEN}), json.dumps({"port": 1, "token": TOKEN, "pid": True}),
+                        json.dumps({"port": 1, "token": TOKEN, "pid": 0})):
             write(self.path, content)
             with self.assertRaises(backend.Unavailable, msg=content):
                 backend.read_access(self.path, self.uid)
@@ -185,6 +190,69 @@ class Requests(unittest.TestCase):
         with self.assertRaises(backend.Unavailable) as error:
             backend.request(closed, "GET", "/v1/status", timeout=2)
         self.assertEqual(str(error.exception), backend.NOT_RUNNING)
+
+
+class ListeningProcess(unittest.TestCase):
+    """Le jeton ne part que vers le processus noté dans le fichier d'accès, à l'écoute sous ce compte."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAgent)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        FakeAgent.seen.clear()
+        self.dir = tempfile.TemporaryDirectory()
+        self.saved = os.environ.get("DECKY_USER_HOME")
+        os.environ["DECKY_USER_HOME"] = self.dir.name
+
+    def tearDown(self):
+        if self.saved is None:
+            os.environ.pop("DECKY_USER_HOME", None)
+        else:
+            os.environ["DECKY_USER_HOME"] = self.saved
+        self.dir.cleanup()
+
+    def access(self, pid, port=None):
+        return {"port": port or self.port, "token": TOKEN, "pid": pid, "executable": None}
+
+    def test_only_the_named_process_of_this_account(self):
+        uid = os.getuid()
+        self.assertTrue(backend.app_listens(self.access(os.getpid()), uid))
+        self.assertFalse(backend.app_listens(self.access(os.getpid()), uid + 1), "autre compte")
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertFalse(backend.app_listens(self.access(other.pid), uid), "autre processus")
+        finally:
+            other.kill()
+            other.wait()
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        free = closed.getsockname()[1]
+        closed.close()
+        self.assertFalse(backend.app_listens(self.access(os.getpid(), free), uid), "port libre")
+
+    def test_agent_never_sends_the_token_to_another_process(self):
+        agent = backend.Agent()
+        path = agent.access_path({})
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            write(path, json.dumps(self.access(other.pid)))
+            with self.assertRaises(backend.Unavailable):
+                agent.call("GET", "/v1/status", timeout=5)
+        finally:
+            other.kill()
+            other.wait()
+        self.assertEqual(FakeAgent.seen, [], "rien n'a été envoyé")
+        write(path, json.dumps(self.access(os.getpid())))
+        self.assertEqual(agent.call("GET", "/v1/status", timeout=5), {"health": "up_to_date"})
 
 
 class Inputs(unittest.TestCase):

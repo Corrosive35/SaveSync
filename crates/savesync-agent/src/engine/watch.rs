@@ -236,6 +236,8 @@ pub enum WatchEvent {
         name: String,
     },
     Checked(CheckReport),
+    /// Flux d'événements du serveur ouvert ou fermé : les vérifications périodiques peuvent s'espacer.
+    Live(bool),
     ProbeFailed(String),
     ScanFailed(String),
 }
@@ -269,6 +271,7 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
     let mut scheduler = Scheduler::new(config.clone(), Instant::now());
     let mut checker = Checker::new();
     let mut probe_failed = false;
+    let mut live = false;
     let check_gap = sync
         .as_ref()
         .and_then(|s| s.live.as_ref())
@@ -372,10 +375,15 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                         if signal.wants_check() {
                             scheduler.check_after_event(now, check_gap);
                         }
-                        match signal {
-                            Live::Open => scheduler.set_live(now, true),
-                            Live::Closed | Live::Unsupported | Live::Refused(_) => scheduler.set_live(now, false),
-                            Live::Event(_) => {}
+                        let open = match signal {
+                            Live::Open => true,
+                            Live::Closed | Live::Unsupported | Live::Refused(_) => false,
+                            Live::Event(_) => continue,
+                        };
+                        scheduler.set_live(now, open);
+                        if open != live {
+                            live = open;
+                            on_event(WatchEvent::Live(open));
                         }
                     }
                 }

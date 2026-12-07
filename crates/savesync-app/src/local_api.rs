@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Path as Segment, Request, State};
 use axum::http::{StatusCode, header};
@@ -9,6 +10,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -21,6 +25,7 @@ pub const ACCESS_FILE: &str = "local-api.json";
 pub const RECENT_VERSIONS: usize = 5;
 const ACCESS_VERSION: u32 = 1;
 const MAX_BODY: usize = 16 * 1024;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const REFUSED: &str = "Accès refusé.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +111,14 @@ struct VersionChoice {
 
 /// Le port est choisi par le système : seul le fichier d'accès, privé, permet de le joindre.
 pub async fn start(agent: Arc<Agent>, executable: Option<PathBuf>) -> io::Result<SocketAddr> {
+    start_with(agent, executable, HEADER_TIMEOUT).await
+}
+
+async fn start_with(
+    agent: Arc<Agent>,
+    executable: Option<PathBuf>,
+    header_timeout: Duration,
+) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let token = new_token()?;
@@ -125,13 +138,30 @@ pub async fn start(agent: Arc<Agent>, executable: Option<PathBuf>) -> io::Result
             format!("localhost:{}", addr.port()),
         ],
     });
-    let app = router(agent, guard);
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
-            eprintln!("Accès pour le mode Jeu interrompu : {error}");
-        }
-    });
+    tokio::spawn(serve(listener, router(agent, guard), header_timeout));
     Ok(addr)
+}
+
+/// Une connexion qui n'envoie pas ses en-têtes est fermée : elle ne garde pas une tâche indéfiniment.
+async fn serve(listener: TcpListener, app: Router, header_timeout: Duration) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                eprintln!("Accès pour le mode Jeu : connexion refusée ({error})");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let service = TowerToHyperService::new(app.clone());
+        tokio::spawn(async move {
+            let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_timeout)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
 }
 
 fn router(agent: Arc<Agent>, guard: Arc<Guard>) -> Router {

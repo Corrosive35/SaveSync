@@ -101,7 +101,8 @@ The plugin only works with the app: install SaveSync and link it to your server 
 avec l'ordinateur" (start with the computer) is on, the plugin starts the app, hidden, when Game Mode starts;
 otherwise the panel offers **Démarrer SaveSync**. It only reports problems (two different saves, backup failed,
 device to link again), once each. It talks to the app only on the device itself (`127.0.0.1`), with a key renewed at
-each start and readable by your account only; it does not ask for root rights.
+each start and readable by your account only, and only after checking that the app itself is the one answering; it
+does not ask for root rights.
 
 The plugin is not in the Decky store yet. To install it from its `SaveSync-decky-<version>.zip` archive (built by the
 CI, "SaveSync-decky" artifact, or built as shown in [Development](#development)): copy it to the Deck, then, in
@@ -117,6 +118,24 @@ Download the installer of the latest version from the
   rights. WebView2, present on up-to-date Windows 10 and 11, is installed when missing.
 - **Linux and SteamOS**: `SaveSync_<version>_amd64.AppImage`, an AppImage (make it executable, then run it; on the Steam Deck, in Desktop
   mode) and a `.deb` package.
+
+### Updates
+
+Installed from the AppImage or the Windows installer, SaveSync updates itself. It checks shortly after starting, then
+twice a day, and only installs a new version when no game is running, nothing is in progress (backup, retrieval,
+restore) and its window is closed. It then restarts on its own and tells you with a notification: "SaveSync a été mis à
+jour en x.y.z". Every update is signed by the project; an unsigned version, or one older than the installed version,
+is refused.
+
+- **Pre-releases**: Réglages › Avancé › "Recevoir les préversions" (Settings › Advanced › receive pre-releases). A
+  pre-release installed by hand turns them on. If you turn them off, you keep your version until the next stable
+  version: never a step back.
+- **Rechercher une mise à jour** (check for an update, in Settings › Advanced) checks right away and offers "Installer
+  maintenant" (install now).
+- **`.deb` package**: no automatic update (it would need administrator rights). SaveSync tells you when a new version
+  is out and offers its download page in Settings › Advanced; install the new `.deb` like the first one.
+- **Decky plugin**: Decky Loader only updates plugins from its store. Install the plugin archive again when the release
+  notes ask for it.
 
 ## What SaveSync detects
 
@@ -235,6 +254,14 @@ python3 -m unittest discover -s tests
 python3 package.py
 ```
 
+Releasing: push a `vX.Y.Z` tag matching the version in `Cargo.toml` and `decky/package.json` (a tag containing `-`
+publishes a pre-release). The workflow attaches the installers, the plugin archive and the `latest.json` update file to
+the Release, then updates the pre-release channel. Updates are signed with the private key stored in the repository
+secret `TAURI_SIGNING_PRIVATE_KEY` (Settings › Secrets and variables › Actions; add `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+if the key has a password). It must match the public key in `crates/savesync-app/tauri.conf.json`, otherwise the
+release stops. Without this secret, the Release ships without automatic updates. Keep an offline copy of the private
+key: without it, no update can be signed anymore.
+
 To try it without touching your data, `SAVESYNC_DATA_DIR` picks the app data folder and `SAVESYNC_STEAM_DIR` the
 Steam folder.
 
@@ -272,7 +299,8 @@ checked before it is put in place, and everything is put back as it was if somet
 restored into a game run with Proton, and the other way around.
 
 `--steam folder` sets the Steam folder if it is not found. Only changed files are sent; if the server cannot be
-reached, the backup is kept on the device and sent later. The device's access to the server is stored in the system
+reached, the backup is kept on the device and sent later. A file of 32 MB or more is sent in chunks when the server
+allows it: after a drop, sleep mode or a restart, the upload resumes where it stopped. The device's access to the server is stored in the system
 keyring, or failing that in a file only your account can read. App data lives in `%LOCALAPPDATA%\SaveSync` (Windows)
 or `~/.local/share/savesync` (Linux); the `SAVESYNC_DATA_DIR` variable picks another folder, for example for a trial.
 

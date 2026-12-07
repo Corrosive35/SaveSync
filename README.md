@@ -110,8 +110,8 @@ Le plugin ne fonctionne qu'avec l'application : installez SaveSync et reliez-le 
 mode Bureau. Si « Démarrer avec l'ordinateur » est activé, le plugin démarre l'application, cachée, au début du mode
 Jeu ; sinon, le panneau propose **Démarrer SaveSync**. Il ne signale que les problèmes (deux parties différentes,
 sauvegarde impossible, appareil à relier), une fois chacun. Il parle à l'application seulement sur l'appareil
-lui-même (`127.0.0.1`), avec une clé renouvelée à chaque démarrage et lisible par votre compte seul ; il ne demande pas
-les droits root.
+lui-même (`127.0.0.1`), avec une clé renouvelée à chaque démarrage et lisible par votre compte seul, et seulement
+après avoir vérifié que c'est bien l'application qui répond ; il ne demande pas les droits root.
 
 Le plugin n'est pas encore dans le magasin de Decky. Pour l'installer depuis son archive `SaveSync-decky-<version>.zip`
 (produite par la CI, artefact « SaveSync-decky », ou construite comme indiqué dans [Développer](#développer)) :
@@ -128,6 +128,24 @@ Téléchargez l'installeur de la dernière version dans les
   d'administrateur. WebView2, présent sur Windows 10 et 11 à jour, est installé au besoin.
 - **Linux et SteamOS** : `SaveSync_<version>_amd64.AppImage`, une AppImage (rendez-la exécutable, puis lancez-la ; sur le Steam Deck, en
   mode Bureau) et un paquet `.deb`.
+
+### Mises à jour
+
+Installé par l'AppImage ou par l'installeur Windows, SaveSync se met à jour tout seul. Il vérifie peu après son
+démarrage puis deux fois par jour, et n'installe une nouvelle version que si aucun jeu n'est ouvert, que rien n'est en
+cours (sauvegarde, récupération, restauration) et que sa fenêtre est fermée. Il redémarre alors de lui-même et vous
+prévient d'une notification : « SaveSync a été mis à jour en x.y.z ». Chaque mise à jour est signée par le projet ;
+une version non signée, ou plus ancienne que celle installée, est refusée.
+
+- **Préversions** : Réglages › Avancé › « Recevoir les préversions ». Une préversion installée à la main les active
+  d'office. Si vous les désactivez, vous gardez votre version jusqu'à la version stable suivante : jamais de retour en
+  arrière.
+- **Rechercher une mise à jour** (Réglages › Avancé) vérifie tout de suite et propose « Installer maintenant ».
+- **Paquet `.deb`** : pas de mise à jour automatique (elle demanderait les droits d'administrateur). SaveSync vous
+  prévient quand une nouvelle version sort et propose sa page de téléchargement dans Réglages › Avancé ; installez le
+  nouveau `.deb` comme le premier.
+- **Plugin Decky** : Decky Loader ne met à jour que les plugins de son magasin. Réinstallez l'archive du plugin quand
+  les notes de version le demandent.
 
 ## Ce que SaveSync détecte
 
@@ -248,6 +266,14 @@ python3 -m unittest discover -s tests
 python3 package.py
 ```
 
+Publier une version : poussez un tag `vX.Y.Z` égal à la version de `Cargo.toml` et de `decky/package.json` (un tag
+contenant `-` publie une préversion). Le workflow joint à la Release les installeurs, l'archive du plugin et le fichier
+de mise à jour `latest.json`, puis met à jour le canal des préversions. Les mises à jour sont signées avec la clé privée
+rangée dans le secret `TAURI_SIGNING_PRIVATE_KEY` du dépôt (Settings › Secrets and variables › Actions ; ajoutez
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` si la clé a un mot de passe). Elle doit correspondre à la clé publique de
+`crates/savesync-app/tauri.conf.json`, sinon la publication s'arrête. Sans ce secret, la Release sort sans mise à jour
+automatique. Gardez une copie de la clé privée hors ligne : sans elle, plus aucune mise à jour ne peut être signée.
+
 Pour un essai sans toucher à vos données, `SAVESYNC_DATA_DIR` choisit le dossier des données de l'app et
 `SAVESYNC_STEAM_DIR` le dossier de Steam.
 
@@ -285,7 +311,9 @@ restauration est refusée si le serveur ne répond pas ; les fichiers remplacés
 tout est remis comme avant en cas d'échec. Une save Windows se restaure dans un jeu lancé avec Proton, et inversement.
 
 `--steam dossier` indique le dossier de Steam s'il n'est pas trouvé. Seuls les fichiers modifiés sont envoyés ; si le
-serveur est injoignable, la sauvegarde est gardée sur l'appareil et part plus tard. L'accès de l'appareil au serveur
+serveur est injoignable, la sauvegarde est gardée sur l'appareil et part plus tard. Un fichier de 32 Mo ou plus part en
+morceaux quand le serveur le permet : après une coupure, une mise en veille ou un redémarrage, l'envoi reprend là où il
+s'était arrêté. L'accès de l'appareil au serveur
 est rangé dans le trousseau du système, ou à défaut dans un fichier réservé à votre compte. Les données de l'app sont
 dans `%LOCALAPPDATA%\SaveSync` (Windows) ou `~/.local/share/savesync` (Linux) ; la variable `SAVESYNC_DATA_DIR`
 permet d'en choisir un autre, par exemple pour un essai.

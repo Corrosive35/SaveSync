@@ -16,9 +16,11 @@ use crate::state::{BRIEF_LOCK_WAIT, GameLock, KnownHead, LocalState, QueuedVersi
 
 mod aliases;
 pub(crate) mod prepare;
+mod resumable;
 pub mod watch;
 
 pub use prepare::{Preparation, PrepareOptions};
+pub use resumable::UploadTuning;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -133,6 +135,8 @@ pub struct Engine {
     busy: Mutex<()>,
     refusals: SyncMutex<RetryBook<GameKey>>,
     linked: SyncMutex<BTreeSet<GameKey>>,
+    tuning: UploadTuning,
+    resumable: SyncMutex<Option<(bool, Instant)>>,
 }
 
 impl Engine {
@@ -148,7 +152,14 @@ impl Engine {
             busy: Mutex::new(()),
             refusals: SyncMutex::new(RetryBook::default()),
             linked: SyncMutex::new(BTreeSet::new()),
+            tuning: UploadTuning::default(),
+            resumable: SyncMutex::new(None),
         }
+    }
+
+    pub fn with_upload_tuning(mut self, tuning: UploadTuning) -> Self {
+        self.tuning = tuning;
+        self
     }
 
     pub fn state(&self) -> &Arc<LocalState> {
@@ -165,6 +176,10 @@ impl Engine {
 
     fn linked(&self) -> std::sync::MutexGuard<'_, BTreeSet<GameKey>> {
         self.linked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn resumable(&self) -> std::sync::MutexGuard<'_, Option<(bool, Instant)>> {
+        self.resumable.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Les jeux sous Steam Cloud sont sauvegardés aussi (archive) : seule leur restauration automatique est exclue.
@@ -422,8 +437,19 @@ impl Engine {
                     .map_err(|e| Failure::Drop(EngineError::Task(e.to_string())))?
                     .map_err(Failure::Drop)?;
             }
-            self.client.put_blob(hash, &staged).await?;
-            bytes += std::fs::metadata(&staged).map(|m| m.len()).unwrap_or_default();
+            let size = std::fs::metadata(&staged).map(|m| m.len()).unwrap_or_default();
+            let mut sent = false;
+            if self.wants_resumable(size).await {
+                match self.send_resumable(hash, &staged, size).await {
+                    Ok(_) => sent = true,
+                    Err(error) if self.resumable_unavailable(&error) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if !sent {
+                self.client.put_blob(hash, &staged).await?;
+            }
+            bytes += size;
         }
         Ok((missing.len(), bytes))
     }

@@ -1,0 +1,15 @@
+{
+  "version": "9.9.9",
+  "notes": "SaveSync 9.9.9",
+  "pub_date": "2026-12-07T10:30:15Z",
+  "platforms": {
+    "linux-x86_64-appimage": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUOHFDNVlQd0RMOWgveERKKzJNZEFMNTJUc2xCRDFwL1ZwUnhjLzl4NWtTZENpVG5XNzdudjNPSW5RdGlXUU9jRG04YjRZWVN4ZHE2bldBNXdIQm9IelF1UVRMRGZqL3dzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjQ0NTczCWZpbGU6U2F2ZVN5bmNfOS45LjlfYW1kNjQuQXBwSW1hZ2UJdmVyc2lvbjo5LjkuOQpQUVdrY0YwTXpZL0U4MmlYUFhCbEpaTktJdSsrWnFRWGhYU3RoYlFRc0hWMEpielUza1BFbVVqb0RRaU1NTWpyVlZNSVJCWWY3NzRqQ1lpRStJVnFEUT09Cg==",
+      "url": "https://github.com/Corrosive35/SaveSync/releases/download/v9.9.9/SaveSync_9.9.9_amd64.AppImage"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUOHFDNVlQd0RMOWkyVXR3VlMybnZKRm5NdzZKWUVhb2VSSVYxeUVrMjBpRm5Rd2FGTlVnVTJsaE1waDNuM0VVcU1POXBPM2c4Y0QyOGV2RUc2YmtxQ2M1QUZDNkhWNndzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjQ0NTczCWZpbGU6U2F2ZVN5bmNfOS45LjlfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjkuOS45CndWNDNjWkkrcE5tMEV2OXhTQTdsdmVqdzE4QVRQdERlVW5Cdk9nQ0I5KzJBMEFFMVFuMEZBU2U5eXJZdlRYaVBxeEVkYjVQOFRPdzR0cWltV05PdEFRPT0K",
+      "url": "https://github.com/Corrosive35/SaveSync/releases/download/v9.9.9/SaveSync_9.9.9_x64-setup.exe"
+    }
+  }
+}

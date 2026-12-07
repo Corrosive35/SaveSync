@@ -242,6 +242,28 @@ async fn only_the_holder_of_the_private_file_gets_in() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_never_sends_its_headers_is_closed() {
+    let deck = Deck::new();
+    let (agent, _) = deck.agent();
+    let addr = start_with(Arc::clone(&agent), None, Duration::from_millis(300))
+        .await
+        .unwrap();
+    let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    silent
+        .write_all(format!("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n", addr.port()).as_bytes())
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), silent.read_to_end(&mut rest))
+        .await
+        .expect("connexion fermée par l'app")
+        .ok();
+    let token = access(&agent).token;
+    let ok = call(addr.port(), "GET /v1/status", Some(&token), &[], None).await;
+    assert_eq!(ok.status, 200, "les autres connexions sont servies");
+}
+
 async fn start_server(data: &Path) -> RunningServer {
     for _ in 0..40 {
         match savesync_server::start(Config::for_tests(data)).await {

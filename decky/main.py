@@ -32,6 +32,9 @@ STEAM_VARIABLES = (
     "LC_ALL",
 )
 
+LOOPBACK = ("0100007F", "7F000001")
+LISTEN = "0A"
+
 NOT_RUNNING = "SaveSync n'est pas lancé."
 NOT_INSTALLED = "SaveSync est introuvable sur cet appareil : ouvrez-le une fois en mode Bureau."
 NO_ANSWER = "SaveSync ne répond pas."
@@ -121,8 +124,57 @@ def read_access(path, uid):
         raise Unavailable(NO_ANSWER)
     if not isinstance(token, str) or len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
         raise Unavailable(NO_ANSWER)
+    pid = access.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise Unavailable(NO_ANSWER)
     executable = access.get("executable")
-    return {"port": port, "token": token, "executable": executable if isinstance(executable, str) else None}
+    return {
+        "port": port,
+        "token": token,
+        "pid": pid,
+        "executable": executable if isinstance(executable, str) else None,
+    }
+
+
+def listening_sockets(port, uid, proc="/proc"):
+    try:
+        with open(os.path.join(proc, "net", "tcp"), encoding="ascii", errors="replace") as table:
+            lines = table.read().splitlines()[1:]
+    except OSError:
+        return set()
+    found = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 10 or fields[3] != LISTEN:
+            continue
+        address, _, hex_port = fields[1].partition(":")
+        try:
+            if address in LOOPBACK and int(hex_port, 16) == port and int(fields[7]) == uid:
+                found.add("socket:[%s]" % fields[9])
+        except ValueError:
+            continue
+    return found
+
+
+def app_listens(access, uid, proc="/proc"):
+    """Le port d'une app arrêtée peut être repris par un autre compte : la clé ne part que vers le processus noté."""
+    sockets = listening_sockets(access["port"], uid, proc)
+    if not sockets:
+        return False
+    base = os.path.join(proc, str(access["pid"]))
+    try:
+        if os.stat(base).st_uid != uid:
+            return False
+        descriptors = os.listdir(os.path.join(base, "fd"))
+    except OSError:
+        return False
+    for name in descriptors:
+        try:
+            if os.readlink(os.path.join(base, "fd", name)) in sockets:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -294,7 +346,7 @@ class Agent:
 
     def call(self, method, path, body=None, timeout=10):
         access = self.access()
-        if access is None:
+        if access is None or not app_listens(access, self.user.pw_uid):
             raise Unavailable(NOT_RUNNING)
         return request(access, method, path, body, timeout)
 

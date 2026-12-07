@@ -64,6 +64,10 @@ jobs:
           npm test
           npm run build
 
+      - name: Script du fichier de mise à jour
+        if: runner.os == 'Linux'
+        run: python3 -I -m unittest discover -s .github/scripts -v
+
       - name: Format
         run: cargo fmt --all --check
 
@@ -195,13 +199,23 @@ jobs:
           npm run build
 
       # Pas de FUSE sur les runners ; strip de linuxdeploy trop ancien pour les bibliothèques récentes.
+      # Clé jetable : la chaîne des fichiers de mise à jour est vérifiée sans le secret de publication.
       - name: Installeurs
         working-directory: SaveSync/crates/savesync-app
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
           NO_STRIP: true
-        run: ../../ui/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }}
+        run: |
+          tauri=../../ui/node_modules/.bin/tauri
+          key="${RUNNER_TEMP//\\//}/updater.key"
+          "$tauri" signer generate --ci -p "" -w "$key"
+          TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
+            "$tauri" build --bundles ${{ matrix.bundles }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' ../../Cargo.toml)
+          "$(command -v python3 || command -v python)" -I ../../.github/scripts/latest_json.py build \
+            --version "$version" --dist ../../target/release/bundle --base-url https://example.invalid \
+            --pubkey "$(cat "$key.pub")" --out "${key%/*}/latest.json"
 
       - uses: actions/upload-artifact@v4
         with:

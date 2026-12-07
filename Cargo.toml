@@ -35,6 +35,9 @@ zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rus
 savesync-server = { path = "../SaveSync-Server/crates/savesync-server" }
 # Même version que le serveur ; seulement HTTP/1 sur 127.0.0.1 (accès pour le mode Jeu).
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+# Déjà tirés par axum : `axum::serve` n'a pas de délai de lecture des en-têtes.
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server", "service"] }
 getrandom = "0.4"
 subtle = "2.6"
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
@@ -46,6 +49,8 @@ tauri-plugin-notification = "2.8.1"
 tauri-plugin-opener = "2.7.3"
 # Sélecteur de dossier natif, appelé depuis Rust : rien à autoriser côté interface.
 tauri-plugin-dialog = "2.9.0"
+# Sans proxy système : il s'appliquerait aussi au client du serveur local (même reqwest).
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls"] }
 
 [profile.release]
 strip = true

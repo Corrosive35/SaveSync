@@ -21,6 +21,7 @@ mod invite;
 pub mod manifest;
 mod pairing;
 mod tls;
+mod uploads;
 
 pub use address::{AddressError, AddressHost, ServerAddress};
 pub use discover::{DISCOVERY_TIMEOUT, DiscoveredServer, DiscoveryError, discover};
