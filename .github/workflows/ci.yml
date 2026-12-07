@@ -207,6 +207,8 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: 1
           NO_STRIP: true
         run: |
+          set -o pipefail
+          exec > >(tee "${RUNNER_TEMP//\\//}/installers.log") 2>&1
           tauri=../../ui/node_modules/.bin/tauri
           key="${RUNNER_TEMP//\\//}/updater.key"
           "$tauri" signer generate --ci -p "" -w "$key"
@@ -216,6 +218,20 @@ jobs:
           "$(command -v python3 || command -v python)" -I ../../.github/scripts/latest_json.py build \
             --version "$version" --dist ../../target/release/bundle --base-url https://example.invalid \
             --pubkey "$(cat "$key.pub")" --out "${key%/*}/latest.json"
+
+      - name: Détail de l'échec des installeurs
+        if: failure()
+        shell: bash
+        run: |
+          "$(command -v python3 || command -v python)" - "${RUNNER_TEMP//\\//}/installers.log" <<'PY'
+          import sys
+          try:
+              lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()[-40:]
+          except OSError:
+              sys.exit(0)
+          text = "\n".join(lines).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::error title=Installeurs::{text}")
+          PY
 
       - uses: actions/upload-artifact@v4
         with:

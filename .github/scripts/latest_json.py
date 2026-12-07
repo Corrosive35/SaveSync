@@ -157,7 +157,9 @@ def platform_of(name):
 
 def build(version, dist, base_url, key, now=None):
     platforms = {}
-    for path in sorted(p for p in Path(dist).rglob("*") if p.is_file()):
+    # Tauri range ses propres outils (linuxdeploy…) plus bas dans appimage/tools.
+    candidates = [*Path(dist).glob("*"), *Path(dist).glob("*/*")]
+    for path in sorted(p for p in candidates if p.is_file()):
         platform = platform_of(path.name)
         if platform is None:
             continue

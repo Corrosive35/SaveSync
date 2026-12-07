@@ -138,6 +138,15 @@ class Build(unittest.TestCase):
             with self.assertRaisesRegex(lj.ManifestError, "aucun installeur"):
                 lj.build("9.9.9", empty, BASE, lj.public_key(TEST_KEY))
 
+    def test_bundler_tools_are_ignored(self):
+        with Dist() as root:
+            tools = root / "appimage" / "tools"
+            tools.mkdir(parents=True)
+            (tools / "linuxdeploy-07333c6-x86_64.AppImage").write_bytes(b"outil")
+            (tools / "linuxdeploy-plugin-appimage.AppImage").write_bytes(b"outil")
+            manifest = lj.build("9.9.9", root, BASE, lj.public_key(TEST_KEY))
+            self.assertEqual(sorted(manifest["platforms"]), ["linux-x86_64-appimage", "windows-x86_64-nsis"])
+
     def test_platform_names(self):
         self.assertEqual(lj.platform_of("SaveSync_1.0.0_amd64.AppImage"), "linux-x86_64-appimage")
         self.assertEqual(lj.platform_of("SaveSync_1.0.0-beta.1_x64-setup.exe"), "windows-x86_64-nsis")
