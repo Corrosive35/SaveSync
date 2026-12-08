@@ -194,6 +194,7 @@ pub(super) fn scan(options: &ScanOptions<'_>, report: &mut ScanReport) {
         sandbox_home: None,
         libraries: Vec::new(),
         users: Vec::new(),
+        cloud_off: BTreeMap::new(),
     };
     for game in found {
         let shared = game.prefix.as_ref().is_some_and(|p| prefixes[p] > 1);

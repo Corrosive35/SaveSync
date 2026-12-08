@@ -396,6 +396,79 @@ async fn a_game_installed_later_is_restored_before_its_first_launch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_game_whose_steam_cloud_is_switched_off_is_retrieved() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let pc = link(&server, "PC Salon").await;
+    let pc_tree = SteamTree::new(&pc.dir.path().join("home"));
+    pc_tree.game(504230, "Celeste");
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"partie du PC");
+    sent(backup_scanned(&pc, &pc_tree, CELESTE, SnapshotReason::Manual).await);
+
+    let deck = link(&server, "Bazzite").await;
+    let deck_tree = SteamTree::new(&deck.dir.path().join("home"));
+    deck_tree.game(504230, "Celeste");
+    deck_tree.cloud(504230);
+    deck_tree.cloud_off(504230);
+    assert!(!find(&deck_tree.scan(&manifest()), CELESTE).steam_cloud);
+    let report = check(&deck, &deck_tree, &mut Checker::new()).await;
+    assert!(
+        matches!(only(&report), Ok(SyncOutcome::Retrieved(_))),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&deck_tree).join("0.celeste")).unwrap(),
+        b"partie du PC"
+    );
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_part_is_put_in_place_even_when_steam_cloud_tracks_the_game() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let pc = link(&server, "PC Salon").await;
+    let pc_tree = SteamTree::new(&pc.dir.path().join("home"));
+    pc_tree.game(504230, "Celeste");
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"partie du PC");
+    let pc_version = sent(backup_scanned(&pc, &pc_tree, CELESTE, SnapshotReason::Manual).await);
+
+    let deck = link(&server, "Bazzite").await;
+    let deck_tree = SteamTree::new(&deck.dir.path().join("home"));
+    deck_tree.game(504230, "Celeste");
+    deck_tree.cloud(504230);
+    let deck_save = celeste_saves(&deck_tree).join("0.celeste");
+    write_old(&deck_save, b"fichiers du premier lancement");
+    let conflict = sent(backup_scanned(&deck, &deck_tree, CELESTE, SnapshotReason::Auto).await);
+    assert!(conflict.needs_review);
+
+    let games = deck_tree.scan(&manifest());
+    let syncer = Syncer::new(&deck.engine, deck_tree.host(), idle());
+    let kept = syncer
+        .keep_version(find(&games, CELESTE), pc_version.snapshot.id)
+        .await
+        .unwrap();
+    assert!(
+        kept.restored.is_some() && kept.not_written.is_empty(),
+        "{:?}",
+        kept.not_written
+    );
+    assert_eq!(fs::read(&deck_save).unwrap(), b"partie du PC");
+    assert!(!summary(&deck, CELESTE).await.needs_review);
+
+    write_old(&deck_save, b"suite sur le Bazzite");
+    let next = sent(backup_scanned(&deck, &deck_tree, CELESTE, SnapshotReason::Auto).await);
+    assert_eq!(
+        next.snapshot.reason,
+        SnapshotReason::Auto,
+        "la suite de la partie gardée, sans conflit"
+    );
+    assert!(!next.needs_review);
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn steam_cloud_games_are_never_retrieved_and_running_games_never_written() {
     let root = tempfile::tempdir().unwrap();
     let server = start_server(&root.path().join("data"), None).await;

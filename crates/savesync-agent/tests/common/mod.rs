@@ -246,6 +246,19 @@ impl SteamTree {
         );
     }
 
+    /// Steam Cloud coupé pour ce jeu dans ses propriétés Steam ; `remotecache.vdf` reste.
+    pub fn cloud_off(&self, appid: u32) {
+        let config = format!(
+            "\"UserRoamingConfigStore\"\n{{\n\t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\t\t\t\t\
+             \"apps\"\n\t\t\t\t{{\n\t\t\t\t\t\"{appid}\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"cloudenabled\"\t\t\"0\"\n\t\t\t\t\t}}\n\
+             \t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n"
+        );
+        write_old(
+            &self.root.join(format!("userdata/{ACCOUNT}/7/remote/sharedconfig.vdf")),
+            config.as_bytes(),
+        );
+    }
+
     pub fn host(&self) -> Host {
         Host::Linux(LinuxDirs::under_home(&self.home, "deck"))
     }

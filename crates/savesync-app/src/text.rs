@@ -33,6 +33,10 @@ pub const KEPT_AND_PUT_BACK: &str = "Partie gardée et remise en place sur cet a
 pub const KEPT_TO_CHECK: &str = "Partie gardée. Elle contient des fichiers inhabituels pour une sauvegarde : \
      vérifiez-la dans l'aperçu avant de la restaurer sur cet appareil.";
 pub const KEPT_ELSEWHERE: &str = "Partie gardée : elle sera mise en place sur cet appareil quand le jeu y sera prêt.";
+
+pub fn kept_not_here(reason: &str) -> String {
+    format!("Partie gardée sur le serveur, mais pas remise en place sur cet appareil : {reason}.")
+}
 pub const LABEL_MAX: usize = 80;
 
 /// La nouvelle version actuelle porte le nom de cet appareil : l'étiquette dit d'où vient la partie.

@@ -359,6 +359,8 @@ impl<'a> Syncer<'a> {
                 &summary,
                 VersionChoice::Id(version),
                 RestoreOptions {
+                    // Choisir une partie, c'est demander qu'elle soit ici, même si Steam Cloud suit le jeu.
+                    steam_cloud: true,
                     prune: true,
                     guarded: true,
                     ..RestoreOptions::default()

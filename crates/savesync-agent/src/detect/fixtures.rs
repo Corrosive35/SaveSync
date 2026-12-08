@@ -139,6 +139,24 @@ impl SteamTree {
         );
     }
 
+    /// `sharedconfig.vdf` du compte : réglage Steam Cloud global, puis jeu par jeu (`true` = actif).
+    pub fn cloud_switches(&self, account: u32, global_on: bool, apps: &[(u32, bool)]) {
+        let flag = |on: bool| if on { "1" } else { "0" };
+        let mut config = String::from("\"UserRoamingConfigStore\"\n{\n\"Software\"\n{\n\"Valve\"\n{\n\"Steam\"\n{\n");
+        config.push_str(&format!("\"cloudenabled\" \"{}\"\n\"apps\"\n{{\n", flag(global_on)));
+        for (appid, on) in apps {
+            config.push_str(&format!("\"{appid}\"\n{{\n\"CloudEnabled\" \"{}\"\n}}\n", flag(*on)));
+        }
+        config.push_str("}\n}\n}\n}\n}\n");
+        write_files(
+            &self.root,
+            &[(
+                &format!("userdata/{account}/7/remote/sharedconfig.vdf"),
+                config.as_bytes(),
+            )],
+        );
+    }
+
     pub fn remote_file(&self, account: u32, appid: u32, rel: &str, content: &[u8]) {
         write_files(
             &self.root,

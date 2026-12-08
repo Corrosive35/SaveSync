@@ -35,6 +35,14 @@ pub struct SteamInstall {
     pub sandbox_home: Option<PathBuf>,
     pub libraries: Vec<PathBuf>,
     pub users: Vec<SteamUser>,
+    /// Par compte : Steam Cloud coupé dans Steam, pour tout ou pour certains jeux.
+    pub cloud_off: BTreeMap<u32, CloudOff>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudOff {
+    pub everywhere: bool,
+    pub apps: BTreeSet<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -171,12 +179,14 @@ impl SteamInstall {
         let (packaging, sandbox_home) = packaging_of(&root, home);
         let libraries = libraries(&root, errors);
         let users = users(&root, errors);
+        let cloud_off = cloud_off(&root, &users);
         Self {
             root,
             packaging,
             sandbox_home,
             libraries,
             users,
+            cloud_off,
         }
     }
 
@@ -298,8 +308,16 @@ impl SteamInstall {
         found
     }
 
+    /// `remotecache.vdf` reste après que Steam Cloud a été coupé : seul le réglage de Steam dit s'il ramène encore les saves.
     pub fn uses_cloud(&self, appid: u32) -> bool {
         self.users.iter().any(|user| {
+            if self
+                .cloud_off
+                .get(&user.account_id)
+                .is_some_and(|off| off.everywhere || off.apps.contains(&appid))
+            {
+                return false;
+            }
             let path = self
                 .root
                 .join("userdata")
@@ -375,6 +393,40 @@ pub fn libraries(root: &Path, errors: &mut Vec<SteamFileError>) -> Vec<PathBuf> 
         }
     }
     found
+}
+
+/// Illisible ou absent : Steam Cloud est supposé actif, le choix qui n'écrit rien d'office.
+fn cloud_off(root: &Path, users: &[SteamUser]) -> BTreeMap<u32, CloudOff> {
+    let off = |table: &Table| table.str("cloudenabled").is_some_and(|v| v.trim() == "0");
+    users
+        .iter()
+        .filter_map(|user| {
+            let path = root
+                .join("userdata")
+                .join(user.account_id.to_string())
+                .join("7")
+                .join("remote")
+                .join("sharedconfig.vdf");
+            let config = vdf::parse_text(&fs::read_to_string(path).ok()?).ok()?;
+            let steam = config
+                .iter()
+                .find_map(|(_, store)| store.as_table()?.path(&["Software", "Valve", "Steam"])?.as_table())?;
+            let apps = steam
+                .table("apps")
+                .into_iter()
+                .flat_map(Table::iter)
+                .filter(|(_, settings)| settings.as_table().is_some_and(off))
+                .filter_map(|(appid, _)| appid.parse().ok())
+                .collect();
+            Some((
+                user.account_id,
+                CloudOff {
+                    everywhere: off(steam),
+                    apps,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub fn users(root: &Path, errors: &mut Vec<SteamFileError>) -> Vec<SteamUser> {
@@ -604,6 +656,34 @@ mod tests {
         assert!(install.uses_cloud(620));
         assert!(!install.uses_cloud(367_520));
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn steam_cloud_switched_off_in_steam_no_longer_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        tree.login_user(12_345, "Ana", true);
+        for appid in [620, 940_230, 70] {
+            tree.cloud(12_345, appid);
+        }
+        tree.cloud_switches(12_345, true, &[(620, true), (940_230, false)]);
+        let install = open(&tree);
+        assert!(install.uses_cloud(620));
+        assert!(!install.uses_cloud(940_230), "coupé dans les propriétés du jeu");
+        assert!(install.uses_cloud(70));
+
+        tree.login_user(777, "Léo", false);
+        tree.cloud(777, 940_230);
+        assert!(open(&tree).uses_cloud(940_230), "un autre compte l'a encore");
+
+        tree.cloud_switches(12_345, false, &[]);
+        assert!(!open(&tree).uses_cloud(620), "coupé pour tout Steam");
+
+        write_files(
+            &tree.root,
+            &[("userdata/12345/7/remote/sharedconfig.vdf", b"\"Store\" {")],
+        );
+        assert!(open(&tree).uses_cloud(620), "illisible : supposé actif");
     }
 
     #[test]

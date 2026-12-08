@@ -377,6 +377,10 @@ impl Agent {
                 message: text::KEPT_ELSEWHERE.into(),
                 undo_key: None,
             },
+            None if !report.not_written.is_empty() => ActionDone {
+                message: text::kept_not_here(&report.not_written[0].to_string()),
+                undo_key: None,
+            },
             None => ActionDone {
                 message: text::KEPT.into(),
                 undo_key: None,
