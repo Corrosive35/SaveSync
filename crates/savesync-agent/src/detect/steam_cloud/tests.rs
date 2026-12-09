@@ -2,6 +2,7 @@ use savesync_core::GameKey;
 
 use super::*;
 use crate::detect::fixtures::{SteamTree, write_files};
+use crate::detect::host::real_path;
 use crate::detect::manifest::tests::mini;
 use crate::detect::paths::PROTON_USER_DIR;
 use crate::detect::vdf;
@@ -407,6 +408,8 @@ fn the_whole_game_folder_is_only_a_guess() {
         &install,
         &[("save0.sav", b"0"), ("Plugins/mod.asi", b"x"), ("data.pak", b"d")],
     );
+    // Les emplacements partent de la racine Steam canonique ; un dossier temporaire Windows peut avoir un nom court.
+    let install = real_path(&install).unwrap();
     let key = "steam:940230".parse().unwrap();
     // Longueurs différentes d'un tour à l'autre : le cache d'`appinfo.vdf` se fie à la taille et à la date.
     for (pattern, recursive, to_confirm) in [
