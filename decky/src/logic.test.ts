@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest';
 
-import { banner, fresh, problems, rowLine, sections, steamAppId, withOption, worthChecking } from './logic';
-import type { Game, Status } from './types';
+import {
+  asideParagraph,
+  banner,
+  forgetBody,
+  fresh,
+  problems,
+  rowLine,
+  sections,
+  steamAppId,
+  withOption,
+  worthChecking,
+} from './logic';
+import type { Aside, Game, Status } from './types';
 
 const NOW = new Date(2026, 11, 1, 20, 0).getTime();
 const MIN = 60_000;
@@ -34,6 +45,7 @@ function game(over: Partial<Game> = {}): Game {
     message: null,
     steamAppId: 1145360,
     waiting: false,
+    retrieved: null,
     ...over,
   };
 }
@@ -154,5 +166,33 @@ describe('notifications', () => {
     expect(problems(status({ problems: 1 }), [failing])[0].body).toBe(
       "« Hades » n'a pas pu être sauvegardé : Fichier verrouillé.",
     );
+  });
+});
+
+describe('carte des fichiers trouvés à l’installation', () => {
+  const aside = (over: Partial<Aside> = {}): Aside => ({
+    kind: 'leftovers',
+    filesModifiedMs: new Date(2025, 2, 3, 18, 0).getTime(),
+    untilMs: new Date(2027, 11, 9, 10, 0).getTime(),
+    versionId: '019ad2a4-6c00-7000-8000-000000000042',
+    versionSeq: 42,
+    copyPresent: true,
+    copySize: 12 * 1024 * 1024,
+    versionPresent: true,
+    gameRunning: false,
+    ...over,
+  });
+
+  it('a le même texte que dans l’app', () => {
+    expect(asideParagraph(aside())).toBe(
+      "Les fichiers d'une ancienne installation trouvés sur cet appareil (modifiés le 3 mars 2025) ont été remplacés. Vous pouvez les reprendre jusqu'au 9 décembre 2027.",
+    );
+    expect(asideParagraph(aside({ kind: 'first_launch', copyPresent: false }))).toBe(
+      'Les fichiers créés par votre premier lancement sur cet appareil ont été remplacés. Ils restent dans les versions : vous pouvez les reprendre.',
+    );
+    expect(forgetBody(aside({ versionPresent: false, copySize: null }))).toBe(
+      "La copie de ces fichiers que SaveSync garde sur cet appareil sera effacée. Votre partie actuelle n'est pas touchée. Le serveur ne les garde plus : vous ne pourrez plus les reprendre.",
+    );
+    expect(forgetBody(aside())).toContain('(12 Mo)');
   });
 });

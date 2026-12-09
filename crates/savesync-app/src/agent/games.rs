@@ -5,16 +5,17 @@ use std::sync::Arc;
 use savesync_agent::client::ClientError;
 use savesync_agent::detect::DetectedGame;
 use savesync_agent::engine::{BackupOutcome, SkipReason};
-use savesync_agent::restore::{self, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
-use savesync_agent::sync::Syncer;
+use savesync_agent::restore::{self, Blocker, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
+use savesync_agent::sync::{Syncer, aside};
 use savesync_core::api::{ErrorCode, GameSummary, ListSnapshotsQuery, UpdateSnapshotRequest};
-use savesync_core::{GameKey, SnapshotId, SnapshotReason};
+use savesync_core::{GameKey, SnapshotId, SnapshotReason, UnixMillis};
 
 use super::{Agent, Origin, SERVER_FRESH};
 use crate::text;
 use crate::view::{
-    self, ActionDone, DashboardView, GameDetailView, GameFacts, LastRestoreView, PreviewView, ReviewView, VersionView,
-    preview_view, retrieved_view, review_view, row_state, server_game, untracked_reason, version_view,
+    self, ActionDone, AsideView, DashboardView, GameDetailView, GameFacts, LastRestoreView, PreviewView, ReviewView,
+    VersionView, aside_view, preview_view, retrieved_view, review_view, row_state, server_game, untracked_reason,
+    version_view,
 };
 
 pub const VERSIONS_PAGE: u32 = 30;
@@ -131,13 +132,18 @@ impl Agent {
             .max_by_key(|copy| copy.created_at_ms)
             .map(|copy| {
                 let retrieved = match (&copy.cause, retrieval) {
-                    (SafetyCause::Restore { version_id, .. }, Some(r)) => *version_id == r.snapshot_id,
+                    (SafetyCause::Restore { version_id, .. } | SafetyCause::SetAside { version_id, .. }, Some(r)) => {
+                        *version_id == r.snapshot_id
+                    }
                     _ => false,
                 };
                 LastRestoreView {
+                    aside: matches!(copy.cause, SafetyCause::SetAside { .. }),
                     created_at_ms: copy.created_at_ms.0,
                     version_seq: match copy.cause {
-                        SafetyCause::Restore { version_seq, .. } => Some(version_seq),
+                        SafetyCause::Restore { version_seq, .. } | SafetyCause::SetAside { version_seq, .. } => {
+                            Some(version_seq)
+                        }
                         SafetyCause::Undo => None,
                     },
                     finished: copy.finished,
@@ -164,6 +170,7 @@ impl Agent {
             untracked: untracked_reason(&game).map(str::to_owned),
             last_restore,
             retrieved: retrieved_view(&key, summary.as_ref(), &facts),
+            aside: self.aside(&game).await,
             manual_waiting: manual
                 .and_then(|(id, _)| versions.iter().find(|v| v.id == id))
                 .map(|v| version_view(v, head_id.as_ref())),
@@ -232,7 +239,7 @@ impl Agent {
             Ok(BackupOutcome::Skipped(SkipReason::TooManyFiles)) => {
                 Err("Trop de fichiers : la sauvegarde n'a pas été faite.".into())
             }
-            Ok(BackupOutcome::Skipped(SkipReason::Busy)) => {
+            Ok(BackupOutcome::Skipped(SkipReason::Busy | SkipReason::Examining)) => {
                 Err("Une sauvegarde ou une restauration de ce jeu est déjà en cours.".into())
             }
             Err(error) => Err(text::sentence(error)),
@@ -396,6 +403,90 @@ impl Agent {
             })?;
         let head = engine.client().game(&key).await.ok().flatten().and_then(|g| g.head);
         Ok(version_view(&summary, head.as_ref().map(|h| &h.id)))
+    }
+
+    /// `None` si le serveur ne répond pas.
+    async fn aside_version_present(&self, key: &GameKey, version: Option<&SnapshotId>) -> Option<bool> {
+        let Some(version) = version else {
+            return Some(false);
+        };
+        let engine = self.engine().ok()?;
+        let device = self.link()?.device_id;
+        match engine.client().snapshot(key, version).await {
+            Ok(detail) => Some(aside::is_own_aside(&detail.snapshot, device)),
+            Err(error) if error.code() == Some(ErrorCode::NotFound) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) async fn aside(&self, game: &DetectedGame) -> Option<AsideView> {
+        let found = self.state.set_aside(&game.key).ok().flatten()?;
+        let now = UnixMillis::now().0;
+        if now >= found.until_ms {
+            return None;
+        }
+        let copy_size = aside::copy_size(&found);
+        let present = self.aside_version_present(&game.key, found.snapshot_id.as_ref()).await;
+        let running = match self.engine() {
+            Ok(engine) => Restorer::new(&engine, self.host.clone(), (self.probe)())
+                .running(game)
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        aside_view(&found, copy_size, present, running, now)
+    }
+
+    pub async fn take_aside(&self, key: &str) -> Result<ActionDone, String> {
+        let key = parse_key(key)?;
+        let engine = self.engine()?;
+        let game = self.detected_now(&key).await?;
+        let syncer = Syncer::new(&engine, self.host.clone(), (self.probe)());
+        self.lock().restoring = Some(game.name.clone());
+        self.changed();
+        let result = syncer.take_aside(&game).await;
+        self.lock().restoring = None;
+        let report = result.map_err(|e| match &e {
+            RestoreError::Blocked(blockers)
+                if blockers
+                    .iter()
+                    .any(|b| matches!(b, Blocker::GameRunning | Blocker::RunningUnknown(_))) =>
+            {
+                text::ASIDE_CLOSE_GAME.to_owned()
+            }
+            RestoreError::NothingSetAside => text::ASIDE_NONE.to_owned(),
+            RestoreError::Client(client) if client.is_forbidden() => text::FORBIDDEN.to_owned(),
+            _ => self.restore_failed(&e),
+        });
+        self.refresh_server().await;
+        let report = report?;
+        let message = if report.not_written.is_empty() {
+            text::ASIDE_TAKEN.to_owned()
+        } else {
+            text::kept(report.restored.is_some(), &report.not_written, game.steam_cloud)
+        };
+        Ok(ActionDone {
+            message,
+            undo_key: report
+                .restored
+                .and_then(|done| done.safety_copy)
+                .map(|_| key.to_string()),
+        })
+    }
+
+    pub async fn forget_aside(&self, key: &str) -> Result<ActionDone, String> {
+        let key = parse_key(key)?;
+        let found = self
+            .state
+            .set_aside(&key)
+            .map_err(|e| text::sentence(&e.to_string()))?
+            .ok_or(text::ASIDE_NONE)?;
+        let present = self.aside_version_present(&key, found.snapshot_id.as_ref()).await;
+        aside::forget_aside(&self.state, &key).map_err(|e| self.restore_failed(&e))?;
+        self.events.games_changed();
+        Ok(ActionDone {
+            message: text::aside_forgotten(present == Some(true)),
+            undo_key: None,
+        })
     }
 
     fn restore_failed(&self, error: &RestoreError) -> String {

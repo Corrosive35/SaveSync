@@ -17,6 +17,8 @@ pub struct CheckReport {
     pub error: Option<ClientError>,
     pub scanned: bool,
     pub outcomes: Vec<(GameKey, String, Result<SyncOutcome, RestoreError>)>,
+    /// Examen tout juste échoué : les deux parties seront gardées, sans attendre le prochain rattrapage.
+    pub released: Vec<DetectedGame>,
 }
 
 impl CheckReport {
@@ -35,6 +37,8 @@ pub struct Checker {
     retry: BTreeSet<GameKey>,
     reinstalled: BTreeSet<GameKey>,
     failures: RetryBook<GameKey>,
+    requested: BTreeSet<GameKey>,
+    appeared: BTreeSet<GameKey>,
 }
 
 impl Checker {
@@ -44,6 +48,16 @@ impl Checker {
 
     pub fn server_list(&self) -> Option<&[GameSummary]> {
         self.list.as_deref()
+    }
+
+    /// Fin de partie ou sauvegarde retenue d'un jeu à examiner : vérifié à la prochaine vérification, même sur un 304.
+    pub fn examine_soon(&mut self, key: GameKey) {
+        self.requested.insert(key);
+    }
+
+    /// Jeux apparus lors d'un autre scan (rattrapage, fin de partie) : la liste notée ne les montrera plus apparaître.
+    pub fn saw_appeared(&mut self, keys: impl IntoIterator<Item = GameKey>) {
+        self.appeared.extend(keys);
     }
 
     pub async fn check<S, F>(
@@ -63,6 +77,15 @@ impl Checker {
         match syncer.engine.client().games_if_changed(etag).await {
             Ok(GamesFetch::Unchanged) => {}
             Ok(GamesFetch::Changed { list, etag }) => {
+                if let Some(latest) = list
+                    .games
+                    .iter()
+                    .filter_map(|g| g.head.as_ref())
+                    .map(|h| h.created_at_ms)
+                    .max()
+                {
+                    let _ = syncer.state().note_server_time(latest);
+                }
                 self.etag = etag;
                 self.list = Some(list.games.clone());
                 report.list = Some(list.games);
@@ -86,6 +109,13 @@ impl Checker {
             self.failures.reset_all();
         }
         let now = Instant::now();
+        for key in std::mem::take(&mut self.appeared) {
+            let summary = list.iter().find(|s| s.key == key || s.aliases.contains(&key));
+            if let Some(summary) = summary.filter(|s| s.head.is_some()) {
+                self.reinstalled.insert(summary.key.clone());
+            }
+        }
+        let requested = std::mem::take(&mut self.requested);
         let mut candidates: Vec<&GameSummary> = Vec::new();
         for summary in &list {
             let current = (summary.head.as_ref().map(|h| h.id), summary.needs_review);
@@ -93,7 +123,8 @@ impl Checker {
             if changed {
                 self.failures.reset(&summary.key);
             }
-            let again = self.retry.contains(&summary.key) || self.reinstalled.contains(&summary.key);
+            let asked = requested.contains(&summary.key) || summary.aliases.iter().any(|a| requested.contains(a));
+            let again = self.retry.contains(&summary.key) || self.reinstalled.contains(&summary.key) || asked;
             if !(everything || changed || again) || !self.failures.is_due(&summary.key, now) {
                 continue;
             }
@@ -144,8 +175,15 @@ impl Checker {
             };
             let result = match syncer.evaluate(game, Some(summary), mode).await {
                 Ok(evaluation) => {
-                    if evaluation.decision == Decision::Retrieve && evaluation.hold.is_none() {
+                    if matches!(
+                        evaluation.decision,
+                        Decision::Retrieve | Decision::Recover | Decision::SetAside
+                    ) && evaluation.hold.is_none()
+                    {
                         on_retrieve(game);
+                    }
+                    if evaluation.not_new.is_some() {
+                        report.released.push(game.clone());
                     }
                     syncer.act(game, Some(summary), evaluation, mode).await
                 }

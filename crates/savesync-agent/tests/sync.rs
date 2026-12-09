@@ -882,6 +882,7 @@ async fn the_launch_option_retrieves_runs_the_game_and_saves_after() {
             connect,
             scan: Arc::new(move || scan_tree.scan(&manifest)),
             budget: launch::DECISION_LIMIT,
+            after_budget: launch::AFTER_LIMIT,
         }
     };
     let client = deck.engine.client().clone();

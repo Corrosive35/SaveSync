@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
 
   import { api, errorText, on, type GameDetailView, type VersionView } from '../lib/api';
+  import { asideParagraph, forgetBody } from '../lib/aside';
   import { groupByDay, plural, relativeTime, size, timeOfDay, versionDate } from '../lib/format';
   import { t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
@@ -23,6 +24,8 @@
   let previewing = $state<VersionView | null>(null);
   let editing = $state<VersionView | null>(null);
   let removing = $state(false);
+  let asking = $state<'take' | 'forget' | null>(null);
+  let taking = $state(false);
   let now = $state(Date.now());
 
   const groups = $derived(groupByDay(versions, (v) => v.createdAtMs, now));
@@ -86,6 +89,36 @@
       showToast({ message: errorText(error), error: true });
     }
     load();
+  }
+
+  async function takeAside() {
+    asking = null;
+    taking = true;
+    try {
+      const done = await api.takeAside(key);
+      showToast({ message: done.message, action: done.undoKey ? { label: t.undo, run: undo } : undefined });
+      await load();
+      await tick();
+      document.querySelector<HTMLElement>('.toast .action')?.focus();
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+      load();
+    } finally {
+      taking = false;
+    }
+  }
+
+  async function forgetAside() {
+    asking = null;
+    try {
+      const done = await api.forgetAside(key);
+      showToast({ message: done.message });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+    await load();
+    await tick();
+    document.querySelector<HTMLElement>('[data-backup]')?.focus();
   }
 
   async function closePreview(restored: boolean) {
@@ -192,12 +225,38 @@
             class:primary={detail.state !== 'review'}
             onclick={backupNow}
             disabled={saving || detail.state === 'busy'}
+            data-backup
           >
             {#if saving || detail.state === 'busy'}<span class="spinner"></span>{/if}
             {t.backupNow}
           </button>
         {/if}
       </section>
+
+      {#if detail.aside}
+        {@const aside = detail.aside}
+        <section class="card aside stack">
+          <div class="row aside-text">
+            <Icon name="undo" />
+            <p id="aside-text">{asideParagraph(aside)}</p>
+          </div>
+          <div class="actions">
+            {#if aside.gameRunning}
+              <p class="muted">{t.closeToTake}</p>
+            {:else}
+              <button aria-describedby="aside-text" onclick={() => (asking = 'take')} disabled={taking}>
+                {#if taking}<span class="spinner"></span>{/if}
+                {t.takeAside}
+              </button>
+            {/if}
+            {#if aside.copyPresent}
+              <button class="ghost" aria-describedby="aside-text" onclick={() => (asking = 'forget')}>
+                {t.forgetAside}
+              </button>
+            {/if}
+          </div>
+        </section>
+      {/if}
 
       {#if detail.manualWaiting}
         {@const waiting = detail.manualWaiting}
@@ -218,7 +277,9 @@
         <div class="card row wrap last-restore">
           <Icon name="sync" />
           <span class="grow">{t.retrievedFrom(detail.lastRestore.retrievedFrom, relativeTime(detail.lastRestore.createdAtMs, now))}</span>
-          <button class="ghost" onclick={undo}>{t.undo}</button>
+          {#if !(detail.aside && detail.lastRestore.aside)}
+            <button class="ghost" onclick={undo}>{t.undo}</button>
+          {/if}
         </div>
       {:else if detail.lastRestore}
         <div class="card row wrap last-restore">
@@ -340,6 +401,25 @@
   <VersionOptions gameKey={key} version={editing} onClose={closeOptions} />
 {/if}
 
+{#if asking === 'take' && detail?.aside}
+  <Confirm
+    title={t.takeTitle(detail.aside.kind)}
+    body={detail.state === 'review' ? `${t.takeBody} ${t.takeEndsReview}` : t.takeBody}
+    confirmLabel={t.takeAside}
+    onConfirm={takeAside}
+    onCancel={() => (asking = null)}
+  />
+{:else if asking === 'forget' && detail?.aside}
+  <Confirm
+    title={t.forgetTitle(detail.aside.kind)}
+    body={forgetBody(detail.aside)}
+    confirmLabel={t.forgetAside}
+    danger={detail.aside.versionPresent !== true}
+    onConfirm={forgetAside}
+    onCancel={() => (asking = null)}
+  />
+{/if}
+
 {#if removing && detail}
   <Confirm
     title={t.removeTitle(detail.name)}
@@ -381,6 +461,15 @@
   .last-restore {
     padding: 8px 8px 8px 16px;
     color: var(--muted);
+  }
+
+  .aside-text {
+    align-items: flex-start;
+  }
+
+  .aside-text p {
+    flex: 1;
+    min-width: 0;
   }
 
   .note {

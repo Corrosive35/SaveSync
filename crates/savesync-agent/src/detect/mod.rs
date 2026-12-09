@@ -485,7 +485,10 @@ fn scan_install(
             base: app.install_path(),
             game_dir: Some(app.install_dir.clone()).filter(|d| !d.is_empty()),
             store_game_id: Some(app.appid.to_string()),
-            prefix: prefixes.get(&app.appid).cloned(),
+            prefix: linux
+                .then(|| steam::library_prefix(&app.library, app.appid))
+                .flatten()
+                .or_else(|| prefixes.get(&app.appid).cloned()),
             candidates,
             steam_cloud: install.uses_cloud(app.appid),
             steam_remote: true,

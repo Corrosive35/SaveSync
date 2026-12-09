@@ -123,6 +123,32 @@ export const t = {
     device ? `Récupéré depuis ${device} · ${when}` : `Récupéré · ${when}`,
   undo: 'Annuler',
   undoRestore: 'Annuler la restauration',
+  asideFound: (kind: string, modified: string | null) =>
+    kind === 'first_launch'
+      ? 'Les fichiers créés par votre premier lancement sur cet appareil ont été remplacés.'
+      : `Les fichiers d'une ancienne installation trouvés sur cet appareil${modified ? ` (modifiés le ${modified})` : ''} ont été remplacés.`,
+  asideUntil: (until: string) => `Vous pouvez les reprendre jusqu'au ${until}.`,
+  asideInVersions: 'Ils restent dans les versions : vous pouvez les reprendre.',
+  takeAside: 'Reprendre ces fichiers',
+  closeToTake: 'Fermez le jeu pour reprendre ces fichiers.',
+  forgetAside: 'Ne plus les garder',
+  takeTitle: (kind: string) =>
+    kind === 'first_launch'
+      ? 'Reprendre les fichiers de votre premier lancement ?'
+      : "Reprendre les fichiers trouvés à l'installation ?",
+  takeBody:
+    "Ils deviendront votre partie sur cet appareil, puis sur vos autres appareils. La partie actuelle reste dans les versions : rien n'est supprimé.",
+  takeEndsReview:
+    'Ce jeu attend aussi votre choix entre deux parties : reprendre ces fichiers y met fin, les deux parties restent dans les versions.',
+  forgetTitle: (kind: string) =>
+    kind === 'first_launch'
+      ? 'Ne plus garder les fichiers de votre premier lancement ?'
+      : "Ne plus garder les fichiers trouvés à l'installation ?",
+  forgetCopy: (size: string | null) =>
+    `La copie de ces fichiers que SaveSync garde sur cet appareil${size ? ` (${size})` : ''} sera effacée. Votre partie actuelle n'est pas touchée.`,
+  forgetStillThere: 'Ils restent dans les versions du serveur, qui pourra les effacer au fil des nouvelles sauvegardes.',
+  forgetGone: 'Le serveur ne les garde plus : vous ne pourrez plus les reprendre.',
+  forgetUnreachable: "Le serveur est injoignable : s'il ne les garde plus, vous ne pourrez plus les reprendre.",
   interrupted: "Une restauration a été interrompue. Vos fichiers d'avant sont gardés sur cet appareil.",
   putBack: "Remettre les fichiers d'avant",
   advanced: 'Avancé',

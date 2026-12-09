@@ -46,6 +46,35 @@ export const t = {
       ? `Une version de ${device ?? 'un autre appareil'} attend : SaveSync ne sait pas si ce jeu est ouvert. Fermez-le, puis restaurez-la.`
       : `Une version de ${device ?? 'un autre appareil'} attend : elle contient des fichiers inhabituels pour une sauvegarde, vérifiez-la avant de la restaurer.`,
   checkVersion: 'Vérifier cette version',
+  retrievedLine: (device: string | null, when: string) =>
+    device ? `Récupéré depuis ${device} · ${when}` : `Récupéré · ${when}`,
+  asideFound: (kind: string, modified: string | null) =>
+    kind === 'first_launch'
+      ? 'Les fichiers créés par votre premier lancement sur cet appareil ont été remplacés.'
+      : `Les fichiers d'une ancienne installation trouvés sur cet appareil${modified ? ` (modifiés le ${modified})` : ''} ont été remplacés.`,
+  asideUntil: (until: string) => `Vous pouvez les reprendre jusqu'au ${until}.`,
+  asideInVersions: 'Ils restent dans les versions : vous pouvez les reprendre.',
+  takeAside: 'Reprendre ces fichiers',
+  taking: 'Reprise des fichiers…',
+  closeToTake: 'Fermez le jeu pour reprendre ces fichiers.',
+  forgetAside: 'Ne plus les garder',
+  takeTitle: (kind: string) =>
+    kind === 'first_launch'
+      ? 'Reprendre les fichiers de votre premier lancement ?'
+      : "Reprendre les fichiers trouvés à l'installation ?",
+  takeBody:
+    "Ils deviendront votre partie sur cet appareil, puis sur vos autres appareils. La partie actuelle reste dans les versions : rien n'est supprimé.",
+  takeEndsReview:
+    'Ce jeu attend aussi votre choix entre deux parties : reprendre ces fichiers y met fin, les deux parties restent dans les versions.',
+  forgetTitle: (kind: string) =>
+    kind === 'first_launch'
+      ? 'Ne plus garder les fichiers de votre premier lancement ?'
+      : "Ne plus garder les fichiers trouvés à l'installation ?",
+  forgetCopy: (size: string | null) =>
+    `La copie de ces fichiers que SaveSync garde sur cet appareil${size ? ` (${size})` : ''} sera effacée. Votre partie actuelle n'est pas touchée.`,
+  forgetStillThere: 'Ils restent dans les versions du serveur, qui pourra les effacer au fil des nouvelles sauvegardes.',
+  forgetGone: 'Le serveur ne les garde plus : vous ne pourrez plus les reprendre.',
+  forgetUnreachable: "Le serveur est injoignable : s'il ne les garde plus, vous ne pourrez plus les reprendre.",
 
   previewTitle: (when: string) => `Restaurer la version ${when} ?`,
   blockedTitle: "Restauration impossible pour l'instant",

@@ -31,6 +31,10 @@ function calendarDays(ms: number, now: number): number {
   return Math.round((startOfDay(now) - startOfDay(ms)) / DAY);
 }
 
+export function longDate(ms: number): string {
+  return dateYearFormat.format(new Date(ms));
+}
+
 export function timeOfDay(ms: number): string {
   return timeFormat.format(new Date(ms));
 }

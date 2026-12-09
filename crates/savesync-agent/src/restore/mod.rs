@@ -17,7 +17,7 @@ use crate::engine::prepare::copy_and_hash;
 use crate::engine::watch::{GameProbe, ProcessHints, launched_by_steam};
 use crate::engine::{BackupOutcome, Engine, EngineError, SkipReason};
 use crate::registry::{Link, RegistryAccess};
-use crate::state::{BRIEF_LOCK_WAIT, GameLock, KnownHead, LocalState, StateError};
+use crate::state::{AsideKind, BRIEF_LOCK_WAIT, GameLock, KnownHead, LocalState, StateError};
 
 mod apply;
 mod files;
@@ -31,9 +31,11 @@ use apply::{Staged, StagedRemove, StagedWrite, io_error};
 use files::TargetState;
 use safety::{Header, Touched};
 
-pub use safety::{SafetyCause, SafetyCopy};
+pub use safety::{PLAUSIBLE_SINCE, SafetyCause, SafetyCopy, aside_entries, forget_copy};
 
 pub const SAFETY_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Copie des fichiers mis de côté à l'installation : hors de la purge de 30 jours.
+pub const ASIDE_RETENTION: Duration = Duration::from_secs(365 * 24 * 3600);
 pub const LOCK_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +239,15 @@ pub struct RestorePlan {
     head_entries: Option<Vec<Entry>>,
     entries: Vec<Entry>,
     registry: Vec<Link>,
+    /// Remplace la dernière version connue sans être notée : les fichiers mis de côté.
+    base: Option<Vec<Entry>>,
+    aside: Option<AsideInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsideInfo {
+    pub version: SnapshotSummary,
+    pub kind: AsideKind,
 }
 
 impl RestorePlan {
@@ -273,6 +284,14 @@ impl RestorePlan {
 
     pub fn detected(&self) -> &DetectedGame {
         &self.detected
+    }
+
+    pub fn aside(&self) -> Option<&AsideInfo> {
+        self.aside.as_ref()
+    }
+
+    pub(crate) fn base(&self) -> Option<&[Entry]> {
+        self.base.as_deref()
     }
 }
 
@@ -453,10 +472,23 @@ pub enum RestoreError {
     },
     #[error("aucune restauration à annuler pour ce jeu")]
     NothingToUndo,
+    #[error("aucun fichier de ce jeu n'est mis de côté sur cet appareil")]
+    NothingSetAside,
     #[error("copie de sécurité abîmée : {}", .0.display())]
     SafetyCopyDamaged(PathBuf),
     #[error("tâche interrompue : {0}")]
     Task(String),
+}
+
+struct Target {
+    version: SnapshotSummary,
+    server_head: Option<SnapshotSummary>,
+    entries: Vec<Entry>,
+    head_entries: Option<Vec<Entry>>,
+}
+
+pub(crate) fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn list(blockers: &[Blocker]) -> String {
@@ -502,7 +534,11 @@ impl<'a> Restorer<'a> {
         self.engine.client()
     }
 
-    fn is_running(&self, game: &DetectedGame) -> Result<bool, String> {
+    pub(crate) fn host(&self) -> &Host {
+        &self.host
+    }
+
+    pub fn running(&self, game: &DetectedGame) -> Result<bool, String> {
         let mut probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(appid) = game.steam_appid
             && probe.running().map_err(|e| e.to_string())?.contains(&appid)
@@ -575,8 +611,46 @@ impl<'a> Restorer<'a> {
             Some(h) => Some(self.version_entries(h).await?),
             None => None,
         };
-        self.build(game.clone(), version, head, entries, head_entries, options)
-            .await
+        let target = Target {
+            version,
+            server_head: head,
+            entries,
+            head_entries,
+        };
+        self.build(game.clone(), target, options, None).await
+    }
+
+    /// Récupération de la tête comme si `base` était la dernière version connue ici, sans la noter.
+    pub async fn plan_aside(
+        &self,
+        game: &DetectedGame,
+        summary: &GameSummary,
+        base: Vec<Entry>,
+        aside: Option<AsideInfo>,
+    ) -> Result<RestorePlan, RestoreError> {
+        let head = summary.head.clone().ok_or(RestoreError::NotOnServer)?;
+        let entries = self.version_entries(&head).await?;
+        let options = RestoreOptions {
+            retrieval: true,
+            prune: true,
+            guarded: true,
+            ..RestoreOptions::default()
+        };
+        let mut plan = self
+            .build(
+                game.clone(),
+                Target {
+                    version: head.clone(),
+                    server_head: Some(head),
+                    entries: entries.clone(),
+                    head_entries: Some(entries),
+                },
+                options,
+                Some(base),
+            )
+            .await?;
+        plan.aside = aside;
+        Ok(plan)
     }
 
     /// Lu dans le blob du manifeste : son empreinte est vérifiée, la liste des fichiers aussi.
@@ -593,15 +667,22 @@ impl<'a> Restorer<'a> {
     async fn build(
         &self,
         game: DetectedGame,
-        version: SnapshotSummary,
-        server_head: Option<SnapshotSummary>,
-        entries: Vec<Entry>,
-        head_entries: Option<Vec<Entry>>,
+        target: Target,
         options: RestoreOptions,
+        base: Option<Vec<Entry>>,
     ) -> Result<RestorePlan, RestoreError> {
-        let running = self.is_running(&game);
+        let Target {
+            version,
+            server_head,
+            entries,
+            head_entries,
+        } = target;
+        let running = self.running(&game);
         let state = Arc::clone(self.state());
-        let known_head = state.head(&game.key)?.map(|h| h.entries);
+        let known_head = match &base {
+            Some(base) => Some(base.clone()),
+            None => state.head(&game.key)?.map(|h| h.entries),
+        };
         let input = plan::PlanInput {
             game,
             host: self.host.clone(),
@@ -614,7 +695,9 @@ impl<'a> Restorer<'a> {
             options,
             registry: self.registry.clone(),
         };
-        blocking(move || plan::build(&state, input)).await
+        let mut plan = blocking(move || plan::build(&state, input)).await?;
+        plan.base = base;
+        Ok(plan)
     }
 
     pub async fn apply(&self, plan: &RestorePlan) -> Result<RestoreReport, RestoreError> {
@@ -626,16 +709,28 @@ impl<'a> Restorer<'a> {
     /// dans la zone de préparation : abandonner avant `finish` ne laisse rien chez le jeu.
     pub async fn prepare(&self, plan: &RestorePlan) -> Result<PreparedRestore, RestoreError> {
         let lock = self.lock(&plan.game).await?;
-        let fresh = self
+        self.prepare_locked(plan, lock).await
+    }
+
+    pub(crate) async fn prepare_locked(
+        &self,
+        plan: &RestorePlan,
+        lock: GameLock,
+    ) -> Result<PreparedRestore, RestoreError> {
+        let mut fresh = self
             .build(
                 plan.detected.clone(),
-                plan.version.clone(),
-                plan.server_head.clone(),
-                plan.entries.clone(),
-                plan.head_entries.clone(),
+                Target {
+                    version: plan.version.clone(),
+                    server_head: plan.server_head.clone(),
+                    entries: plan.entries.clone(),
+                    head_entries: plan.head_entries.clone(),
+                },
                 plan.options,
+                plan.base.clone(),
             )
             .await?;
+        fresh.aside = plan.aside.clone();
         if !fresh.blockers.is_empty() {
             return Err(RestoreError::Blocked(fresh.blockers));
         }
@@ -729,15 +824,17 @@ impl<'a> Restorer<'a> {
                 Err(RestoreError::NotSavedFirst("trop de fichiers".into()))
             }
             BackupOutcome::Skipped(SkipReason::KeyCollision) => Err(RestoreError::Blocked(vec![Blocker::KeyCollision])),
-            BackupOutcome::Skipped(SkipReason::Busy) => Err(RestoreError::Busy),
+            BackupOutcome::Skipped(SkipReason::Busy | SkipReason::Examining) => Err(RestoreError::Busy),
         }
     }
 
     async fn write_version(&self, plan: &RestorePlan, blobs: &Path) -> Result<SafetyCopy, RestoreError> {
+        // Mise de côté : la copie garde tous les fichiers trouvés, même ceux identiques à la version mise en place.
+        let keep_all = plan.aside.is_some();
         let touched: Vec<Touched> = plan
             .files
             .iter()
-            .filter(|f| f.action != FileAction::Same)
+            .filter(|f| f.action != FileAction::Same || keep_all && f.existing.is_some())
             .filter_map(|f| {
                 Some(Touched {
                     path: f.target.clone()?,
@@ -755,14 +852,25 @@ impl<'a> Restorer<'a> {
                 new_sha256: None,
             }))
             .collect();
+        let cause = match &plan.aside {
+            Some(aside) => SafetyCause::SetAside {
+                version_id: plan.version.id,
+                version_seq: plan.version.seq,
+                aside_id: aside.version.id,
+                aside_seq: aside.version.seq,
+                until_ms: UnixMillis::now().0.saturating_add(millis(ASIDE_RETENTION)),
+                taken: false,
+            },
+            None => SafetyCause::Restore {
+                version_id: plan.version.id,
+                version_seq: plan.version.seq,
+            },
+        };
         let header = Header {
             game: plan.game.clone(),
             game_name: plan.game_name.clone(),
             steam_appid: plan.detected.steam_appid,
-            cause: SafetyCause::Restore {
-                version_id: plan.version.id,
-                version_seq: plan.version.seq,
-            },
+            cause,
         };
         let state = Arc::clone(self.state());
         let (plan, blobs, access) = (plan.clone(), blobs.to_path_buf(), self.registry.clone());

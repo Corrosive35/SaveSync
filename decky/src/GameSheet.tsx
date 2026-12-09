@@ -9,16 +9,16 @@ import {
   ModalRoot,
   showModal,
 } from '@decky/ui';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { dayAndTime, fileCounts, relativeTime, versionDate } from './format';
 import { backend } from './backend';
-import { hasOption, rowLine, steamAppId, withOption } from './logic';
+import { asideParagraph, forgetBody, hasOption, rowLine, steamAppId, withOption } from './logic';
 import { Note, Thumb } from './parts';
 import { ReviewSheet } from './ReviewSheet';
 import { canSetLaunchOptions, readLaunchOptions, writeLaunchOptions } from './steam';
 import { t } from './strings';
-import type { ActionDone, Game, GameDetail, Preview, Version } from './types';
+import type { ActionDone, Aside, Game, GameDetail, Preview, Version } from './types';
 
 interface Props {
   game: Game;
@@ -141,7 +141,15 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const [done, setDone] = useState<ActionDone | null>(null);
+  const [focus, setFocus] = useState<'undo' | 'backup' | null>(null);
+  const undoButton = useRef<HTMLDivElement>(null);
+  const backupButton = useRef<HTMLDivElement>(null);
   const appId = steamAppId(game);
+
+  useEffect(() => {
+    if (focus === 'undo' && done?.undoKey) undoButton.current?.focus();
+    if (focus === 'backup' && !detail?.aside) backupButton.current?.focus();
+  }, [focus, done, detail]);
 
   const load = async () => {
     const result = await backend.game(game.key);
@@ -158,17 +166,42 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
   }, []);
 
   type Outcome = { ok: true; data: ActionDone } | { ok: false; error: string };
-  const run = async (label: string, work: () => Promise<Outcome>) => {
+  const run = async (label: string, work: () => Promise<Outcome>, after: 'undo' | 'backup' | null = null) => {
     setWorking(label);
     setDone(null);
     setError(null);
+    setFocus(null);
     const result = await work();
     setWorking(null);
     if (result.ok) setDone(result.data);
     else setError(result.error);
     onChanged();
-    load();
+    await load();
+    if (result.ok) setFocus(after);
   };
+
+  const takeAside = (aside: Aside) =>
+    showModal(
+      <ConfirmModal
+        strTitle={t.takeTitle(aside.kind)}
+        strDescription={detail?.state === 'review' ? `${t.takeBody} ${t.takeEndsReview}` : t.takeBody}
+        strOKButtonText={t.takeAside}
+        strCancelButtonText={t.cancel}
+        onOK={() => run(t.taking, () => backend.takeAside(game.key), 'undo')}
+      />,
+    );
+
+  const forgetAside = (aside: Aside) =>
+    showModal(
+      <ConfirmModal
+        strTitle={t.forgetTitle(aside.kind)}
+        strDescription={forgetBody(aside)}
+        strOKButtonText={t.forgetAside}
+        strCancelButtonText={t.cancel}
+        bDestructiveWarning={aside.versionPresent !== true}
+        onOK={() => run(t.keeping, () => backend.forgetAside(game.key), 'backup')}
+      />,
+    );
 
   const restore = async (version: Version, steamCloud = false) => {
     setWorking(t.preparing);
@@ -212,6 +245,11 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
           <div>
             <div>{game.name}</div>
             <div style={{ fontSize: 14, opacity: 0.7, textTransform: 'none' }}>{line}</div>
+            {detail?.retrieved && (
+              <div style={{ fontSize: 14, opacity: 0.7, textTransform: 'none' }}>
+                {t.retrievedLine(detail.retrieved.deviceName, relativeTime(detail.retrieved.atMs, now))}
+              </div>
+            )}
           </div>
         </div>
       </DialogHeader>
@@ -226,14 +264,47 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
               </DialogButton>
             </>
           )}
-          <DialogButton disabled={working !== null} onClick={() => run(t.backingUp, () => backend.backupGame(game.key))}>
+          <DialogButton
+            ref={backupButton}
+            disabled={working !== null}
+            onClick={() => run(t.backingUp, () => backend.backupGame(game.key))}
+          >
             {working ?? t.backupNow}
           </DialogButton>
+          {detail?.aside && (
+            <>
+              <Note>
+                <span aria-hidden="true">↺ </span>
+                {asideParagraph(detail.aside)}
+              </Note>
+              <Focusable flow-children="horizontal" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                {detail.aside.gameRunning ? (
+                  <p style={{ flex: 1, margin: 0 }}>{t.closeToTake}</p>
+                ) : (
+                  <DialogButton
+                    style={{ flex: 1, minHeight: 44 }}
+                    onClick={() => detail.aside && takeAside(detail.aside)}
+                  >
+                    {t.takeAside}
+                  </DialogButton>
+                )}
+                {detail.aside.copyPresent && (
+                  <DialogButton
+                    style={{ width: 'auto', minHeight: 44 }}
+                    onClick={() => detail.aside && forgetAside(detail.aside)}
+                  >
+                    {t.forgetAside}
+                  </DialogButton>
+                )}
+              </Focusable>
+            </>
+          )}
           {done && (
             <Note>
               <p>{done.message}</p>
               {done.undoKey && (
                 <DialogButton
+                  ref={undoButton}
                   style={{ marginTop: 8 }}
                   onClick={() => run(t.restoring, () => backend.undo(done.undoKey ?? game.key))}
                 >

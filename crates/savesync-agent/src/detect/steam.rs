@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use savesync_core::game_key::STEAM_SHORTCUT_FLAG;
 
@@ -8,6 +9,7 @@ use super::host::real_path;
 use super::vdf::{self, Table, Value};
 
 pub const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
+const STALE_DOWNLOAD: Duration = Duration::from_secs(24 * 3600);
 
 pub const TOOL_APPIDS: &[u32] = &[
     228_980,   // Steamworks Common Redistributables
@@ -511,6 +513,64 @@ pub fn users(root: &Path, errors: &mut Vec<SteamFileError>) -> Vec<SteamUser> {
     found.into_values().collect()
 }
 
+/// Celui de la bibliothèque de l'appmanifest : une autre peut garder le prefix d'une ancienne installation.
+pub fn library_prefix(library: &Path, appid: u32) -> Option<PathBuf> {
+    let path = library.join("steamapps").join("compatdata").join(appid.to_string());
+    (fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) && prefix_ready(&path)).then_some(path)
+}
+
+fn app_state(install_dir: &Path, appid: u32) -> Option<(PathBuf, Option<Table>)> {
+    let apps = install_dir.parent()?.parent()?;
+    let manifest = apps.join(format!("appmanifest_{appid}.acf"));
+    let table = fs::read(manifest)
+        .ok()
+        .and_then(|bytes| vdf::parse_text(&String::from_utf8_lossy(&bytes)).ok())
+        .and_then(|root| root.table("AppState").cloned());
+    Some((apps.to_path_buf(), table))
+}
+
+fn state_number(state: &Table, key: &str) -> Option<u64> {
+    state.str(key).and_then(|value| value.trim().parse().ok())
+}
+
+/// Preuve qu'une installation est en cours : l'appmanifest n'est pas encore « entièrement installé ».
+pub fn installing(install_dir: &Path, appid: u32) -> bool {
+    let Some((apps, state)) = app_state(install_dir, appid) else {
+        return false;
+    };
+    match state.as_ref().and_then(|s| state_number(s, "StateFlags")) {
+        Some(flags) => flags & 4 == 0,
+        None => apps.join("downloading").join(appid.to_string()).is_dir(),
+    }
+}
+
+/// Installation ou mise à jour en cours : le dépôt peut encore livrer des fichiers dans le dossier du jeu.
+pub fn downloading(install_dir: &Path, appid: u32) -> bool {
+    downloading_at(install_dir, appid, SystemTime::now())
+}
+
+/// Un dossier `downloading/<appid>` oublié par Steam retiendrait les récupérations sans fin : ancien, il ne compte plus.
+pub(crate) fn downloading_at(install_dir: &Path, appid: u32, now: SystemTime) -> bool {
+    let Some((apps, state)) = app_state(install_dir, appid) else {
+        return false;
+    };
+    let marker = apps.join("downloading").join(appid.to_string());
+    let fresh = fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .is_ok_and(|modified| now.duration_since(modified).map_or(true, |age| age < STALE_DOWNLOAD));
+    if marker.is_dir() && fresh {
+        return true;
+    }
+    let Some(state) = state else {
+        return false;
+    };
+    let pending = matches!(
+        (state_number(&state, "BytesDownloaded"), state_number(&state, "BytesToDownload")),
+        (Some(done), Some(total)) if done < total
+    );
+    pending || state_number(&state, "StateFlags").is_some_and(|flags| flags & 4 == 0 || flags & 1024 != 0)
+}
+
 /// Écrire dans un prefix inachevé empêcherait Proton de l'installer.
 pub fn prefix_ready(compat_dir: &Path) -> bool {
     let pfx = compat_dir.join("pfx");
@@ -890,6 +950,67 @@ mod tests {
         assert_eq!(legacy_shortcut_appid("1234", "56789"), 0xCBF4_3926);
         assert!(is_shortcut_appid(legacy_shortcut_appid("a", "b")));
         assert!(!is_shortcut_appid(620));
+    }
+
+    #[test]
+    fn an_installation_in_progress_is_a_positive_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        let install = tree.game(3_321_460, "Crimson Desert", None);
+        assert!(!installing(&install, 3_321_460), "entièrement installé");
+        assert!(!downloading(&install, 3_321_460));
+        let acf = |flags: &str, done: u64, total: u64| {
+            format!(
+                "\"AppState\"\n{{\n\t\"appid\"\t\t\"3321460\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\
+                 \"BytesDownloaded\"\t\t\"{done}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n}}\n"
+            )
+        };
+        let manifest = tree.root.join("steamapps/appmanifest_3321460.acf");
+        fs::write(&manifest, acf("1026", 10, 100)).unwrap();
+        assert!(installing(&install, 3_321_460));
+        assert!(downloading(&install, 3_321_460));
+        fs::write(&manifest, acf("1030", 10, 100)).unwrap();
+        assert!(
+            !installing(&install, 3_321_460),
+            "mise à jour d'un jeu déjà installé : pas une preuve d'installation"
+        );
+        assert!(downloading(&install, 3_321_460), "mais rien sous <base> avant la fin");
+        fs::write(&manifest, acf("4", 100, 100)).unwrap();
+        fs::create_dir_all(tree.root.join("steamapps/downloading/3321460")).unwrap();
+        assert!(downloading(&install, 3_321_460));
+        assert!(!installing(&install, 3_321_460));
+        let later = SystemTime::now() + Duration::from_secs(2 * 24 * 3600);
+        assert!(
+            !downloading_at(&install, 3_321_460, later),
+            "dossier `downloading` oublié depuis deux jours, appmanifest installé : plus rien n'attend"
+        );
+        fs::write(&manifest, acf("1030", 10, 100)).unwrap();
+        assert!(
+            downloading_at(&install, 3_321_460, later),
+            "l'appmanifest, lui, fait foi"
+        );
+        assert!(!installing(Path::new("/"), 3_321_460), "dossier sans bibliothèque");
+    }
+
+    #[test]
+    fn the_prefix_comes_from_the_library_of_the_app_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        let card = tmp.path().join("carte-sd");
+        tree.library(&card);
+        tree.game(1_145_360, "Hades", Some(&card));
+        let old = tree.prefix(1_145_360, &[]);
+        let fresh = tree.prefix_in(&card, 1_145_360, &[]);
+        let mut options = crate::detect::ScanOptions::new(crate::detect::Host::Linux(tree.linux_dirs()));
+        options.steam_roots = Some(vec![tree.root.clone()]);
+        let report = crate::detect::scan(&options);
+        let game = report.game(&"steam:1145360".parse().unwrap()).unwrap();
+        assert_eq!(
+            game.proton_prefix.as_deref(),
+            Some(real_path(&fresh).unwrap().as_path())
+        );
+        assert_ne!(game.proton_prefix.as_deref(), Some(real_path(&old).unwrap().as_path()));
+        assert_eq!(library_prefix(&real_path(&tree.root).unwrap(), 5), None);
     }
 
     #[test]

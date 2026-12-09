@@ -264,6 +264,13 @@ class Inputs(unittest.TestCase):
         with self.assertRaises(backend.Refused):
             backend.version_body(["liste"])
 
+    def test_set_aside_files_have_their_own_paths(self):
+        self.assertEqual(backend.game_path("steam:3321460", "/aside/take"), "/v1/games/steam%3A3321460/aside/take")
+        plugin = backend.Plugin()
+        for call in (plugin.take_aside, plugin.forget_aside):
+            result = asyncio.run(call(None))
+            self.assertEqual((result["ok"], result["running"]), (False, True))
+
     def test_plugin_rejects_a_bad_plan_id(self):
         plugin = backend.Plugin()
         for bad in (True, -1, "3", 1.5):

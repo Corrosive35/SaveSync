@@ -13,5 +13,7 @@ export const backend = {
   undo: callable<[key: string], Result<ActionDone>>('undo'),
   review: callable<[key: string], Result<Review>>('review'),
   keep: callable<[key: string, version: string], Result<ActionDone>>('keep'),
+  takeAside: callable<[key: string], Result<ActionDone>>('take_aside'),
+  forgetAside: callable<[key: string], Result<ActionDone>>('forget_aside'),
   startApp: callable<[], Result<null>>('start_app'),
 };

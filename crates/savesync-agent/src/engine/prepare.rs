@@ -87,7 +87,7 @@ pub(crate) fn prepare(
     }))
 }
 
-fn collect(
+pub(crate) fn collect(
     state: &LocalState,
     game: &DetectedGame,
     options: &PrepareOptions,

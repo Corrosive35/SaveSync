@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use savesync_core::{GameKey, SnapshotReason};
+use savesync_core::{GameKey, SnapshotReason, UnixMillis};
 
-use super::{BackupOutcome, Engine, FlushReport};
+use super::{BackupOutcome, Engine, FlushReport, SkipReason};
 use crate::detect::{DetectedGame, GameSource, Host};
+use crate::state::Session;
+use crate::sync::aside::{SEEN_GAP, keep_uninstalled};
 use crate::sync::live::{self, Live, LiveConfig};
-use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Syncer};
+use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Syncer, note_installed};
 
 /// Observe seulement : jamais de mise en pause de processus (anti-triche).
 pub trait GameProbe: Send {
@@ -37,19 +39,7 @@ pub struct ProcessHints {
 impl ProcessHints {
     /// Ni le dossier d'un raccourci Steam (`/usr/bin`, un lanceur), ni celui d'un jeu ajouté à la main (ses saves).
     pub fn of(game: &DetectedGame, host: &Host) -> Self {
-        let system: Vec<PathBuf> = match host {
-            Host::Windows(dirs) => vec![dirs.windows.clone()],
-            Host::Linux(_) => ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc"]
-                .into_iter()
-                .map(PathBuf::from)
-                .collect(),
-        };
-        let usable = |dir: &&PathBuf| {
-            dir.is_absolute()
-                && dir.parent().is_some()
-                && !host.home().starts_with(dir)
-                && !system.iter().any(|s| dir.starts_with(s))
-        };
+        let usable = |dir: &&PathBuf| !too_broad(dir, host);
         let dirs = game
             .install_dir
             .iter()
@@ -64,6 +54,20 @@ impl ProcessHints {
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty() && self.prefixes.is_empty()
     }
+}
+
+pub(crate) fn too_broad(dir: &Path, host: &Host) -> bool {
+    let system: Vec<PathBuf> = match host {
+        Host::Windows(dirs) => vec![dirs.windows.clone()],
+        Host::Linux(_) => ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    };
+    !dir.is_absolute()
+        || dir.parent().is_none()
+        || host.home().starts_with(dir)
+        || system.iter().any(|s| dir.starts_with(s))
 }
 
 /// Jeu Steam ou raccourci Steam : `RunningAppID` ou l'environnement des processus disent s'il est ouvert.
@@ -109,6 +113,13 @@ pub enum WatchAction {
 /// Flux d'événements ouvert : la vérification périodique ne sert plus que de filet de sécurité.
 pub const LIVE_CHECK_FACTOR: u32 = 5;
 
+#[derive(Debug, Clone, Copy)]
+struct Opened {
+    at: Instant,
+    at_ms: i64,
+    seen: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Scheduler {
     config: WatchConfig,
@@ -119,6 +130,10 @@ pub struct Scheduler {
     next_flush: Option<Instant>,
     next_check: Instant,
     last_check: Option<Instant>,
+    /// Dernière observation de la liste des jeux ouverts : une partie n'est vue en entière qu'à `SEEN_GAP` près.
+    last_poll: Option<(Instant, i64)>,
+    opened: BTreeMap<u32, Opened>,
+    sessions: BTreeMap<u32, Vec<Session>>,
 }
 
 impl Scheduler {
@@ -132,7 +147,19 @@ impl Scheduler {
             next_flush: None,
             next_check: now,
             last_check: None,
+            last_poll: None,
+            opened: BTreeMap::new(),
+            sessions: BTreeMap::new(),
         }
+    }
+
+    pub fn take_sessions(&mut self, appid: u32) -> Vec<Session> {
+        self.sessions.remove(&appid).unwrap_or_default()
+    }
+
+    /// La sonde a échoué : le début ou la fin d'une partie en cours ne sera pas vu à temps.
+    pub fn lost_sight(&mut self) {
+        self.last_poll = None;
     }
 
     pub fn running(&self) -> &BTreeSet<u32> {
@@ -148,16 +175,44 @@ impl Scheduler {
     }
 
     pub fn observe(&mut self, now: Instant, running: BTreeSet<u32>) -> Vec<WatchAction> {
+        self.observe_at(now, UnixMillis::now().0, running)
+    }
+
+    /// Durées et écarts au plus large de l'horloge monotone et de l'horloge murale : une mise en veille compte.
+    pub fn observe_at(&mut self, now: Instant, now_ms: i64, running: BTreeSet<u32>) -> Vec<WatchAction> {
+        let gap = i64::try_from(SEEN_GAP.as_millis()).unwrap_or(i64::MAX);
+        let seen = self.last_poll.is_some_and(|(at, at_ms)| {
+            now.saturating_duration_since(at) <= SEEN_GAP && now_ms.saturating_sub(at_ms) <= gap
+        });
+        let (before, before_ms) = self.last_poll.unwrap_or((now, now_ms));
         let mut actions = Vec::new();
         for appid in running.difference(&self.running) {
             self.due.remove(appid);
+            self.opened.insert(
+                *appid,
+                Opened {
+                    at: before,
+                    at_ms: before_ms,
+                    seen,
+                },
+            );
             actions.push(WatchAction::Started(*appid));
         }
         for appid in self.running.difference(&running) {
             self.due.insert(*appid, now + self.config.quiet);
+            if let Some(opened) = self.opened.remove(appid) {
+                let monotonic = i64::try_from(now.saturating_duration_since(opened.at).as_millis()).unwrap_or(i64::MAX);
+                self.sessions.entry(*appid).or_default().push(Session {
+                    start_ms: opened.at_ms,
+                    end_ms: now_ms,
+                    duration_ms: monotonic.max(now_ms.saturating_sub(opened.at_ms)),
+                    complete: opened.seen && seen,
+                });
+            }
             actions.push(WatchAction::Stopped(*appid));
         }
         self.running = running;
+        self.last_poll = Some((now, now_ms));
         let ready: Vec<u32> = self
             .due
             .iter()
@@ -271,6 +326,7 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
     let mut scheduler = Scheduler::new(config.clone(), Instant::now());
     let mut checker = Checker::new();
     let mut probe_failed = false;
+    let state = engine.state();
     let mut live = false;
     let check_gap = sync
         .as_ref()
@@ -299,16 +355,28 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                 scheduler.running().clone()
             }
         };
-        for action in scheduler.observe(Instant::now(), running) {
+        let actions = scheduler.observe(Instant::now(), running);
+        if probe_failed {
+            scheduler.lost_sight();
+        }
+        for action in actions {
             match action {
                 WatchAction::Started(appid) => on_event(WatchEvent::GameStarted(appid)),
                 WatchAction::Stopped(appid) => on_event(WatchEvent::GameStopped(appid)),
                 WatchAction::Backup(appid) => {
+                    let sessions = scheduler.take_sessions(appid);
                     let Some(games) = scan_games(&scan, &mut on_event).await else {
                         continue;
                     };
+                    checker.saw_appeared(note_installed(state, &games).unwrap_or_default());
                     for game in games.iter().filter(|g| g.steam_appid == Some(appid)) {
-                        backup(engine, game, &mut on_event).await;
+                        for session in &sessions {
+                            let _ = state.record_session(&game.key, *session);
+                        }
+                        if backup(engine, game, &mut on_event).await {
+                            checker.examine_soon(game.key.clone());
+                            scheduler.check_soon(Instant::now());
+                        }
                     }
                 }
                 WatchAction::Check => {
@@ -335,15 +403,35 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                         )
                         .await;
                     scheduler.checked(Instant::now(), report.reachable());
+                    let released = report.released.clone();
                     on_event(WatchEvent::Checked(report));
+                    for game in &released {
+                        if !game.steam_appid.is_some_and(|id| scheduler.is_pending(id)) {
+                            backup(engine, game, &mut on_event).await;
+                        }
+                    }
                 }
                 WatchAction::CatchUp => {
                     if let Some(games) = scan_games(&scan, &mut on_event).await {
+                        checker.saw_appeared(note_installed(state, &games).unwrap_or_default());
+                        let mut examine = false;
                         for game in &games {
                             let busy = game.steam_appid.is_some_and(|id| scheduler.is_pending(id));
-                            if !busy {
-                                backup(engine, game, &mut on_event).await;
+                            if busy {
+                                continue;
                             }
+                            let held = if game.installed {
+                                backup(engine, game, &mut on_event).await
+                            } else {
+                                keep(engine, game, &mut on_event).await
+                            };
+                            if held && game.installed {
+                                checker.examine_soon(game.key.clone());
+                                examine = true;
+                            }
+                        }
+                        if examine {
+                            scheduler.check_soon(Instant::now());
                         }
                     }
                     if flush(engine, &mut on_event).await {
@@ -424,16 +512,29 @@ async fn scan_quietly(scan: &Scan) -> Option<Vec<DetectedGame>> {
     tokio::task::spawn_blocking(move || scan()).await.ok()
 }
 
-async fn backup(engine: &Engine, game: &DetectedGame, on_event: &mut impl FnMut(WatchEvent)) {
+/// Vrai quand la sauvegarde attend l'examen du jeu : une vérification doit suivre tout de suite.
+async fn backup(engine: &Engine, game: &DetectedGame, on_event: &mut impl FnMut(WatchEvent)) -> bool {
     let result = engine
         .backup(game, SnapshotReason::Auto)
         .await
         .map_err(|e| e.to_string());
+    announce(game, result, on_event)
+}
+
+/// Jeu désinstallé (prefix seul) : jamais une sauvegarde ordinaire, qui finirait en deux parties à départager.
+async fn keep(engine: &Engine, game: &DetectedGame, on_event: &mut impl FnMut(WatchEvent)) -> bool {
+    let result = keep_uninstalled(engine, game).await.map_err(|e| e.to_string());
+    announce(game, result, on_event)
+}
+
+fn announce(game: &DetectedGame, result: Result<BackupOutcome, String>, on_event: &mut impl FnMut(WatchEvent)) -> bool {
+    let examining = matches!(result, Ok(BackupOutcome::Skipped(SkipReason::Examining)));
     on_event(WatchEvent::Backup {
         game: game.key.clone(),
         name: game.name.clone(),
         result,
     });
+    examining
 }
 
 /// Vrai quand le serveur vient de revenir.
@@ -589,11 +690,13 @@ pub mod proc {
         let dirs: Vec<PathBuf> = dirs.iter().flat_map(|d| [d.clone(), real(d)]).collect();
         let prefixes: Vec<PathBuf> = prefixes.iter().flat_map(|p| [real(p), real(&p.join("pfx"))]).collect();
         let me = std::process::id();
+        // Lancés par Steam, ce processus et ses parents ont le dossier du jeu pour dossier courant.
+        let ancestors = ancestors(root, me);
         for entry in fs::read_dir(root)?.flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
                 continue;
             };
-            if pid == me {
+            if pid == me || ancestors.contains(&pid) {
                 continue;
             }
             let dir = entry.path();
@@ -618,6 +721,26 @@ pub mod proc {
             }
         }
         Ok(false)
+    }
+
+    fn ancestors(root: &Path, me: u32) -> BTreeSet<u32> {
+        let mut found = BTreeSet::new();
+        let mut pid = me;
+        while let Some(parent) = fs::read_to_string(root.join(pid.to_string()).join("stat"))
+            .ok()
+            .and_then(|stat| parent_pid(&stat))
+        {
+            if parent == 0 || !found.insert(parent) {
+                break;
+            }
+            pid = parent;
+        }
+        found
+    }
+
+    pub fn parent_pid(stat: &str) -> Option<u32> {
+        let after = &stat[stat.rfind(')')? + 1..];
+        after.split_whitespace().nth(1)?.parse().ok()
     }
 
     /// Compté après la parenthèse fermante : le nom du processus peut contenir espaces et parenthèses.
@@ -774,6 +897,65 @@ mod tests {
         assert_eq!(scheduler.observe(t(16), set(&[])), [WatchAction::Backup(504230)]);
         assert!(!scheduler.is_pending(504230));
         assert!(scheduler.observe(t(18), set(&[])).is_empty());
+    }
+
+    #[test]
+    fn a_game_session_is_seen_in_full_only_if_closed_just_before_and_after() {
+        let start = Instant::now();
+        let mut scheduler = Scheduler::new(WatchConfig::default(), start);
+        let t = |s: u64| start + Duration::from_secs(s);
+        let w = |s: u64| 1_800_000_000_000 + i64::try_from(s).unwrap() * 1000;
+        let mut at = |s: u64, ids: &[u32]| {
+            scheduler.observe_at(t(s), w(s), set(ids));
+        };
+        at(0, &[]);
+        at(2, &[7]);
+        at(150, &[7]);
+        at(180, &[7]);
+        at(182, &[]);
+        let full = Session {
+            start_ms: w(0),
+            end_ms: w(182),
+            duration_ms: 182_000,
+            complete: true,
+        };
+        assert_eq!(
+            scheduler.take_sessions(7),
+            [full],
+            "fermé vu 2 s avant et 2 s après ; les écarts pendant la partie ne comptent pas"
+        );
+        assert!(scheduler.take_sessions(7).is_empty());
+
+        scheduler.observe_at(t(200), w(200), set(&[]));
+        scheduler.observe_at(t(230), w(230), set(&[9]));
+        scheduler.observe_at(t(232), w(232), set(&[]));
+        assert!(
+            !scheduler.take_sessions(9)[0].complete,
+            "début vu en retard : boucle occupée par un envoi"
+        );
+        scheduler.observe_at(t(240), w(240), set(&[9]));
+        scheduler.observe_at(t(300), w(300), set(&[]));
+        assert!(!scheduler.take_sessions(9)[0].complete, "fin vue en retard");
+        scheduler.observe_at(t(302), w(302), set(&[9]));
+        scheduler.lost_sight();
+        scheduler.observe_at(t(304), w(304), set(&[]));
+        assert!(!scheduler.take_sessions(9)[0].complete, "sonde en échec");
+
+        let mut restarted = Scheduler::new(WatchConfig::default(), t(400));
+        restarted.observe_at(t(400), w(400), set(&[7]));
+        restarted.observe_at(t(402), w(402), set(&[]));
+        assert!(
+            !restarted.take_sessions(7)[0].complete,
+            "app redémarrée pendant la partie"
+        );
+
+        restarted.observe_at(t(404), w(404), set(&[7]));
+        restarted.observe_at(t(406), w(406) + 3 * 3_600_000, set(&[]));
+        let slept = restarted.take_sessions(7)[0];
+        assert!(
+            slept.duration_ms >= 3 * 3_600_000 && !slept.complete,
+            "mise en veille : l'horloge murale compte"
+        );
     }
 
     #[test]

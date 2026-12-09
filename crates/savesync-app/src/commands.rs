@@ -147,6 +147,16 @@ pub async fn remove_game(agent: Agents<'_>, key: String) -> Res<ActionDone> {
 }
 
 #[tauri::command]
+pub async fn take_aside(agent: Agents<'_>, key: String) -> Res<ActionDone> {
+    agent.take_aside(&key).await
+}
+
+#[tauri::command]
+pub async fn forget_aside(agent: Agents<'_>, key: String) -> Res<ActionDone> {
+    agent.forget_aside(&key).await
+}
+
+#[tauri::command]
 pub async fn game_detail(agent: Agents<'_>, key: String) -> Res<GameDetailView> {
     agent.game_detail(&key).await
 }

@@ -59,6 +59,13 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   **Annuler**). Les jeux suivis par Steam Cloud ne sont jamais récupérés ainsi : Steam s'en charge. Un jeu lancé hors
   de Steam (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) est vu ouvert quand un programme de son dossier
   d'installation tourne, ou, sous Linux, quand Wine utilise son prefix.
+- **Installation neuve** : un jeu tout juste installé qui trouve sur l'appareil les fichiers d'une ancienne
+  installation, ou qui vient d'être lancé une première fois (15 min au plus, sans anciens fichiers), reprend quand
+  même la partie du serveur : ces fichiers sont d'abord gardés dans les versions (« Anciens fichiers trouvés à
+  l'installation », « Partie du premier lancement ») et dans une copie sur l'appareil pendant un an. La fiche du jeu
+  le signale : **Reprendre ces fichiers** en refait votre partie, **Ne plus les garder** efface la copie. Dans le
+  doute (partie plus longue, jeu joué avant SaveSync, horloge décalée…), les deux parties sont gardées et vous
+  choisissez.
 - **Deux parties différentes** : si vous avez joué sur deux appareils sans que le second ait reçu la partie du
   premier (hors ligne, par exemple), les deux parties sont gardées sur le serveur, aucun fichier n'est remplacé et le
   jeu passe « ⚠ À vérifier ». Toucher le badge ouvre la comparaison : appareil, heure, taille et nombre de fichiers

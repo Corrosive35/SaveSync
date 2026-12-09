@@ -402,3 +402,41 @@ async fn drives_the_same_agent_as_the_window() {
         (422, Some(text::UNKNOWN_GAME))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_game_mode_sees_the_card_and_its_actions() {
+    let fx = crate::agent::tests::deck_with_leftovers().await;
+    let agent = Arc::clone(&fx.deck);
+    let port = start(Arc::clone(&agent), None).await.unwrap().port();
+    let token = access(&agent).token;
+    let api = |request: String| {
+        let token = token.clone();
+        async move { call(port, &request, Some(&token), &[], None).await }
+    };
+    let game = api(format!("GET /v1/games/{CELESTE}")).await;
+    assert_eq!(game.status, 200, "{:?}", game.body);
+    assert_eq!(game.body["retrieved"]["deviceName"], "PC Salon");
+    let card = &game.body["aside"];
+    assert_eq!(card["kind"], "leftovers");
+    assert_eq!(card["copyPresent"], true);
+    assert_eq!(card["versionPresent"], true);
+    assert_eq!(card["gameRunning"], false);
+    assert!(card["untilMs"].as_i64().is_some() && card["versionId"].is_string());
+    let games = api("GET /v1/games".into()).await;
+    let row = games.body["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == CELESTE)
+        .unwrap();
+    assert_eq!(row["retrieved"]["deviceName"], "PC Salon");
+
+    let forgotten = api(format!("POST /v1/games/{CELESTE}/aside/forget")).await;
+    assert_eq!(forgotten.status, 200, "{:?}", forgotten.body);
+    assert!(forgotten.body["message"].as_str().unwrap().starts_with("Copie effacée"));
+    let game = api(format!("GET /v1/games/{CELESTE}")).await;
+    assert!(game.body["aside"].is_null());
+    let again = api(format!("POST /v1/games/{CELESTE}/aside/take")).await;
+    assert_eq!(again.status, 422);
+    assert_eq!(again.body["error"], crate::text::ASIDE_NONE);
+}

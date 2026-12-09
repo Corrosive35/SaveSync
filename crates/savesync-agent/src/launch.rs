@@ -4,20 +4,22 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use savesync_core::{GameKey, UnixMillis};
+use savesync_core::{SnapshotReason, UnixMillis};
 
 use crate::client::ServerClient;
 use crate::detect::{DetectedGame, Host};
-use crate::engine::watch::{NoProbe, appid_from_environ};
+use crate::engine::watch::{NoProbe, ProcessHints, appid_from_environ, system_probe};
 use crate::engine::{BackupOutcome, Engine, SkipReason};
-use crate::restore::safety;
-use crate::state::LocalState;
-use crate::sync::{Decision, Hold, Step, SyncMode, SyncOutcome, Syncer, note_installed};
+use crate::restore::{RestoreError, millis, safety};
+use crate::state::{AsideKind, LocalState, Session};
+use crate::sync::{Decision, Hold, NotNew, Step, SyncMode, SyncOutcome, Syncer, note_installed};
 
 /// Tout ce qui passe par le réseau avant le jeu tient dans ce délai, sinon le jeu démarre sans rien écrire.
 pub const DECISION_LIMIT: Duration = Duration::from_secs(15);
+/// Après la partie, Steam attend que SaveSync rende la main : au-delà, abandon sans rien écrire.
+pub const AFTER_LIMIT: Duration = Duration::from_secs(30);
 pub const LOG_FILE: &str = "launch.log";
 const LOG_LIMIT: u64 = 256 * 1024;
 
@@ -31,6 +33,7 @@ pub struct Launcher {
     pub connect: Connect,
     pub scan: Scan,
     pub budget: Duration,
+    pub after_budget: Duration,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +81,7 @@ pub async fn run(launcher: Launcher, request: LaunchRequest) -> i32 {
         connect,
         scan,
         budget,
+        after_budget,
     } = launcher;
     let deadline = tokio::time::Instant::now() + budget;
 
@@ -114,7 +118,12 @@ pub async fn run(launcher: Launcher, request: LaunchRequest) -> i32 {
     };
     let engine = engine.map(Arc::new);
     if let (Some(engine), Some(game)) = (&engine, &game) {
-        let (engine, game, dir) = (Arc::clone(engine), game.clone(), state.dir().to_path_buf());
+        let (engine, game, dir, host) = (
+            Arc::clone(engine),
+            game.clone(),
+            state.dir().to_path_buf(),
+            host.clone(),
+        );
         // Isolée dans sa tâche : même une erreur imprévue (panique) laisse le jeu démarrer.
         let task = tokio::spawn(async move {
             before(&engine, &host, &game, reinstalled, deadline, &Log::new(&dir)).await;
@@ -126,7 +135,19 @@ pub async fn run(launcher: Launcher, request: LaunchRequest) -> i32 {
 
     log.write(&format!("lancement de {}", program.to_string_lossy()));
     let mut command = game_command(program, args);
+    let (started, started_ms) = (Instant::now(), UnixMillis::now());
     let status = tokio::task::spawn_blocking(move || command.status()).await;
+    if let Some(game) = &game {
+        let ended_ms = UnixMillis::now();
+        let duration = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let session = Session {
+            start_ms: started_ms.0,
+            end_ms: ended_ms.0,
+            duration_ms: duration.max(ended_ms.0 - started_ms.0),
+            complete: true,
+        };
+        let _ = state.record_session(&game.key, session);
+    }
     let code = match status {
         Ok(Ok(status)) => exit_code(status),
         Ok(Err(error)) => {
@@ -142,7 +163,9 @@ pub async fn run(launcher: Launcher, request: LaunchRequest) -> i32 {
 
     if let (Some(engine), Some(game)) = (engine, game) {
         let dir = state.dir().to_path_buf();
-        let task = tokio::spawn(async move { after(&engine, &scan, &game.key, &Log::new(&dir)).await });
+        let task = tokio::spawn(async move {
+            after(&engine, &host, &scan, &game, after_budget, &Log::new(&dir)).await;
+        });
         if task.await.is_err() {
             log.write("sauvegarde après la partie interrompue");
         }
@@ -196,7 +219,11 @@ async fn before(
     let prepared = tokio::time::timeout_at(deadline, async {
         let summary = engine.client().game(&game.key).await?;
         let evaluation = syncer.evaluate(game, summary.as_ref(), mode).await?;
-        if evaluation.decision == Decision::Retrieve && evaluation.hold.is_none() {
+        if matches!(
+            evaluation.decision,
+            Decision::Retrieve | Decision::Recover | Decision::SetAside
+        ) && evaluation.hold.is_none()
+        {
             log.write(&format!(
                 "« {} » : récupération de la version la plus récente…",
                 game.name
@@ -230,16 +257,123 @@ async fn before(
     }
 }
 
-async fn after(engine: &Engine, scan: &Scan, key: &GameKey, log: &Log) {
-    let scan = Arc::clone(scan);
-    let Ok(games) = tokio::task::spawn_blocking(move || scan()).await else {
-        return;
+enum After {
+    Step(Result<Step, RestoreError>),
+    Backup(Result<BackupOutcome, crate::engine::EngineError>),
+    StillOpen,
+}
+
+const OPEN_CHECKS: u32 = 5;
+
+/// Un lanceur (Ubisoft, EA…) peut rendre la main alors que le jeu tourne : Steam ne le dit pas, les processus si.
+async fn still_open(host: &Host, game: &DetectedGame) -> bool {
+    let hints = ProcessHints::of(game, host);
+    if hints.is_empty() {
+        return true;
+    }
+    for attempt in 0..OPEN_CHECKS {
+        let (dirs, prefixes) = (hints.dirs.clone(), hints.prefixes.clone());
+        let open = tokio::task::spawn_blocking(move || system_probe().running_from(&dirs, &prefixes)).await;
+        if matches!(open, Ok(Ok(false))) {
+            return false;
+        }
+        if attempt + 1 < OPEN_CHECKS {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    true
+}
+
+/// Seule la mise en place locale, sans réseau, peut dépasser le budget une fois commencée.
+async fn after(engine: &Engine, host: &Host, scan: &Scan, game: &DetectedGame, budget: Duration, log: &Log) {
+    let deadline = tokio::time::Instant::now() + budget;
+    let syncer = Syncer::new(engine, host.clone(), Box::new(NoProbe));
+    let mode = SyncMode::BeforeLaunch { reinstalled: false };
+    let key = game.key.clone();
+    let state = engine.state();
+    let step = tokio::time::timeout_at(deadline, async {
+        let scan = Arc::clone(scan);
+        let games = tokio::task::spawn_blocking(move || scan()).await.ok()?;
+        let game = games.into_iter().find(|g| g.key == key)?;
+        let examined = state.examination(&key).ok().flatten().is_some() && state.head(&key).ok().flatten().is_none();
+        if examined && still_open(host, &game).await {
+            return Some((game, After::StillOpen));
+        }
+        if examined && let Ok(Some(summary)) = engine.client().game(&key).await {
+            match syncer.evaluate(&game, Some(&summary), mode).await {
+                Ok(evaluation) if matches!(evaluation.decision, Decision::SetAside | Decision::Recover) => {
+                    let step = syncer.prepare_act(&game, Some(&summary), evaluation, mode).await;
+                    return Some((game, After::Step(step)));
+                }
+                Ok(evaluation) => {
+                    if let Some(reason) = evaluation.not_new {
+                        log.write(&format!(
+                            "« {} » : pas une installation neuve ({}), fichiers laissés tels quels",
+                            game.name,
+                            not_new_text(reason)
+                        ));
+                    }
+                }
+                Err(error) => return Some((game, After::Step(Err(error)))),
+            }
+        }
+        let backup = engine.backup(&game, SnapshotReason::Auto).await;
+        Some((game, After::Backup(backup)))
+    })
+    .await;
+    let (game, after) = match step {
+        Err(_) => {
+            log.write(&format!(
+                "« {} » : pas fini à temps (serveur lent ou injoignable), rien n'a été écrit : SaveSync reprendra \
+                 plus tard",
+                game.name
+            ));
+            return;
+        }
+        Ok(None) => return,
+        Ok(Some(done)) => done,
     };
-    let Some(game) = games.iter().find(|g| &g.key == key) else {
-        return;
+    let outcome = match after {
+        After::Step(Ok(Step::Done(outcome))) => outcome,
+        After::StillOpen => {
+            log.write(&still_open_text(&game));
+            return;
+        }
+        After::Step(Ok(Step::Ready(_))) if still_open(host, &game).await => {
+            log.write(&still_open_text(&game));
+            return;
+        }
+        After::Step(Ok(Step::Ready(prepared))) => match syncer.finish(&game, *prepared).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                log.write(&format!("« {} » : récupération impossible ({error})", game.name));
+                return;
+            }
+        },
+        After::Step(Err(error)) => {
+            log.write(&format!(
+                "« {} » : vérification impossible ({error}), rien n'a été écrit",
+                game.name
+            ));
+            return;
+        }
+        After::Backup(outcome) => {
+            log.write(&format!("« {} » : {}", game.name, backup_text(outcome)));
+            return;
+        }
     };
-    let outcome = engine.backup(game, savesync_core::SnapshotReason::Auto).await;
-    let text = match outcome {
+    log.write(&format!("« {} » : {}", game.name, describe(&outcome)));
+}
+
+fn still_open_text(game: &DetectedGame) -> String {
+    format!(
+        "« {} » : le jeu tourne encore après la fin du lanceur, rien n'a été écrit : SaveSync s'en chargera",
+        game.name
+    )
+}
+
+fn backup_text(outcome: Result<BackupOutcome, crate::engine::EngineError>) -> String {
+    match outcome {
         Ok(BackupOutcome::Sent(sent)) if sent.needs_review => {
             "sauvegardé ; deux parties différentes sont gardées, à vérifier dans SaveSync".into()
         }
@@ -247,19 +381,64 @@ async fn after(engine: &Engine, scan: &Scan, key: &GameKey, log: &Log) {
         Ok(BackupOutcome::UpToDate) => "rien de nouveau à sauvegarder".into(),
         Ok(BackupOutcome::Queued { .. }) => "serveur injoignable : la sauvegarde partira plus tard".into(),
         Ok(BackupOutcome::Skipped(SkipReason::Busy)) => "sauvegarde déjà en cours".into(),
+        Ok(BackupOutcome::Skipped(SkipReason::Examining)) => {
+            "fichiers d'avant l'installation à examiner : SaveSync décidera à sa prochaine vérification".into()
+        }
         Ok(BackupOutcome::Skipped(_)) => "rien à sauvegarder".into(),
         Err(error) => format!("sauvegarde impossible ({error})"),
-    };
-    log.write(&format!("« {} » : {text}", game.name));
+    }
+}
+
+pub fn not_new_text(reason: NotNew) -> String {
+    let minutes = millis(crate::sync::aside::MAX_FIRST_SESSION) / 60_000;
+    match reason {
+        NotNew::AutoOff => "récupération automatique coupée".into(),
+        NotNew::ClockBehind => "horloge de l'appareil revenue en arrière".into(),
+        NotNew::NotInstalledAfter => "jeu installé avant que SaveSync le voie".into(),
+        NotNew::Sessions => "plusieurs parties depuis l'installation".into(),
+        NotNew::SessionNotSeen => "partie que SaveSync n'a pas vue en entier".into(),
+        NotNew::LongSession => format!("partie de plus de {minutes} min"),
+        NotNew::RecentFile | NotNew::CreatedAfter | NotNew::FileBefore => {
+            "fichiers modifiés ou repris depuis l'installation".into()
+        }
+        NotNew::UnknownDate => "date d'un fichier illisible".into(),
+        NotNew::OtherAccount => "fichiers d'un autre compte Steam".into(),
+        NotNew::NewFolder => "fichiers dans un dossier que la dernière version n'a pas".into(),
+        NotNew::CannotPutInPlace => "la dernière version ne peut pas être mise en place d'office".into(),
+        NotNew::StillDownloading => "téléchargement de Steam inachevé depuis plus d'un jour".into(),
+    }
+}
+
+fn aside_files(kind: AsideKind) -> &'static str {
+    match kind {
+        AsideKind::Leftovers => "fichiers d'une ancienne installation",
+        AsideKind::FirstLaunch => "fichiers du premier lancement",
+    }
 }
 
 pub fn describe(outcome: &SyncOutcome) -> String {
     match outcome {
         SyncOutcome::UpToDate | SyncOutcome::Adopted => "déjà à jour".into(),
-        SyncOutcome::Retrieved(done) => match &done.from_device {
-            Some(device) => format!("version de « {device} » récupérée"),
-            None => "version la plus récente récupérée".into(),
-        },
+        SyncOutcome::Retrieved(done) => {
+            let retrieved = match &done.from_device {
+                Some(device) => format!("version de « {device} » récupérée"),
+                None => "version la plus récente récupérée".into(),
+            };
+            match &done.aside {
+                Some(aside) => format!(
+                    "{} gardés dans les versions (n° {}), {retrieved}",
+                    aside_files(aside.kind),
+                    aside.version.seq
+                ),
+                None => retrieved,
+            }
+        }
+        SyncOutcome::SetAside { done, then } => format!(
+            "{} gardés dans les versions (n° {}) ; {}",
+            aside_files(done.kind),
+            done.version.seq,
+            describe(then)
+        ),
         SyncOutcome::Held(hold) => hold_text(*hold).into(),
         SyncOutcome::Blocked(blockers) => blockers.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ; "),
         SyncOutcome::NeedsSend => "sauvegarde après la partie".into(),
@@ -280,6 +459,7 @@ pub fn hold_text(hold: Hold) -> &'static str {
         Hold::Busy => "une sauvegarde ou une restauration de ce jeu est en cours",
         Hold::TooManyFiles => "trop de fichiers",
         Hold::Unwatched => "SaveSync ne peut pas savoir si ce jeu est ouvert : restaurez cette version depuis sa fiche",
+        Hold::Installing => "Steam installe encore ce jeu",
     }
 }
 

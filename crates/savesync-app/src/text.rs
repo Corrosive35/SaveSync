@@ -1,5 +1,6 @@
 use savesync_agent::client::{AddressError, ClientError};
 use savesync_agent::restore::{Blocker, RestoreError};
+use savesync_agent::state::AsideKind;
 
 pub const APP: &str = "SaveSync";
 pub const MENU_OPEN: &str = "Ouvrir SaveSync";
@@ -179,6 +180,42 @@ pub fn notify_retrieved(game: &str, device: Option<&str>) -> String {
     match device {
         Some(device) => format!("« {game} » : partie récupérée depuis {device}."),
         None => format!("« {game} » : partie la plus récente récupérée."),
+    }
+}
+
+pub fn notify_aside(game: &str, kind: AsideKind, device: Option<&str>) -> String {
+    match (kind, device) {
+        (AsideKind::Leftovers, Some(device)) => format!(
+            "« {game} » : partie récupérée depuis {device}. Les fichiers d'une ancienne installation sont gardés : \
+             vous pouvez les reprendre depuis sa fiche."
+        ),
+        (AsideKind::Leftovers, None) => format!(
+            "« {game} » : partie la plus récente récupérée. Les fichiers d'une ancienne installation sont gardés : \
+             vous pouvez les reprendre depuis sa fiche."
+        ),
+        (AsideKind::FirstLaunch, Some(device)) => format!(
+            "« {game} » : la partie de {device} vous attend au prochain lancement. Les fichiers de votre premier \
+             lancement sont gardés : vous pouvez les reprendre depuis sa fiche."
+        ),
+        (AsideKind::FirstLaunch, None) => format!(
+            "« {game} » : la partie la plus récente vous attend au prochain lancement. Les fichiers de votre premier \
+             lancement sont gardés : vous pouvez les reprendre depuis sa fiche."
+        ),
+    }
+}
+
+pub const ASIDE_TAKEN: &str =
+    "Fichiers repris et remis en place sur cet appareil. Vos autres appareils les récupéreront à leur tour.";
+pub const ASIDE_CLOSE_GAME: &str = "Fermez le jeu pour reprendre ces fichiers.";
+pub const ASIDE_NONE: &str = "Aucun fichier de ce jeu n'est gardé sur cet appareil.";
+pub const ASIDE_FORGOTTEN: &str = "Copie effacée de cet appareil.";
+pub const ASIDE_STILL_IN_VERSIONS: &str = "Ces fichiers restent dans les versions tant que le serveur les garde.";
+
+pub fn aside_forgotten(version_present: bool) -> String {
+    if version_present {
+        format!("{ASIDE_FORGOTTEN} {ASIDE_STILL_IN_VERSIONS}")
+    } else {
+        ASIDE_FORGOTTEN.into()
     }
 }
 

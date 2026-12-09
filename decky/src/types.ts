@@ -18,6 +18,26 @@ export interface Status {
 
 export type RowState = 'busy' | 'error' | 'review' | 'queued' | 'ok' | 'new';
 
+export interface Retrieved {
+  deviceName: string | null;
+  atMs: number;
+  seq: number;
+}
+
+export type AsideKind = 'leftovers' | 'first_launch';
+
+export interface Aside {
+  kind: AsideKind;
+  filesModifiedMs: number | null;
+  untilMs: number;
+  versionId: string | null;
+  versionSeq: number;
+  copyPresent: boolean;
+  copySize: number | null;
+  versionPresent: boolean | null;
+  gameRunning: boolean;
+}
+
 export interface Game {
   key: string;
   name: string;
@@ -26,6 +46,7 @@ export interface Game {
   message: string | null;
   steamAppId: number | null;
   waiting: boolean;
+  retrieved: Retrieved | null;
 }
 
 export interface Games {
@@ -59,6 +80,8 @@ export interface GameDetail {
   moreVersions: boolean;
   manualWaiting: Version | null;
   manualUnwatched: boolean;
+  retrieved: Retrieved | null;
+  aside: Aside | null;
 }
 
 export interface Preview {

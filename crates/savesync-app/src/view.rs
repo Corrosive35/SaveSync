@@ -5,7 +5,7 @@ use savesync_agent::custom;
 use savesync_agent::detect::{Confidence, DetectedGame, GameSource};
 use savesync_agent::registry;
 use savesync_agent::restore::{Blocker, FileAction, NewDeviceOverview, OverviewStatus, RestorePlan, UnusualReason};
-use savesync_agent::state::Retrieval;
+use savesync_agent::state::{AsideKind, Retrieval, SetAside};
 use savesync_agent::sync::ReviewSides;
 use savesync_core::api::{GameSummary, SnapshotSummary};
 use savesync_core::game_key::GameKeyKind;
@@ -280,6 +280,54 @@ pub struct LastRestoreView {
     pub finished: bool,
     pub retrieved_from: Option<String>,
     pub retrieved: bool,
+    /// Copie faite par une mise de côté : « Reprendre » la remplace, pas l'annulation.
+    pub aside: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsideView {
+    pub kind: &'static str,
+    pub files_modified_ms: Option<i64>,
+    pub until_ms: i64,
+    pub version_id: Option<String>,
+    pub version_seq: u64,
+    pub copy_present: bool,
+    pub copy_size: Option<u64>,
+    /// `None` : serveur injoignable.
+    pub version_present: Option<bool>,
+    pub game_running: bool,
+}
+
+pub fn aside_kind(kind: AsideKind) -> &'static str {
+    match kind {
+        AsideKind::Leftovers => "leftovers",
+        AsideKind::FirstLaunch => "first_launch",
+    }
+}
+
+/// Visible tant que la copie ou la version existe, jusqu'à l'échéance ; l'étiquette de la version n'est jamais lue.
+pub fn aside_view(
+    aside: &SetAside,
+    copy_size: Option<u64>,
+    version_present: Option<bool>,
+    game_running: bool,
+    now_ms: i64,
+) -> Option<AsideView> {
+    if now_ms >= aside.until_ms || copy_size.is_none() && version_present != Some(true) {
+        return None;
+    }
+    Some(AsideView {
+        kind: aside_kind(aside.kind),
+        files_modified_ms: aside.files_modified_ms,
+        until_ms: aside.until_ms,
+        version_id: aside.snapshot_id.map(|id| id.to_string()),
+        version_seq: aside.seq,
+        copy_present: copy_size.is_some(),
+        copy_size,
+        version_present,
+        game_running,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -300,6 +348,7 @@ pub struct GameDetailView {
     pub untracked: Option<String>,
     pub last_restore: Option<LastRestoreView>,
     pub retrieved: Option<RetrievedView>,
+    pub aside: Option<AsideView>,
     /// Version d'un autre appareil qui ne sera pas mise en place d'office : à vérifier dans l'aperçu.
     pub manual_waiting: Option<VersionView>,
     /// Mise de côté parce que rien ne dit ici si le jeu est ouvert.

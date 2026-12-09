@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 use std::time::Instant;
 
 use savesync_core::api::{CreateSnapshotRequest, ErrorCode, SnapshotSummary};
+use savesync_core::snapshot::Entry;
 use savesync_core::{GameKey, Sha256, SnapshotReason, UnixMillis};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -58,6 +59,8 @@ pub enum SkipReason {
     /// Jamais de version partielle.
     TooManyFiles,
     Busy,
+    /// Jeu apparu sans version connue ici : une vérification décide d'abord d'où viennent ses fichiers.
+    Examining,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +140,8 @@ pub struct Engine {
     linked: SyncMutex<BTreeSet<GameKey>>,
     tuning: UploadTuning,
     resumable: SyncMutex<Option<(bool, Instant)>>,
+    /// Hors ligne, un seul délai d'expiration par minute : le rattrapage n'attend pas pour chaque jeu à examiner.
+    offline_since: SyncMutex<Option<Instant>>,
 }
 
 impl Engine {
@@ -154,6 +159,7 @@ impl Engine {
             linked: SyncMutex::new(BTreeSet::new()),
             tuning: UploadTuning::default(),
             resumable: SyncMutex::new(None),
+            offline_since: SyncMutex::new(None),
         }
     }
 
@@ -184,10 +190,127 @@ impl Engine {
 
     /// Les jeux sous Steam Cloud sont sauvegardés aussi (archive) : seule leur restauration automatique est exclue.
     pub async fn backup(&self, game: &DetectedGame, reason: SnapshotReason) -> Result<BackupOutcome, EngineError> {
+        if reason == SnapshotReason::Auto && self.examining(game).await? {
+            return Ok(BackupOutcome::Skipped(SkipReason::Examining));
+        }
         let Some(lock) = self.state.lock_game_within(&game.key, BRIEF_LOCK_WAIT).await? else {
             return Ok(BackupOutcome::Skipped(SkipReason::Busy));
         };
         self.backup_locked(game, reason, &lock).await
+    }
+
+    /// Sans version sur le serveur, ou récupération automatique coupée, l'envoi ordinaire reprend.
+    pub async fn examining(&self, game: &DetectedGame) -> Result<bool, EngineError> {
+        if game.files.is_empty()
+            || self.state.examination(&game.key)?.is_none()
+            || self.state.head(&game.key)?.is_some()
+        {
+            return Ok(false);
+        }
+        if !self.state.auto_retrieve()? {
+            self.state.forget_examination(&game.key)?;
+            return Ok(false);
+        }
+        let offline = || self.offline_since.lock().unwrap_or_else(PoisonError::into_inner);
+        if offline().is_some_and(|since| since.elapsed() < OFFLINE_PAUSE) {
+            return Ok(true);
+        }
+        match self.client.game(&game.key).await {
+            Ok(summary) => {
+                *offline() = None;
+                if summary.is_some_and(|s| s.head.is_some()) {
+                    return Ok(true);
+                }
+                self.state.forget_examination(&game.key)?;
+                Ok(false)
+            }
+            Err(error) => {
+                if error.is_unreachable() {
+                    *offline() = Some(Instant::now());
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Jamais en file : sans parent, le serveur la garde sans en faire l'actuelle ; sinon rien ne change.
+    pub(crate) async fn send_aside(
+        &self,
+        game: &DetectedGame,
+        expected: &[Entry],
+        _lock: &GameLock,
+    ) -> Result<Option<SnapshotSummary>, EngineError> {
+        let _busy = self.busy.lock().await;
+        let state = Arc::clone(&self.state);
+        let (shared, options) = (game.clone(), self.options.clone());
+        let staged = tokio::task::spawn_blocking(move || {
+            let staging = state.staging_root().join(uuid::Uuid::new_v4().to_string());
+            let found = prepare::collect(&state, &shared, &options, &prepare::no_hook, &staging, &BTreeSet::new());
+            (staging, found)
+        })
+        .await
+        .map_err(|e| EngineError::Task(e.to_string()))?;
+        let (staging, found) = staged;
+        let result = self.send_staged(game, expected, &staging, found).await;
+        remove_staging(&staging);
+        result
+    }
+
+    async fn send_staged(
+        &self,
+        game: &DetectedGame,
+        expected: &[Entry],
+        staging: &Path,
+        found: Result<(Vec<Entry>, Vec<crate::state::BlobSource>), EngineError>,
+    ) -> Result<Option<SnapshotSummary>, EngineError> {
+        let (entries, sources) = found?;
+        if entries.is_empty() || !prepare::same_content(&entries, expected) {
+            return Ok(None);
+        }
+        let queued = QueuedVersion {
+            id: -1,
+            version: crate::state::PreparedVersion {
+                game: game.key.clone(),
+                game_name: game.name.clone(),
+                reason: SnapshotReason::PreRestore,
+                captured_at_ms: UnixMillis::now(),
+                staging: staging.to_path_buf(),
+                entries,
+                sources,
+            },
+            attempts: 0,
+            last_error: None,
+        };
+        let failed = |failure: Failure| match failure {
+            Failure::Wait(error) | Failure::Refused(error) => EngineError::Client(error),
+            Failure::Drop(error) => error,
+        };
+        let hashes: Vec<Sha256> = queued
+            .version
+            .entries
+            .iter()
+            .map(|e| e.sha256)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let missing = self.client.missing_blobs(&hashes).await?;
+        self.upload(&queued, &missing).await.map_err(failed)?;
+        let request = CreateSnapshotRequest {
+            parent: None,
+            reason: SnapshotReason::PreRestore,
+            captured_at_ms: queued.version.captured_at_ms,
+            game_name: crate::client::clean_display_name(&game.name),
+            entries: queued.version.entries.clone(),
+        };
+        let response = match self.client.create_snapshot(&game.key, &request).await {
+            Err(ClientError::Api { body, .. }) if body.code == ErrorCode::MissingBlobs && !body.missing.is_empty() => {
+                self.upload(&queued, &body.missing).await.map_err(failed)?;
+                self.client.create_snapshot(&game.key, &request).await?
+            }
+            other => other?,
+        };
+        let _ = self.state.note_server_time(response.snapshot.created_at_ms);
+        Ok(Some(response.snapshot))
     }
 
     pub(crate) async fn backup_locked(
@@ -400,6 +523,7 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             }
         };
+        let _ = self.state.note_server_time(response.snapshot.created_at_ms);
         self.state.set_head(
             &version.game,
             &KnownHead {
@@ -462,6 +586,8 @@ pub(crate) enum AfterHeadMoved {
     Conflict,
     GiveUp,
 }
+
+const OFFLINE_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) fn after_head_moved(reason: SnapshotReason, same_content: bool) -> AfterHeadMoved {
     match reason {

@@ -110,6 +110,21 @@ export interface LastRestoreView {
   finished: boolean;
   retrieved: boolean;
   retrievedFrom: string | null;
+  aside: boolean;
+}
+
+export type AsideKind = 'leftovers' | 'first_launch';
+
+export interface AsideView {
+  kind: AsideKind;
+  filesModifiedMs: number | null;
+  untilMs: number;
+  versionId: string | null;
+  versionSeq: number;
+  copyPresent: boolean;
+  copySize: number | null;
+  versionPresent: boolean | null;
+  gameRunning: boolean;
 }
 
 export interface GameDetailView {
@@ -128,6 +143,7 @@ export interface GameDetailView {
   untracked: string | null;
   lastRestore: LastRestoreView | null;
   retrieved: RetrievedView | null;
+  aside: AsideView | null;
   manualWaiting: VersionView | null;
   manualUnwatched: boolean;
   locations: LocationView[];
@@ -285,6 +301,8 @@ export const api = {
   undoRestore: (key: string) => invoke<ActionDone>('undo_restore', { key }),
   reviewGame: (key: string) => invoke<ReviewView>('review_game', { key }),
   keepVersion: (key: string, version: string) => invoke<ActionDone>('keep_version', { key, version }),
+  takeAside: (key: string) => invoke<ActionDone>('take_aside', { key }),
+  forgetAside: (key: string) => invoke<ActionDone>('forget_aside', { key }),
   updateVersion: (key: string, version: string, pinned: boolean | null, label: string | null) =>
     invoke<VersionView>('update_version', { key, version, pinned, label }),
   openSaveFolder: (key: string) => invoke<void>('open_save_folder', { key }),

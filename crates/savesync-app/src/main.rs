@@ -169,6 +169,7 @@ fn run_game(runtime: &tokio::runtime::Runtime, args: Vec<OsString>) -> i32 {
             scan(&options).games
         }),
         budget: launch::DECISION_LIMIT,
+        after_budget: launch::AFTER_LIMIT,
     };
     runtime.block_on(launch::run(launcher, LaunchRequest { game, command }))
 }
@@ -225,6 +226,8 @@ fn main() {
             commands::undo_restore,
             commands::review_game,
             commands::keep_version,
+            commands::take_aside,
+            commands::forget_aside,
             commands::update_version,
             commands::open_save_folder,
             commands::open_data_folder,

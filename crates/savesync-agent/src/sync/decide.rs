@@ -25,6 +25,19 @@ pub enum Decision {
     Retrieve,
     Adopt,
     BothChanged,
+    /// Les fichiers d'ici sont une version que le serveur garde : elle devient la base, puis récupération.
+    Recover,
+    /// Fichiers d'avant l'installation ou du premier lancement : gardés dans les versions, puis récupération.
+    SetAside,
+}
+
+/// D'où viennent des fichiers locaux sans version connue ici ; ne compte que si la base manque.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LocalOrigin {
+    #[default]
+    Unknown,
+    OnServer,
+    NewHere,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,11 +51,16 @@ pub enum Hold {
     TooManyFiles,
     /// Rien ne dit s'il est ouvert : une version mise en place pendant la partie serait recouverte.
     Unwatched,
+    /// Steam télécharge encore le jeu : un fichier livré par Steam passerait pour une save.
+    Installing,
 }
 
 impl Hold {
     pub fn is_temporary(self) -> bool {
-        matches!(self, Self::Disabled | Self::Running | Self::Queued | Self::Busy)
+        matches!(
+            self,
+            Self::Disabled | Self::Running | Self::Queued | Self::Busy | Self::Installing
+        )
     }
 }
 
@@ -77,7 +95,14 @@ pub fn server_side(head: Option<SnapshotId>, base: Option<SnapshotId>) -> Server
 
 /// `local_is_head` n'est regardé que si les deux côtés ont changé : il demande de lire la liste des fichiers de la tête.
 /// `reinstalled` : le jeu vient de réapparaître parmi les jeux installés, ses saves sont parties avec sa désinstallation.
-pub fn decide(local: LocalSide, server: ServerSide, local_is_head: bool, reinstalled: bool) -> Decision {
+/// `origin` : seulement quand la base manque, dans l'ordre (tête, version gardée, installation neuve).
+pub fn decide(
+    local: LocalSide,
+    server: ServerSide,
+    local_is_head: bool,
+    reinstalled: bool,
+    origin: LocalOrigin,
+) -> Decision {
     use LocalSide as L;
     use ServerSide as S;
     match (local, server) {
@@ -86,12 +111,16 @@ pub fn decide(local: LocalSide, server: ServerSide, local_is_head: bool, reinsta
         (L::Changed, S::NoVersion | S::SameAsBase) => Decision::Send,
         (L::Empty | L::SameAsBase, S::Moved) => Decision::Retrieve,
         (L::Changed, S::Moved) if local_is_head => Decision::Adopt,
-        (L::Changed, S::Moved) => Decision::BothChanged,
+        (L::Changed, S::Moved) => match origin {
+            LocalOrigin::OnServer => Decision::Recover,
+            LocalOrigin::NewHere => Decision::SetAside,
+            LocalOrigin::Unknown => Decision::BothChanged,
+        },
     }
 }
 
 pub fn hold(decision: Decision, guards: Guards) -> Option<Hold> {
-    if decision != Decision::Retrieve {
+    if !matches!(decision, Decision::Retrieve | Decision::Recover) {
         return None;
     }
     if guards.steam_cloud {

@@ -35,7 +35,7 @@ mod games;
 pub(crate) mod invite;
 mod setup;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const MANIFEST_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const MANIFEST_RECHECK: Duration = Duration::from_secs(6 * 3600);
@@ -783,7 +783,11 @@ impl Agent {
             match result {
                 Ok(SyncOutcome::Retrieved(done)) => {
                     retrieved = true;
-                    self.notify(Notice::Saved, text::notify_retrieved(name, done.from_device.as_deref()));
+                    let body = match &done.aside {
+                        Some(aside) => text::notify_aside(name, aside.kind, done.from_device.as_deref()),
+                        None => text::notify_retrieved(name, done.from_device.as_deref()),
+                    };
+                    self.notify(Notice::Saved, body);
                 }
                 Err(error @ (RestoreError::RollbackFailed { .. } | RestoreError::SafetyCopyDamaged(_))) => {
                     let message = text::restore_error(error);

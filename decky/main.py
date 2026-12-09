@@ -448,6 +448,12 @@ class Plugin:
             lambda: self.agent.call("POST", game_path(key, "/keep"), version_body(version), timeout=1800)
         )
 
+    async def take_aside(self, key):
+        return await self._run(lambda: self.agent.call("POST", game_path(key, "/aside/take"), timeout=1800))
+
+    async def forget_aside(self, key):
+        return await self._run(lambda: self.agent.call("POST", game_path(key, "/aside/forget"), timeout=60))
+
     async def start_app(self):
         return await self._run(lambda: self.agent.start())
 

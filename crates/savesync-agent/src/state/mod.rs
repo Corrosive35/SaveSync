@@ -15,8 +15,10 @@ use thiserror::Error;
 
 use crate::detect::Host;
 
+mod aside;
 mod secret;
 
+pub use aside::{AsideKind, Examination, SEEN_GAP, SeenFiles, Session, SetAside};
 pub use secret::{TokenLocation, TokenStore};
 
 pub const DB_FILE: &str = "state.sqlite";
@@ -25,6 +27,8 @@ pub const LOCKS_DIR: &str = "locks";
 /// Un processus lancé au même moment hérite un instant du verrou et le garde après sa libération.
 pub const BRIEF_LOCK_WAIT: Duration = Duration::from_secs(1);
 pub const SAFETY_DIR: &str = "safety";
+/// À part des copies de sécurité : une version plus ancienne de l'app les purgerait au bout de 30 jours.
+pub const KEPT_DIR: &str = "kept";
 const SCHEMA_VERSION: i64 = 1;
 const HASH_CACHE_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 /// Un autre processus peut être en train de préparer : seul un dossier ancien est orphelin.
@@ -79,11 +83,21 @@ CREATE TABLE IF NOT EXISTS uploads (
     position INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS examinations (
+    game TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS asides (
+    game TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+) STRICT;
 ";
 
 const LINK_KEY: &str = "server_link";
 const AUTO_RETRIEVE_KEY: &str = "sync.auto_retrieve";
 const INSTALLED_KEY: &str = "sync.installed";
+const INSTALLED_AT_KEY: &str = "sync.installed_at";
+const SERVER_TIME_KEY: &str = "sync.server_time";
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -246,6 +260,7 @@ impl LocalState {
             tx.execute("DELETE FROM heads", [])?;
             tx.execute("DELETE FROM retrievals", [])?;
             tx.execute("DELETE FROM uploads", [])?;
+            aside::keep_copies(&tx)?;
         }
         tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -268,6 +283,7 @@ impl LocalState {
         tx.execute("DELETE FROM heads", [])?;
         tx.execute("DELETE FROM retrievals", [])?;
         tx.execute("DELETE FROM uploads", [])?;
+        aside::keep_copies(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -315,6 +331,10 @@ impl LocalState {
 
     pub fn safety_root(&self) -> PathBuf {
         self.dir.join(SAFETY_DIR)
+    }
+
+    pub fn kept_root(&self) -> PathBuf {
+        self.dir.join(KEPT_DIR)
     }
 
     /// Comme `try_lock_game`, en réessayant jusqu'à `wait`.

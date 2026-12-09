@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use savesync_agent::client::{ServerAddress, ServerClient, probe};
 use savesync_agent::detect::{Fetched, LinuxDirs, ManifestFetcher};
 use savesync_agent::engine::watch::NoProbe;
+use savesync_agent::sync::{Checker, Syncer, note_installed};
 use savesync_core::api::{ListSnapshotsQuery, PairingRequestList};
 use savesync_core::{SnapshotReason, UnixMillis};
 use savesync_server::{Config, RunningServer};
@@ -21,7 +22,7 @@ const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
 const CELESTE: &str = "steam:504230";
 
 #[derive(Default)]
-struct Recorder {
+pub(crate) struct Recorder {
     pairings: Mutex<Vec<PairingResult>>,
     notes: Mutex<Vec<String>>,
     progress: Mutex<Vec<ProgressView>>,
@@ -69,7 +70,7 @@ fn write_old(path: &Path, content: &[u8]) {
         .unwrap();
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     root: TempDir,
     home: PathBuf,
     steam: PathBuf,
@@ -99,7 +100,7 @@ impl Fixture {
         fixture
     }
 
-    fn save(&self) -> PathBuf {
+    pub(crate) fn save(&self) -> PathBuf {
         self.home.join(".local/share/Celeste/Saves/0.celeste")
     }
 
@@ -629,4 +630,142 @@ async fn a_stopped_watch_no_longer_counts_as_a_live_stream() {
         REFRESH_ONLINE,
         "un nouveau serveur sans flux d'événements est relu toutes les 5 min"
     );
+}
+
+pub(crate) struct Leftovers {
+    pub _pc_fixture: Fixture,
+    pub deck_fixture: Fixture,
+    pub _server: RunningServer,
+    pub deck: Arc<Agent>,
+    pub events: Arc<Recorder>,
+    pub report: Option<CheckReport>,
+}
+
+/// Le Deck garde les fichiers d'une ancienne installation de Celeste ; Celeste vient d'y être réinstallé.
+pub(crate) async fn deck_with_leftovers() -> Leftovers {
+    let pc_fixture = Fixture::new();
+    let server = start_server(&pc_fixture.root.path().join("server"), None).await;
+    let (pc, _) = linked_agent(&pc_fixture, &server, "PC Salon").await;
+    pc.first_run().await.unwrap();
+    assert_eq!(pc.backup_all().await.unwrap().done, 1);
+
+    let deck_fixture = Fixture::new();
+    let manifest = deck_fixture.steam.join("steamapps/appmanifest_504230.acf");
+    let acf = String::from_utf8(fs::read(&manifest).unwrap()).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    let save = deck_fixture.save();
+    fs::write(&save, b"ancienne installation").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&save)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3 * 86_400))
+        .unwrap();
+    let (deck, events) = linked_agent(&deck_fixture, &server, "Steam Deck").await;
+    note_installed(deck.state(), &deck.scan_now()).unwrap();
+    // Le dossier du jeu date d'avant la liste notée : seule l'installation vue en cours prouve qu'il est neuf ici.
+    fs::write(
+        &manifest,
+        acf.replace("\"StateFlags\"\t\t\"4\"", "\"StateFlags\"\t\t\"1026\""),
+    )
+    .unwrap();
+    note_installed(deck.state(), &deck.scan_now()).unwrap();
+    fs::write(&manifest, acf).unwrap();
+
+    let engine = deck.engine().unwrap();
+    let syncer = Syncer::new(&engine, deck_fixture.host(), idle());
+    let mut checker = Checker::new();
+    let report = checker
+        .check(&syncer, None, || async { Some(deck.scan_now()) }, |_| false, |_| {})
+        .await;
+    Leftovers {
+        _pc_fixture: pc_fixture,
+        deck_fixture,
+        _server: server,
+        deck,
+        events,
+        report: Some(report),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leftovers_found_at_installation_get_a_card_one_notification_and_can_be_taken_back() {
+    let mut fx = deck_with_leftovers().await;
+    let report = fx.report.take().unwrap();
+    let done = match report.outcomes.as_slice() {
+        [(_, _, Ok(SyncOutcome::Retrieved(done)))] if done.aside.is_some() => done.clone(),
+        other => panic!("mise de côté attendue : {other:?}"),
+    };
+    assert!(fx.deck.record_check(report));
+    assert!(
+        fx.events.notes.lock().unwrap().is_empty(),
+        "mode « Problèmes » (défaut) : aucune notification, la carte suffit"
+    );
+    settings::set(fx.deck.state(), settings::NOTIFICATIONS, &NotifyMode::All).unwrap();
+    fx.deck.record_check(CheckReport {
+        outcomes: vec![(
+            CELESTE.parse().unwrap(),
+            "Celeste".into(),
+            Ok(SyncOutcome::Retrieved(Box::new(*done))),
+        )],
+        ..CheckReport::default()
+    });
+    assert_eq!(
+        *fx.events.notes.lock().unwrap(),
+        [
+            "« Celeste » : partie récupérée depuis PC Salon. Les fichiers d'une ancienne installation sont gardés : \
+          vous pouvez les reprendre depuis sa fiche."
+        ],
+        "une seule notification, à la place de « partie récupérée »"
+    );
+
+    let detail = fx.deck.game_detail(CELESTE).await.unwrap();
+    let aside = detail.aside.clone().expect("carte de la fiche");
+    assert_eq!(aside.kind, "leftovers");
+    assert!(aside.copy_present && !aside.game_running);
+    assert_eq!(aside.copy_size, Some(b"ancienne installation".len() as u64));
+    assert_eq!(aside.version_present, Some(true));
+    let age = UnixMillis::now().0 - aside.files_modified_ms.unwrap();
+    assert!((3 * 86_400_000 - 60_000..3 * 86_400_000 + 60_000).contains(&age));
+    assert!(detail.retrieved.is_some(), "ligne « Récupéré depuis » inchangée");
+    assert!(
+        detail.last_restore.as_ref().is_some_and(|r| r.retrieved && r.aside),
+        "« Annuler » de la ligne masqué : la dernière copie est celle de la mise de côté"
+    );
+    assert_eq!(fs::read(fx.deck_fixture.save()).unwrap(), b"chapitre 1");
+
+    let taken = fx.deck.take_aside(CELESTE).await.unwrap();
+    assert_eq!(taken.message, text::ASIDE_TAKEN);
+    assert_eq!(taken.undo_key.as_deref(), Some(CELESTE), "« Annuler » proposé");
+    assert_eq!(fs::read(fx.deck_fixture.save()).unwrap(), b"ancienne installation");
+    assert!(
+        fx.deck.game_detail(CELESTE).await.unwrap().aside.is_none(),
+        "la carte disparaît"
+    );
+    assert_eq!(
+        fx.deck.take_aside(CELESTE).await.unwrap_err(),
+        text::ASIDE_NONE,
+        "rien à reprendre deux fois"
+    );
+    fx.deck.undo_restore(CELESTE).await.unwrap();
+    assert_eq!(fs::read(fx.deck_fixture.save()).unwrap(), b"chapitre 1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leftovers_no_longer_kept_leave_the_version_alone() {
+    let fx = deck_with_leftovers().await;
+    let before = versions(&fx.deck).await;
+    let done = fx.deck.forget_aside(CELESTE).await.unwrap();
+    assert_eq!(
+        done.message,
+        "Copie effacée de cet appareil. Ces fichiers restent dans les versions tant que le serveur les garde."
+    );
+    assert_eq!(done.undo_key, None, "effacement définitif : pas d'« Annuler »");
+    assert!(fx.deck.game_detail(CELESTE).await.unwrap().aside.is_none());
+    assert_eq!(
+        versions(&fx.deck).await,
+        before,
+        "un appareil ne supprime pas de version"
+    );
+    assert_eq!(fx.deck.forget_aside(CELESTE).await.unwrap_err(), text::ASIDE_NONE);
 }

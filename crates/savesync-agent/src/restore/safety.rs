@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use savesync_core::snapshot::Entry;
 use savesync_core::{GameKey, LogicalPath, Sha256, SnapshotId, UnixMillis};
 use serde::{Deserialize, Serialize};
 
@@ -15,12 +16,26 @@ use crate::state::{LocalState, game_dir_name};
 pub const RECORD_FILE: &str = "record.json";
 const FILES_DIR: &str = "files";
 const RECORD_FORMAT: u32 = 1;
+/// Aucune copie ne date d'avant l'app (novembre 2026) : une date antérieure vient d'une horloge remise à zéro.
+pub const PLAUSIBLE_SINCE: UnixMillis = UnixMillis(1_793_491_200_000);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SafetyCause {
-    Restore { version_id: SnapshotId, version_seq: u64 },
+    Restore {
+        version_id: SnapshotId,
+        version_seq: u64,
+    },
     Undo,
+    SetAside {
+        version_id: SnapshotId,
+        version_seq: u64,
+        aside_id: SnapshotId,
+        aside_seq: u64,
+        until_ms: i64,
+        #[serde(default)]
+        taken: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +112,11 @@ pub(crate) struct Header {
 }
 
 pub(crate) fn create(state: &LocalState, header: Header, touched: &[Touched]) -> Result<Pending, RestoreError> {
-    let game_dir = state.safety_root().join(game_dir_name(&header.game));
+    let root = match header.cause {
+        SafetyCause::SetAside { .. } => state.kept_root(),
+        _ => state.safety_root(),
+    };
+    let game_dir = root.join(game_dir_name(&header.game));
     let now = UnixMillis::now();
     let dir = unique_dir(&game_dir, &stamp(now))?;
     let mut record = Record {
@@ -242,12 +261,16 @@ pub(crate) fn info(dir: &Path, record: &Record) -> SafetyCopy {
     }
 }
 
+fn game_dirs(state: &LocalState) -> impl Iterator<Item = fs::DirEntry> {
+    [state.safety_root(), state.kept_root()]
+        .into_iter()
+        .filter_map(|root| fs::read_dir(root).ok())
+        .flat_map(|games| games.flatten())
+}
+
 pub(crate) fn all(state: &LocalState) -> Vec<(PathBuf, Record)> {
     let mut found = Vec::new();
-    let Ok(games) = fs::read_dir(state.safety_root()) else {
-        return found;
-    };
-    for game in games.flatten() {
+    for game in game_dirs(state) {
         let Ok(copies) = fs::read_dir(game.path()) else {
             continue;
         };
@@ -266,37 +289,103 @@ pub(crate) fn latest(state: &LocalState, game: &GameKey) -> Option<(PathBuf, Rec
     all(state).into_iter().rev().find(|(_, record)| &record.game == game)
 }
 
-/// Une copie sans `record.json` vient d'une opération interrompue avant toute écriture : sa date de dossier fait foi.
 pub(crate) fn purge(state: &LocalState, retention: Duration) -> usize {
-    let limit = UnixMillis::now()
-        .0
-        .saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
-    let mut removed = 0;
-    let Ok(games) = fs::read_dir(state.safety_root()) else {
+    purge_at(state, retention, UnixMillis::now())
+}
+
+/// Une copie sans `record.json` vient d'une opération interrompue avant toute écriture : sa date de dossier fait foi.
+/// Une copie de mise de côté n'expire qu'à l'heure du serveur aussi, inconnue après un changement de serveur.
+pub(crate) fn purge_at(state: &LocalState, retention: Duration, now: UnixMillis) -> usize {
+    if now < PLAUSIBLE_SINCE {
         return 0;
-    };
-    for game in games.flatten() {
+    }
+    let retention = super::millis(retention);
+    let limit = now.0.saturating_sub(retention);
+    let aside_now = state.server_time().ok().flatten().map(|server| server.min(now));
+    let mut removed = 0;
+    for game in game_dirs(state) {
         let game_dir = game.path();
         let Ok(copies) = fs::read_dir(&game_dir) else {
             continue;
         };
         for copy in copies.flatten() {
             let dir = copy.path();
-            let created = match read(&dir) {
-                Some(record) => record.created_at_ms.0,
+            let expired = match read(&dir) {
+                Some(mut record) if record.created_at_ms < PLAUSIBLE_SINCE => {
+                    restamp(&mut record, now);
+                    let _ = write_record(&dir, &record);
+                    false
+                }
+                Some(record) => match record.cause {
+                    SafetyCause::SetAside {
+                        until_ms, taken: false, ..
+                    } => aside_now.is_some_and(|aside_now| until_ms < aside_now.0),
+                    _ => record.created_at_ms.0 < limit,
+                },
                 None => copy
                     .metadata()
                     .and_then(|m| m.modified())
-                    .map(|t| UnixMillis::from_system_time(t).0)
-                    .unwrap_or(i64::MAX),
+                    .map(UnixMillis::from_system_time)
+                    .is_ok_and(|modified| modified >= PLAUSIBLE_SINCE && modified.0 < limit),
             };
-            if created < limit && fs::remove_dir_all(&dir).is_ok() {
+            if expired && fs::remove_dir_all(&dir).is_ok() {
                 removed += 1;
             }
         }
         let _ = fs::remove_dir(&game_dir);
     }
     removed
+}
+
+fn restamp(record: &mut Record, now: UnixMillis) {
+    if let SafetyCause::SetAside { until_ms, .. } = &mut record.cause {
+        *until_ms = until_ms.saturating_add(now.0.saturating_sub(record.created_at_ms.0));
+    }
+    record.created_at_ms = now;
+}
+
+/// Après « Reprendre », la copie suit la règle des 30 jours.
+pub(crate) fn mark_taken(dir: &Path) -> Result<(), RestoreError> {
+    let Some(mut record) = read(dir) else {
+        return Ok(());
+    };
+    if let SafetyCause::SetAside { taken, .. } = &mut record.cause {
+        *taken = true;
+        write_record(dir, &record)?;
+    }
+    Ok(())
+}
+
+pub fn aside_entries(dir: &Path) -> Option<Vec<(Entry, PathBuf)>> {
+    let record = read(dir)?;
+    if !matches!(record.cause, SafetyCause::SetAside { .. }) {
+        return None;
+    }
+    Some(
+        record
+            .saved
+            .iter()
+            .map(|saved| {
+                (
+                    Entry {
+                        path: saved.logical.clone(),
+                        sha256: saved.sha256,
+                        size: saved.size,
+                        mtime_ms: UnixMillis(saved.mtime_ns.div_euclid(1_000_000)),
+                    },
+                    dir.join(&saved.stored),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Seulement une copie de mise de côté : « Ne plus les garder » n'efface jamais une autre copie de sécurité.
+pub fn forget_copy(dir: &Path) -> std::io::Result<bool> {
+    match read(dir) {
+        Some(record) if matches!(record.cause, SafetyCause::SetAside { .. }) => fs::remove_dir_all(dir).map(|()| true),
+        _ => Ok(false),
+    }
 }
 
 pub(crate) fn stamp(time: UnixMillis) -> String {

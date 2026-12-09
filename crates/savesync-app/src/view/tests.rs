@@ -320,3 +320,59 @@ fn games_added_by_hand_elsewhere_wait_for_a_folder_here() {
     );
     assert!(view.untracked.is_empty());
 }
+
+#[test]
+fn the_card_shows_until_the_deadline_while_the_copy_or_the_version_exists() {
+    let aside = SetAside {
+        snapshot_id: Some(SnapshotId::generate()),
+        seq: 42,
+        kind: AsideKind::FirstLaunch,
+        copy: Some(PathBuf::from("/copie")),
+        files_modified_ms: None,
+        until_ms: 1_000,
+        at_ms: 1,
+    };
+    let card = aside_view(&aside, Some(12), Some(true), true, 999).unwrap();
+    assert_eq!(card.kind, "first_launch");
+    assert_eq!(card.version_seq, 42);
+    assert!(card.copy_present && card.game_running);
+    assert!(
+        aside_view(&aside, Some(12), Some(true), false, 1_000).is_none(),
+        "échéance"
+    );
+    assert!(
+        aside_view(&aside, None, Some(true), false, 5).is_some(),
+        "version seule"
+    );
+    assert!(
+        aside_view(&aside, Some(3), Some(false), false, 5).is_some(),
+        "copie seule"
+    );
+    assert!(
+        aside_view(&aside, None, Some(false), false, 5).is_none(),
+        "ni copie ni version"
+    );
+    assert!(
+        aside_view(&aside, None, None, false, 5).is_none(),
+        "copie absente, serveur injoignable : rien à reprendre"
+    );
+}
+
+#[test]
+fn notifications_name_the_kind_and_the_device() {
+    assert_eq!(
+        text::notify_aside("Geoplanetical", AsideKind::FirstLaunch, Some("PC Bureau")),
+        "« Geoplanetical » : la partie de PC Bureau vous attend au prochain lancement. Les fichiers de votre premier \
+         lancement sont gardés : vous pouvez les reprendre depuis sa fiche."
+    );
+    assert_eq!(
+        text::notify_aside("Crimson Desert", AsideKind::Leftovers, None),
+        "« Crimson Desert » : partie la plus récente récupérée. Les fichiers d'une ancienne installation sont gardés : \
+         vous pouvez les reprendre depuis sa fiche."
+    );
+    assert!(
+        text::notify_aside("Geoplanetical", AsideKind::FirstLaunch, None)
+            .starts_with("« Geoplanetical » : la partie la plus récente vous attend au prochain lancement.")
+    );
+    assert_eq!(text::aside_forgotten(false), "Copie effacée de cet appareil.");
+}

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use savesync_core::LogicalPath;
@@ -218,4 +219,242 @@ fn forgetting_the_server_keeps_the_queue() {
     assert_eq!(state.server_link().unwrap(), None);
     assert_eq!(state.head(&game).unwrap(), None);
     assert_eq!(state.queue_len().unwrap(), 1);
+}
+
+fn keys(names: &[&str]) -> BTreeSet<GameKey> {
+    names.iter().map(|n| n.parse().unwrap()).collect()
+}
+
+fn eligible(names: &[&str], installing: bool) -> BTreeMap<GameKey, bool> {
+    names.iter().map(|n| (n.parse().unwrap(), installing)).collect()
+}
+
+#[test]
+fn the_installed_list_and_games_to_examine_are_noted_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    let crimson: GameKey = "steam:3321460".parse().unwrap();
+    let hades: GameKey = "steam:1145360".parse().unwrap();
+    let both = ["steam:3321460", "steam:1145360"];
+    assert!(
+        state
+            .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], false), UnixMillis(100))
+            .unwrap()
+            .is_empty(),
+        "premier scan : rien n'apparaît"
+    );
+    assert_eq!(
+        state.examination(&crimson).unwrap(),
+        None,
+        "jeu présent au premier scan"
+    );
+
+    state
+        .set_head(
+            &hades,
+            &KnownHead {
+                snapshot_id: SnapshotId::generate(),
+                seq: 1,
+                entries: Vec::new(),
+                updated_at_ms: UnixMillis(1),
+            },
+        )
+        .unwrap();
+    let appeared = state
+        .note_installed_at(&keys(&both), &eligible(&both, false), UnixMillis(200))
+        .unwrap();
+    assert_eq!(appeared, keys(&both[1..]));
+    assert_eq!(state.examination(&hades).unwrap(), None, "version déjà connue ici");
+
+    state
+        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(300))
+        .unwrap();
+    let appeared = state
+        .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], false), UnixMillis(400))
+        .unwrap();
+    assert_eq!(appeared, keys(&both[..1]));
+    let exam = state.examination(&crimson).unwrap().unwrap();
+    assert_eq!(exam.t0_ms, 300, "T0 : date de la liste où il manquait");
+    assert_eq!(exam.appeared_ms, Some(400), "date du scan où il est apparu");
+    assert!(!exam.installing);
+    state
+        .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], true), UnixMillis(500))
+        .unwrap();
+    assert!(state.examination(&crimson).unwrap().unwrap().installing);
+    let session = Session {
+        start_ms: 510,
+        end_ms: 520,
+        duration_ms: 10,
+        complete: true,
+    };
+    let another = Session {
+        start_ms: 60_000,
+        end_ms: 70_000,
+        duration_ms: 10_000,
+        complete: true,
+    };
+    assert!(state.record_session(&crimson, session).unwrap());
+    assert!(state.record_session(&crimson, another).unwrap());
+    let exam = state.examination(&crimson).unwrap().unwrap();
+    assert_eq!((exam.sessions, exam.session), (2, Some(session)));
+    assert!(!state.record_session(&hades, session).unwrap(), "rien à examiner");
+
+    state
+        .note_installed_at(&keys(&both[..1]), &eligible(&[], false), UnixMillis(600))
+        .unwrap();
+    assert_eq!(
+        state.examination(&crimson).unwrap(),
+        None,
+        "plus examinable (ajouté à la main…)"
+    );
+    state
+        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(700))
+        .unwrap();
+    state
+        .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], false), UnixMillis(800))
+        .unwrap();
+    state
+        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(900))
+        .unwrap();
+    assert_eq!(
+        state.examination(&crimson).unwrap(),
+        None,
+        "désinstallé : plus rien à examiner"
+    );
+}
+
+/// L'option de lancement et l'app notent la liste au même moment : l'apparition est vue une fois, l'examen reste.
+#[test]
+fn two_processes_noting_at_once_never_lose_the_game_to_examine() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = LocalState::open(dir.path()).unwrap();
+    first
+        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(100))
+        .unwrap();
+    let game = ["steam:3321460"];
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let (path, barrier) = (dir.path().to_path_buf(), std::sync::Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let state = LocalState::open(&path).unwrap();
+                barrier.wait();
+                state
+                    .note_installed_at(&keys(&game), &eligible(&game, false), UnixMillis(200 + i))
+                    .unwrap()
+                    .len()
+            })
+        })
+        .collect();
+    let seen: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(seen, 1, "une seule apparition");
+    let exam = first.examination(&game[0].parse().unwrap()).unwrap().unwrap();
+    assert_eq!(exam.t0_ms, 100);
+}
+
+#[test]
+fn a_set_aside_closes_the_examination_and_goes_with_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    let server = ServerId::generate();
+    state.set_server_link(&link(server)).unwrap();
+    let game: GameKey = "steam:3321460".parse().unwrap();
+    state
+        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(1))
+        .unwrap();
+    state
+        .note_installed_at(
+            &keys(&["steam:3321460"]),
+            &eligible(&["steam:3321460"], false),
+            UnixMillis(2),
+        )
+        .unwrap();
+    assert!(state.examination(&game).unwrap().is_some());
+    let copy = dir.path().join("kept/steam_3321460/copie");
+    std::fs::create_dir_all(&copy).unwrap();
+    let aside = SetAside {
+        snapshot_id: Some(SnapshotId::generate()),
+        seq: 42,
+        kind: AsideKind::Leftovers,
+        copy: Some(copy.clone()),
+        files_modified_ms: Some(3),
+        until_ms: 4,
+        at_ms: 5,
+    };
+    state.record_set_aside(&game, &aside).unwrap();
+    assert_eq!(state.set_aside(&game).unwrap(), Some(aside.clone()));
+    assert_eq!(state.examination(&game).unwrap(), None);
+    let gone: GameKey = "steam:1145360".parse().unwrap();
+    let without_copy = SetAside {
+        copy: Some(dir.path().join("absente")),
+        ..aside.clone()
+    };
+    state.record_set_aside(&gone, &without_copy).unwrap();
+    state.note_server_time(UnixMillis(7)).unwrap();
+
+    state.set_server_link(&link(ServerId::generate())).unwrap();
+    assert_eq!(
+        state.set_aside(&game).unwrap(),
+        Some(SetAside {
+            snapshot_id: None,
+            ..aside
+        }),
+        "un autre serveur ne connaît pas la version : la copie reste reprenable"
+    );
+    assert_eq!(state.set_aside(&gone).unwrap(), None, "ni copie ni version");
+    assert_eq!(state.server_time().unwrap(), None, "heure de l'ancien serveur oubliée");
+}
+
+#[test]
+fn the_same_session_seen_by_the_launch_option_and_the_app_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    let game: GameKey = "steam:940230".parse().unwrap();
+    state
+        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(1))
+        .unwrap();
+    state
+        .note_installed_at(
+            &keys(&["steam:940230"]),
+            &eligible(&["steam:940230"], false),
+            UnixMillis(2),
+        )
+        .unwrap();
+    let by_run = Session {
+        start_ms: 10_000,
+        end_ms: 190_000,
+        duration_ms: 180_000,
+        complete: true,
+    };
+    let by_app = Session {
+        start_ms: 8_000,
+        end_ms: 192_000,
+        duration_ms: 184_000,
+        complete: false,
+    };
+    state.record_session(&game, by_run).unwrap();
+    state.record_session(&game, by_app).unwrap();
+    let exam = state.examination(&game).unwrap().unwrap();
+    assert_eq!(exam.sessions, 1, "à 2 s près, une seule partie");
+    assert_eq!(
+        exam.session,
+        Some(Session {
+            start_ms: 8_000,
+            end_ms: 192_000,
+            duration_ms: 184_000,
+            complete: true,
+        })
+    );
+    let later = Session {
+        start_ms: 300_000,
+        end_ms: 400_000,
+        duration_ms: 100_000,
+        complete: true,
+    };
+    state.record_session(&game, later).unwrap();
+    assert_eq!(
+        state.examination(&game).unwrap().unwrap().sessions,
+        2,
+        "une autre partie"
+    );
 }

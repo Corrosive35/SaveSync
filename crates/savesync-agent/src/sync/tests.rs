@@ -2,7 +2,7 @@ use savesync_core::api::SnapshotSummary;
 use savesync_core::snapshot::Entry;
 use savesync_core::{LogicalPath, Sha256, SnapshotId, SnapshotReason, UnixMillis};
 
-use super::decide::{self, Decision, Guards, Hold, LocalSide, ServerSide};
+use super::decide::{self, Decision, Guards, Hold, LocalOrigin, LocalSide, ServerSide};
 use super::review::other_side;
 
 fn entry(path: &str, content: &[u8]) -> Entry {
@@ -75,11 +75,61 @@ fn decision_table() {
     ];
     for (local, server, local_is_head, reinstalled, expected) in cases {
         assert_eq!(
-            decide::decide(local, server, local_is_head, reinstalled),
+            decide::decide(local, server, local_is_head, reinstalled, LocalOrigin::Unknown),
             expected,
             "{local:?} / {server:?} / {local_is_head} / réinstallé : {reinstalled}"
         );
     }
+}
+
+#[test]
+fn changed_without_base_is_split_in_four_cases_in_order() {
+    use Decision::*;
+    use LocalOrigin as O;
+    let changed =
+        |local_is_head, origin| decide::decide(LocalSide::Changed, ServerSide::Moved, local_is_head, false, origin);
+    assert_eq!(
+        changed(true, O::OnServer),
+        Adopt,
+        "1. contenu = tête, avant tout le reste"
+    );
+    assert_eq!(changed(true, O::NewHere), Adopt);
+    assert_eq!(
+        changed(false, O::OnServer),
+        Recover,
+        "2. une version gardée par le serveur"
+    );
+    assert_eq!(changed(false, O::NewHere), SetAside, "3. jeu neuf ici");
+    assert_eq!(changed(false, O::Unknown), BothChanged, "4. sinon, les deux ont changé");
+    for origin in [O::OnServer, O::NewHere] {
+        for (local, server) in [
+            (LocalSide::Empty, ServerSide::Moved),
+            (LocalSide::SameAsBase, ServerSide::Moved),
+            (LocalSide::Changed, ServerSide::NoVersion),
+            (LocalSide::Changed, ServerSide::SameAsBase),
+        ] {
+            assert_eq!(
+                decide::decide(local, server, false, false, origin),
+                decide::decide(local, server, false, false, O::Unknown),
+                "seule la ligne « changé » face à une tête qui a bougé change : {local:?} {server:?}"
+            );
+        }
+    }
+    let all = Guards {
+        steam_cloud: true,
+        ..Guards::default()
+    };
+    assert_eq!(
+        decide::hold(Recover, all),
+        Some(Hold::SteamCloud),
+        "le cas 2 récupère avec ses conditions"
+    );
+    assert_eq!(
+        decide::hold(SetAside, all),
+        None,
+        "la mise de côté a ses propres critères"
+    );
+    assert!(Hold::Installing.is_temporary());
 }
 
 #[test]

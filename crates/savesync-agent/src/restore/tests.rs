@@ -895,3 +895,149 @@ fn a_shared_root_without_a_named_folder_is_no_save_folder_without_a_preview() {
     let plan = fx.plan_with(game, windows.clone(), vec![startup], Ok(false), unattended);
     assert_eq!(plan.blockers, [Blocker::UnusualFiles(1)], "casse ignorée sous Windows");
 }
+
+fn aside_cause(until_ms: i64, taken: bool) -> SafetyCause {
+    SafetyCause::SetAside {
+        version_id: SnapshotId::generate(),
+        version_seq: 4,
+        aside_id: SnapshotId::generate(),
+        aside_seq: 5,
+        until_ms,
+        taken,
+    }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+#[test]
+fn set_aside_copies_are_kept_a_year_unless_taken_back() {
+    let fx = Fixture::new();
+    let save = fx.home().join("Celeste/0.sav");
+    write(&save, b"reste");
+    let items = [touched(&save, "<home>/Celeste/0.sav", b"tete")];
+    let now = UnixMillis::now();
+    let copy = |cause: SafetyCause| {
+        let mut pending = safety::create(&fx.state, header(cause), &items).unwrap();
+        pending.finish().unwrap();
+        pending.dir
+    };
+    let kept = copy(aside_cause(now.0 + 365 * DAY_MS, false));
+    let taken = copy(aside_cause(now.0 + 365 * DAY_MS, false));
+    safety::mark_taken(&taken).unwrap();
+    let plain = copy(restore_cause());
+    let files = safety::aside_entries(&kept).unwrap();
+    assert_eq!(files.len(), 1, "tous les fichiers trouvés et leur liste");
+    assert_eq!(fs::read(&files[0].1).unwrap(), b"reste");
+    assert_eq!(files[0].0.path.as_str(), "<home>/Celeste/0.sav");
+    assert!(safety::aside_entries(&plain).is_none());
+
+    for days in [1, 29] {
+        let at = UnixMillis(now.0 + days * DAY_MS);
+        assert_eq!(safety::purge_at(&fx.state, SAFETY_RETENTION, at), 0, "jour {days}");
+    }
+    assert_eq!(
+        safety::purge_at(&fx.state, SAFETY_RETENTION, UnixMillis(now.0 + 31 * DAY_MS)),
+        2,
+        "après « Reprendre », la règle des 30 jours"
+    );
+    assert!(kept.exists() && !taken.exists() && !plain.exists());
+    for days in [60, 200, 364] {
+        let at = UnixMillis(now.0 + days * DAY_MS);
+        assert_eq!(safety::purge_at(&fx.state, SAFETY_RETENTION, at), 0, "jour {days}");
+        assert!(safety::aside_entries(&kept).is_some());
+    }
+    let year_after = UnixMillis(now.0 + 366 * DAY_MS);
+    assert_eq!(
+        safety::purge_at(&fx.state, SAFETY_RETENTION, year_after),
+        0,
+        "heure du serveur inconnue (changement de serveur) : jamais effacée"
+    );
+    fx.state.note_server_time(year_after).unwrap();
+    assert_eq!(
+        safety::purge_at(&fx.state, SAFETY_RETENTION, year_after),
+        1,
+        "un an au plus"
+    );
+    assert!(!kept.exists());
+
+    let forgotten = copy(aside_cause(now.0 + 365 * DAY_MS, false));
+    let other = copy(restore_cause());
+    assert!(
+        !safety::forget_copy(&other).unwrap(),
+        "jamais une autre copie de sécurité"
+    );
+    assert!(other.exists());
+    assert!(safety::forget_copy(&forgotten).unwrap());
+    assert!(!forgotten.exists());
+}
+
+#[test]
+fn a_clock_reset_never_purges_a_copy() {
+    let fx = Fixture::new();
+    let save = fx.home().join("Celeste/0.sav");
+    write(&save, b"reste");
+    let items = [touched(&save, "<home>/Celeste/0.sav", b"tete")];
+    let reset = UnixMillis(5 * DAY_MS);
+    let copy = |cause: SafetyCause| {
+        let mut pending = safety::create(&fx.state, header(cause), &items).unwrap();
+        pending.record.created_at_ms = reset;
+        pending.finish().unwrap();
+        pending.dir
+    };
+    let aside = copy(aside_cause(reset.0 + 365 * DAY_MS, false));
+    let plain = copy(restore_cause());
+    assert_eq!(
+        safety::purge_at(&fx.state, SAFETY_RETENTION, UnixMillis(reset.0 + 400 * DAY_MS)),
+        0,
+        "horloge encore remise à zéro : rien n'est purgé"
+    );
+    let now = UnixMillis::now();
+    assert_eq!(
+        safety::purge_at(&fx.state, SAFETY_RETENTION, now),
+        0,
+        "horloge corrigée : une date de 1970 vaut la date du jour"
+    );
+    assert!(aside.exists() && plain.exists());
+    let record = safety::read(&aside).unwrap();
+    assert_eq!(record.created_at_ms, now);
+    assert!(matches!(record.cause, SafetyCause::SetAside { until_ms, .. } if until_ms == now.0 + 365 * DAY_MS));
+    assert_eq!(
+        safety::purge_at(&fx.state, SAFETY_RETENTION, UnixMillis(now.0 + 31 * DAY_MS)),
+        1
+    );
+    assert!(
+        aside.exists() && !plain.exists(),
+        "la copie de mise de côté garde son année"
+    );
+}
+
+#[test]
+fn a_clock_ahead_never_purges_a_set_aside_copy_before_the_server_time() {
+    let fx = Fixture::new();
+    let save = fx.home().join("Celeste/0.sav");
+    write(&save, b"reste");
+    let items = [touched(&save, "<home>/Celeste/0.sav", b"tete")];
+    let now = UnixMillis::now();
+    let mut pending = safety::create(&fx.state, header(aside_cause(now.0 + 365 * DAY_MS, false)), &items).unwrap();
+    pending.finish().unwrap();
+    let kept = pending.dir;
+    assert!(
+        kept.starts_with(fx.state.kept_root()),
+        "hors du dossier que purgent les versions plus anciennes de l'app"
+    );
+    assert_eq!(
+        safety::latest(&fx.state, &"steam:504230".parse().unwrap()).unwrap().0,
+        kept
+    );
+    fx.state.note_server_time(now).unwrap();
+    let two_years = UnixMillis(now.0 + 730 * DAY_MS);
+    assert_eq!(
+        safety::purge_at(&fx.state, SAFETY_RETENTION, two_years),
+        0,
+        "horloge en avance de deux ans"
+    );
+    assert!(kept.exists());
+    fx.state.note_server_time(UnixMillis(now.0 + 366 * DAY_MS)).unwrap();
+    assert_eq!(safety::purge_at(&fx.state, SAFETY_RETENTION, two_years), 1);
+    assert!(!kept.exists());
+}

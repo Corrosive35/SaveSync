@@ -264,6 +264,7 @@ async fn the_game_starts_without_any_write_when_the_budget_runs_out() {
         connect: Box::new(move || Ok(client)),
         scan: Arc::new(move || scan_tree.scan(&manifest)),
         budget: Duration::from_secs(2),
+        after_budget: launch::AFTER_LIMIT,
     };
     let started = std::time::Instant::now();
     let code = launch::run(

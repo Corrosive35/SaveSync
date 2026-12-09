@@ -19,7 +19,10 @@ use tokio::net::TcpListener;
 
 use crate::agent::Agent;
 use crate::status::StatusView;
-use crate::view::{ActionDone, BatchSummary, GameRow, LastRestoreView, PreviewView, ReviewView, RowState, VersionView};
+use crate::view::{
+    ActionDone, AsideView, BatchSummary, GameRow, LastRestoreView, PreviewView, RetrievedView, ReviewView, RowState,
+    VersionView,
+};
 
 pub const ACCESS_FILE: &str = "local-api.json";
 pub const RECENT_VERSIONS: usize = 5;
@@ -99,6 +102,8 @@ struct GameReply {
     manual_waiting: Option<VersionView>,
     manual_unwatched: bool,
     last_restore: Option<LastRestoreView>,
+    retrieved: Option<RetrievedView>,
+    aside: Option<AsideView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,6 +180,8 @@ fn router(agent: Arc<Agent>, guard: Arc<Guard>) -> Router {
         .route("/v1/games/{key}/undo", post(undo))
         .route("/v1/games/{key}/review", get(review))
         .route("/v1/games/{key}/keep", post(keep))
+        .route("/v1/games/{key}/aside/take", post(take_aside))
+        .route("/v1/games/{key}/aside/forget", post(forget_aside))
         .route("/v1/plans/{id}/apply", post(apply))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(guard, check))
@@ -276,6 +283,8 @@ async fn game(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) ->
         manual_waiting: detail.manual_waiting,
         manual_unwatched: detail.manual_unwatched,
         last_restore: detail.last_restore,
+        retrieved: detail.retrieved,
+        aside: detail.aside,
     }))
 }
 
@@ -309,6 +318,14 @@ async fn keep(
     Json(choice): Json<VersionChoice>,
 ) -> Reply<ActionDone> {
     reply(agent.keep_version(&key, &choice.version).await)
+}
+
+async fn take_aside(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ActionDone> {
+    reply(agent.take_aside(&key).await)
+}
+
+async fn forget_aside(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ActionDone> {
+    reply(agent.forget_aside(&key).await)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use savesync_agent::engine::{BackupOutcome, SentVersion, SkipReason};
-use savesync_agent::launch::hold_text;
+use savesync_agent::launch::{describe, hold_text};
 use savesync_agent::restore::{Blocker, NewDeviceOverview, OverviewStatus};
 use savesync_agent::sync::SyncOutcome;
 use savesync_core::{SnapshotReason, UnixMillis};
@@ -88,6 +88,9 @@ pub fn outcome(name: &str, outcome: &BackupOutcome) -> String {
         }
         BackupOutcome::Skipped(SkipReason::Busy) => {
             format!("{name} : une restauration ou une sauvegarde de ce jeu est déjà en cours, nouvel essai plus tard.")
+        }
+        BackupOutcome::Skipped(SkipReason::Examining) => {
+            format!("{name} : installé récemment, ses fichiers sont d'abord comparés à ceux du serveur.")
         }
     }
 }
@@ -179,6 +182,7 @@ pub fn sync_outcome(name: &str, result: &SyncOutcome, verbose: bool) -> Option<S
     let line = match result {
         SyncOutcome::UpToDate | SyncOutcome::Adopted if verbose => format!("{name} : déjà à jour."),
         SyncOutcome::UpToDate | SyncOutcome::Adopted | SyncOutcome::NeedsSend => return None,
+        SyncOutcome::Retrieved(done) if done.aside.is_some() => format!("{name} : {}.", describe(result)),
         SyncOutcome::Retrieved(done) => {
             let from = done
                 .from_device
@@ -201,6 +205,7 @@ pub fn sync_outcome(name: &str, result: &SyncOutcome, verbose: bool) -> Option<S
         SyncOutcome::BothChanged => {
             format!("{name} : cet appareil et le serveur ont chacun une partie différente, les deux seront gardées.")
         }
+        SyncOutcome::SetAside { .. } => format!("{name} : {}.", describe(result)),
         SyncOutcome::Sent(BackupOutcome::UpToDate) if !verbose => return None,
         SyncOutcome::Sent(backup) => outcome(name, backup),
     };

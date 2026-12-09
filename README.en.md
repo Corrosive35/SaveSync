@@ -57,6 +57,12 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   first (30 days, **Undo** button). Games followed by Steam Cloud are never retrieved this way: Steam takes care of
   them. A game started outside Steam (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) is seen as open when a program
   from its install folder is running, or, on Linux, when Wine is using its prefix.
+- **Fresh installation**: a freshly installed game that finds files from an old installation on the device, or that
+  has just been launched once (15 min at most, without old files), still gets the server's progress: those files are
+  first kept among the versions ("Anciens fichiers trouvés à l'installation", "Partie du premier lancement") and in a
+  copy on the device for one year. The game page says so: **Reprendre ces fichiers** (take these files back) makes
+  them your progress again, **Ne plus les garder** (stop keeping them) deletes the copy. When in doubt (longer
+  session, game played before SaveSync, clock off…), both playthroughs are kept and you choose.
 - **Two different playthroughs**: if you played on two devices without the second one receiving the first one's
   progress (offline, for instance), both playthroughs are kept on the server, no file is replaced and the game shows
   "⚠ À vérifier". Tapping the badge opens the comparison: device, time, size and file count of each playthrough, and

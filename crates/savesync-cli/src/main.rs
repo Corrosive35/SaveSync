@@ -955,6 +955,7 @@ impl App {
                 scan_with(&host, &state, &steam, manifest.as_ref(), access.clone())
             }),
             budget: launch::DECISION_LIMIT,
+            after_budget: launch::AFTER_LIMIT,
         };
         launch::run(launcher, LaunchRequest { game, command }).await
     }
@@ -1104,6 +1105,9 @@ impl App {
         let what = match report.from.cause {
             SafetyCause::Restore { version_seq, .. } => {
                 format!("l'état d'avant la restauration de la version n° {version_seq}")
+            }
+            SafetyCause::SetAside { version_seq, .. } => {
+                format!("les fichiers trouvés avant la mise en place de la version n° {version_seq}")
             }
             SafetyCause::Undo => "l'état d'avant la dernière annulation".to_owned(),
         };

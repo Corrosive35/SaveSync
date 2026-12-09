@@ -294,6 +294,8 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         head_entries,
         entries,
         registry: links,
+        base: None,
+        aside: None,
     })
 }
 

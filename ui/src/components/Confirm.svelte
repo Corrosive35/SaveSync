@@ -24,10 +24,10 @@
   });
 </script>
 
-<dialog bind:this={dialog} oncancel={onCancel} aria-labelledby="confirm-title">
+<dialog bind:this={dialog} oncancel={onCancel} aria-labelledby="confirm-title" aria-describedby="confirm-body">
   <div class="stack">
     <h1 id="confirm-title">{title}</h1>
-    <p class="muted">{body}</p>
+    <p class="muted" id="confirm-body">{body}</p>
     <div class="actions end">
       <button onclick={onCancel}>{t.cancel}</button>
       <button class:danger class:primary={!danger} onclick={onConfirm}>{confirmLabel}</button>
