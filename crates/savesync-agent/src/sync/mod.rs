@@ -12,9 +12,7 @@ use crate::engine::prepare::same_content;
 use crate::engine::watch::GameProbe;
 use crate::engine::{BackupOutcome, Engine};
 use crate::restore::plan::hash_with_cache;
-use crate::restore::{
-    Blocker, PreparedRestore, RestoreError, RestoreOptions, RestorePlan, RestoreReport, Restorer, VersionChoice,
-};
+use crate::restore::{Blocker, PreparedRestore, RestoreError, RestoreOptions, RestoreReport, Restorer, VersionChoice};
 use crate::state::{BRIEF_LOCK_WAIT, KnownHead, LocalState, Retrieval, StateError};
 
 mod check;
@@ -376,6 +374,14 @@ impl<'a> Syncer<'a> {
         if !running.is_empty() && plan.has_changes() {
             return Err(RestoreError::Blocked(running));
         }
+        // Rien à écrire : le jeu peut rester ouvert, seule la version connue ici change.
+        let in_place = plan.blockers.len() == running.len();
+        let lock = if in_place && !plan.has_changes() {
+            let lock = self.state().lock_game_within(&game.key, BRIEF_LOCK_WAIT).await?;
+            Some(lock.ok_or(RestoreError::Busy)?)
+        } else {
+            None
+        };
         let kept = plan.version.clone();
         let created = if kept.id == head.id {
             None
@@ -389,7 +395,23 @@ impl<'a> Syncer<'a> {
             };
             Some(client.create_snapshot(&summary.key, &request).await?.snapshot)
         };
-        let (restored, not_written) = self.put_in_place(&plan, created.as_ref()).await?;
+        let (restored, not_written) = match lock {
+            Some(_lock) => {
+                let head = created.as_ref().unwrap_or(&plan.version);
+                self.state().set_head(
+                    &plan.game,
+                    &KnownHead {
+                        snapshot_id: head.id,
+                        seq: head.seq,
+                        entries: plan.entries().to_vec(),
+                        updated_at_ms: UnixMillis::now(),
+                    },
+                )?;
+                (None, Vec::new())
+            }
+            None if in_place => (Some(self.restorer.apply(&plan).await?), Vec::new()),
+            None => (None, plan.blockers.clone()),
+        };
         client
             .update_game(
                 &summary.key,
@@ -417,30 +439,6 @@ impl<'a> Syncer<'a> {
             Some(error) => Err(RestoreError::NotSavedFirst(error.to_string())),
             None => Ok(()),
         }
-    }
-
-    async fn put_in_place(
-        &self,
-        plan: &RestorePlan,
-        created: Option<&SnapshotSummary>,
-    ) -> Result<(Option<RestoreReport>, Vec<Blocker>), RestoreError> {
-        if !plan.is_ready() {
-            return Ok((None, plan.blockers.clone()));
-        }
-        if plan.has_changes() {
-            return Ok((Some(self.restorer.apply(plan).await?), Vec::new()));
-        }
-        let head = created.unwrap_or(&plan.version);
-        self.state().set_head(
-            &plan.game,
-            &KnownHead {
-                snapshot_id: head.id,
-                seq: head.seq,
-                entries: plan.entries().to_vec(),
-                updated_at_ms: UnixMillis::now(),
-            },
-        )?;
-        Ok((None, Vec::new()))
     }
 }
 

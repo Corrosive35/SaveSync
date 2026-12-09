@@ -35,7 +35,7 @@ pub struct SteamInstall {
     pub sandbox_home: Option<PathBuf>,
     pub libraries: Vec<PathBuf>,
     pub users: Vec<SteamUser>,
-    /// Par compte : Steam Cloud coupé dans Steam, pour tout ou pour certains jeux.
+    /// Par compte : Steam Cloud coupé dans Steam, pour tout ou pour certains jeux. Vide tant que le scan ne l'a pas lu.
     pub cloud_off: BTreeMap<u32, CloudOff>,
 }
 
@@ -179,15 +179,19 @@ impl SteamInstall {
         let (packaging, sandbox_home) = packaging_of(&root, home);
         let libraries = libraries(&root, errors);
         let users = users(&root, errors);
-        let cloud_off = cloud_off(&root, &users);
         Self {
             root,
             packaging,
             sandbox_home,
             libraries,
             users,
-            cloud_off,
+            cloud_off: BTreeMap::new(),
         }
+    }
+
+    /// Pas dans `open` : l'empreinte des installations, calculée toutes les deux minutes, n'en a pas besoin.
+    pub fn read_cloud_switches(&mut self, errors: &mut Vec<SteamFileError>) {
+        self.cloud_off = cloud_off(&self.root, &self.users, errors);
     }
 
     pub fn app_manifests(&self, errors: &mut Vec<SteamFileError>) -> Vec<AppManifest> {
@@ -324,13 +328,18 @@ impl SteamInstall {
                 .join(user.account_id.to_string())
                 .join(appid.to_string())
                 .join("remotecache.vdf");
-            let Ok(text) = fs::read_to_string(&path) else {
-                return false;
+            // Présent mais illisible : dans le doute, Steam Cloud est supposé actif.
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => return true,
             };
-            vdf::parse_text(&text).is_ok_and(|root| {
-                root.table(&appid.to_string())
-                    .is_some_and(|files| files.iter().any(|(_, v)| v.as_table().is_some()))
-            })
+            match vdf::parse_text(&String::from_utf8_lossy(&bytes)) {
+                Ok(root) => root
+                    .table(&appid.to_string())
+                    .is_some_and(|files| files.iter().any(|(_, v)| v.as_table().is_some())),
+                Err(_) => true,
+            }
         })
     }
 
@@ -396,37 +405,64 @@ pub fn libraries(root: &Path, errors: &mut Vec<SteamFileError>) -> Vec<PathBuf> 
 }
 
 /// Illisible ou absent : Steam Cloud est supposé actif, le choix qui n'écrit rien d'office.
-fn cloud_off(root: &Path, users: &[SteamUser]) -> BTreeMap<u32, CloudOff> {
-    let off = |table: &Table| table.str("cloudenabled").is_some_and(|v| v.trim() == "0");
-    users
-        .iter()
-        .filter_map(|user| {
-            let path = root
-                .join("userdata")
-                .join(user.account_id.to_string())
-                .join("7")
-                .join("remote")
-                .join("sharedconfig.vdf");
-            let config = vdf::parse_text(&fs::read_to_string(path).ok()?).ok()?;
-            let steam = config
-                .iter()
-                .find_map(|(_, store)| store.as_table()?.path(&["Software", "Valve", "Steam"])?.as_table())?;
-            let apps = steam
-                .table("apps")
+fn cloud_off(root: &Path, users: &[SteamUser], errors: &mut Vec<SteamFileError>) -> BTreeMap<u32, CloudOff> {
+    let mut found = BTreeMap::new();
+    for user in users {
+        let path = root
+            .join("userdata")
+            .join(user.account_id.to_string())
+            .join("7")
+            .join("remote")
+            .join("sharedconfig.vdf");
+        let Some(config) = read_text_vdf(&path, errors) else {
+            continue;
+        };
+        let steams: Vec<&Table> = config
+            .iter()
+            .filter_map(|(_, store)| store.as_table())
+            .flat_map(|store| tables(store, "Software"))
+            .flat_map(|software| tables(software, "Valve"))
+            .flat_map(|valve| tables(valve, "Steam"))
+            .collect();
+        let mut apps: BTreeMap<u32, Vec<&Table>> = BTreeMap::new();
+        for list in steams.iter().flat_map(|steam| tables(steam, "apps")) {
+            for (appid, settings) in list.iter() {
+                if let (Ok(appid), Some(settings)) = (appid.parse(), settings.as_table()) {
+                    apps.entry(appid).or_default().push(settings);
+                }
+            }
+        }
+        let off = CloudOff {
+            everywhere: switched_off(&steams),
+            apps: apps
                 .into_iter()
-                .flat_map(Table::iter)
-                .filter(|(_, settings)| settings.as_table().is_some_and(off))
-                .filter_map(|(appid, _)| appid.parse().ok())
-                .collect();
-            Some((
-                user.account_id,
-                CloudOff {
-                    everywhere: off(steam),
-                    apps,
-                },
-            ))
-        })
-        .collect()
+                .filter(|(_, settings)| switched_off(settings))
+                .map(|(appid, _)| appid)
+                .collect(),
+        };
+        if off != CloudOff::default() {
+            found.insert(user.account_id, off);
+        }
+    }
+    found
+}
+
+fn tables<'t>(table: &'t Table, key: &'t str) -> impl Iterator<Item = &'t Table> + 't {
+    table
+        .iter()
+        .filter(move |(k, _)| k.eq_ignore_ascii_case(key))
+        .filter_map(|(_, value)| value.as_table())
+}
+
+/// Clés en double (`apps` et `Apps`, deux `Steam`) : un seul réglage autre que « 0 » garde Steam Cloud actif.
+fn switched_off(tables: &[&Table]) -> bool {
+    let mut values = tables
+        .iter()
+        .flat_map(|table| table.iter())
+        .filter(|(key, _)| key.eq_ignore_ascii_case("cloudenabled"))
+        .map(|(_, value)| value.as_str().map(str::trim))
+        .peekable();
+    values.peek().is_some() && values.all(|value| value == Some("0"))
 }
 
 pub fn users(root: &Path, errors: &mut Vec<SteamFileError>) -> Vec<SteamUser> {
@@ -554,6 +590,19 @@ mod tests {
         installs.into_iter().next().expect("installation")
     }
 
+    fn with_switches(tree: &SteamTree) -> (SteamInstall, Vec<SteamFileError>) {
+        let mut install = open(tree);
+        let mut errors = Vec::new();
+        install.read_cloud_switches(&mut errors);
+        (install, errors)
+    }
+
+    fn switches(tree: &SteamTree) -> SteamInstall {
+        let (install, errors) = with_switches(tree);
+        assert!(errors.is_empty(), "{errors:?}");
+        install
+    }
+
     #[test]
     fn games_tools_and_libraries() {
         let tmp = tempfile::tempdir().unwrap();
@@ -659,6 +708,32 @@ mod tests {
     }
 
     #[test]
+    fn a_doubtful_remote_cache_keeps_steam_cloud() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        tree.login_user(12_345, "Ana", true);
+        let cache = |appid: u32| format!("userdata/12345/{appid}/remotecache.vdf");
+        let mut latin1 = b"\"620\"\n{\n\t\"Sauvegard\xe9e.dat\"\n\t{\n\t\t\"root\"\t\t\"0\"\n\t}\n}\n".to_vec();
+        latin1.extend_from_slice(b"\"Ignored\" \"caf\xe9\"\n");
+        write_files(&tree.root, &[(&cache(620), &latin1)]);
+        let mut deep = b"\"70\" ".to_vec();
+        deep.extend([b'{'; 80]);
+        write_files(&tree.root, &[(&cache(70), &deep)]);
+        fs::create_dir_all(tree.root.join(cache(400))).unwrap();
+        write_files(
+            &tree.root,
+            &[(&cache(440), b"\"440\"\n{\n\t\"ChangeNumber\"\t\t\"3\"\n}\n")],
+        );
+
+        let install = open(&tree);
+        assert!(install.uses_cloud(620), "UTF-8 invalide : lu quand même");
+        assert!(install.uses_cloud(70), "illisible : supposé actif");
+        assert!(install.uses_cloud(400), "impossible à lire : supposé actif");
+        assert!(!install.uses_cloud(440), "lu, aucun fichier suivi");
+        assert!(!install.uses_cloud(367_520), "absent");
+    }
+
+    #[test]
     fn steam_cloud_switched_off_in_steam_no_longer_counts() {
         let tmp = tempfile::tempdir().unwrap();
         let tree = SteamTree::linux(tmp.path());
@@ -667,23 +742,92 @@ mod tests {
             tree.cloud(12_345, appid);
         }
         tree.cloud_switches(12_345, true, &[(620, true), (940_230, false)]);
-        let install = open(&tree);
+        assert!(
+            open(&tree).uses_cloud(940_230),
+            "lu par le scan seulement, pas par l'empreinte des installations"
+        );
+        let install = switches(&tree);
         assert!(install.uses_cloud(620));
         assert!(!install.uses_cloud(940_230), "coupé dans les propriétés du jeu");
         assert!(install.uses_cloud(70));
 
         tree.login_user(777, "Léo", false);
         tree.cloud(777, 940_230);
-        assert!(open(&tree).uses_cloud(940_230), "un autre compte l'a encore");
+        assert!(switches(&tree).uses_cloud(940_230), "un autre compte l'a encore");
 
         tree.cloud_switches(12_345, false, &[]);
-        assert!(!open(&tree).uses_cloud(620), "coupé pour tout Steam");
+        assert!(!switches(&tree).uses_cloud(620), "coupé pour tout Steam");
 
         write_files(
             &tree.root,
             &[("userdata/12345/7/remote/sharedconfig.vdf", b"\"Store\" {")],
         );
-        assert!(open(&tree).uses_cloud(620), "illisible : supposé actif");
+        assert!(switches(&tree).uses_cloud(620), "aucun réglage : supposé actif");
+    }
+
+    #[test]
+    fn shared_config_is_read_leniently_and_any_doubt_keeps_steam_cloud() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        tree.login_user(12_345, "Ana", true);
+        for appid in [620, 940_230] {
+            tree.cloud(12_345, appid);
+        }
+        let path = "userdata/12345/7/remote/sharedconfig.vdf";
+        let config = |steams: &[&str]| {
+            let steams: String = steams.iter().map(|s| format!("\"Steam\" {{ {s} }}\n")).collect();
+            format!("\"UserRoamingConfigStore\"\n{{ \"Software\" {{ \"Valve\" {{\n{steams}}} }} }}\n")
+        };
+        let app = |key: &str, appid: u32, value: &str| {
+            format!("\"{key}\" {{ \"{appid}\" {{ \"cloudenabled\" \"{value}\" }} }}")
+        };
+        let write = |bytes: &[u8]| write_files(&tree.root, &[(path, bytes)]);
+
+        let mut latin1 = b"\"Ignored\" \"caf\xe9\"\n".to_vec();
+        latin1.extend(config(&[&app("apps", 940_230, "0")]).as_bytes());
+        write(&latin1);
+        let install = switches(&tree);
+        assert!(!install.uses_cloud(940_230), "UTF-8 invalide ailleurs dans le fichier");
+        assert!(install.uses_cloud(620));
+
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(config(&["\"cloudenabled\" \"0\""]).as_bytes());
+        write(&bom);
+        assert!(!switches(&tree).uses_cloud(620), "marque d'ordre des octets");
+
+        let both = format!("{} {}", app("apps", 940_230, "0"), app("Apps", 940_230, "1"));
+        write(config(&[&both]).as_bytes());
+        assert!(
+            switches(&tree).uses_cloud(940_230),
+            "`apps` et `Apps` : un « 1 » l'emporte"
+        );
+
+        let both = format!("{} {}", app("apps", 940_230, "0"), app("Apps", 940_230, "0"));
+        write(config(&[&both]).as_bytes());
+        assert!(!switches(&tree).uses_cloud(940_230), "coupé des deux côtés");
+
+        let twice = "\"apps\" { \"940230\" { \"cloudenabled\" \"0\" } \"940230\" { \"CloudEnabled\" \"1\" } }";
+        write(config(&[twice]).as_bytes());
+        assert!(switches(&tree).uses_cloud(940_230), "même jeu deux fois");
+
+        write(config(&["\"cloudenabled\" \"0\"", "\"cloudenabled\" \"1\""]).as_bytes());
+        assert!(switches(&tree).uses_cloud(620), "deux tables `Steam`, l'une active");
+
+        write(config(&["\"cloudenabled\" \"0\"", "\"CloudEnabled\" \"0\""]).as_bytes());
+        assert!(
+            !switches(&tree).uses_cloud(620),
+            "deux tables `Steam`, toutes deux coupées"
+        );
+
+        let mut deep = b"\"UserRoamingConfigStore\" ".to_vec();
+        deep.extend([b'{'; 80]);
+        write(&deep);
+        let (install, errors) = with_switches(&tree);
+        assert!(install.uses_cloud(620), "illisible : supposé actif");
+        assert!(
+            matches!(errors.as_slice(), [error] if error.path.ends_with("sharedconfig.vdf")),
+            "expliqué dans le diagnostic : {errors:?}"
+        );
     }
 
     #[test]

@@ -23,6 +23,27 @@ pub(crate) fn escape(text: &str) -> String {
     out
 }
 
+/// Le seul nom que le motif accepte, s'il n'en accepte qu'un (`[*]` vaut `*`).
+pub(crate) fn literal_name(pattern: &str) -> Option<String> {
+    parse_pattern(pattern).into_iter().map(single_char).collect()
+}
+
+/// Les caractères fixes en tête du motif, avant le premier joker.
+pub(crate) fn literal_prefix(pattern: &str) -> String {
+    parse_pattern(pattern).into_iter().map_while(single_char).collect()
+}
+
+fn single_char(token: PatternToken) -> Option<char> {
+    match token {
+        PatternToken::Literal(ch) => Some(ch),
+        PatternToken::Class { negated: false, items } => match items.as_slice() {
+            [(low, high)] if low == high => Some(*low),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn component_matches(pattern: &str, name: &str, case_insensitive: bool) -> bool {
     let (pattern, name) = if case_insensitive {
         (pattern.to_lowercase(), name.to_lowercase())

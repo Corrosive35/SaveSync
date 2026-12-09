@@ -286,6 +286,7 @@ fn game_folder_and_linux_override_with_one_rule_per_account() {
     let installs = crate::detect::steam::find_installs(std::slice::from_ref(&tree.root), &tree.home, &mut errors);
     let cloud = CloudRules::load(&installs[0], [1_000], &mut errors);
     let paths: Vec<(String, String)> = cloud.0[&1_000]
+        .rules
         .files
         .iter()
         .map(|r| (r.when[0].os.clone().unwrap(), r.path.clone()))
@@ -330,6 +331,126 @@ fn a_game_known_to_the_manifest_keeps_its_rules() {
     );
     let game = report.game(&"steam:504230".parse().unwrap()).unwrap();
     assert_eq!(game.confidence, Confidence::Manifest);
+}
+
+fn cloud_paths(tree: &SteamTree, appid: u32) -> Option<(Vec<String>, bool)> {
+    let mut errors = Vec::new();
+    let installs = crate::detect::steam::find_installs(std::slice::from_ref(&tree.root), &tree.home, &mut errors);
+    let cloud = CloudRules::load(&installs[0], [appid], &mut errors);
+    let game = cloud.0.get(&appid)?;
+    Some((
+        game.rules.files.iter().map(|r| r.path.clone()).collect(),
+        game.to_confirm,
+    ))
+}
+
+#[test]
+fn a_rule_without_a_path_never_covers_a_whole_user_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = SteamTree::linux(tmp.path());
+    tree.login_user(12_345, "Ana", true);
+    tree.game(GEO, "Geoplanetical", None);
+    let rules = ufs(
+        &[
+            &[
+                ("root", "LinuxHome"),
+                ("path", ""),
+                ("pattern", "*"),
+                ("recursive", "1"),
+            ],
+            &[("root", "WinAppDataLocal"), ("path", "/"), ("pattern", "*")],
+            &[("root", "WinSavedGames"), ("pattern", "*.sav")],
+            &[
+                ("root", "LinuxXdgDataHome"),
+                ("path", "Rewind Games/Geoplanetical"),
+                ("pattern", "*"),
+            ],
+        ],
+        &[&[
+            ("root", "WinAppDataLocal"),
+            ("os", "Linux"),
+            ("useinstead", "LinuxHome"),
+        ]],
+    );
+    write_appinfo(&tree, &appinfo(MAGIC_V29, &[(GEO, Some(rules))]));
+    assert_eq!(
+        cloud_paths(&tree, GEO),
+        Some((vec!["<xdgData>/Rewind Games/Geoplanetical/*".to_owned()], false))
+    );
+
+    let dirs = tree.linux_dirs();
+    write_files(&dirs.home, &[(".bashrc", b"alias ll='ls -l'")]);
+    write_files(&dirs.xdg_data, &[("Rewind Games/Geoplanetical/save0.dat", b"0")]);
+    let report = scan(&options(&tree, Host::Linux(dirs.clone()), None));
+    assert_eq!(
+        logical(&report, "steam:940230"),
+        ["<xdgData>/Rewind Games/Geoplanetical/save0.dat"]
+    );
+    let game = report.game(&"steam:940230".parse().unwrap()).unwrap();
+    assert_eq!(game.confidence, Confidence::SteamCloud);
+    assert!(!game.needs_confirmation());
+    let bashrc = dirs.home.join(".bashrc");
+    assert!(!game.save_locations.iter().any(|l| l.contains(&bashrc)));
+
+    let only_home = ufs(&[&[("root", "LinuxHome"), ("pattern", "*")]], &[]);
+    write_appinfo(&tree, &appinfo(MAGIC_V29, &[(GEO, Some(only_home))]));
+    assert_eq!(cloud_paths(&tree, GEO), None, "plus aucune règle");
+}
+
+#[test]
+fn the_whole_game_folder_is_only_a_guess() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = SteamTree::linux(tmp.path());
+    tree.login_user(12_345, "Ana", true);
+    let install = tree.game(GEO, "Geoplanetical", None);
+    write_files(
+        &install,
+        &[("save0.sav", b"0"), ("Plugins/mod.asi", b"x"), ("data.pak", b"d")],
+    );
+    let key = "steam:940230".parse().unwrap();
+    // Longueurs différentes d'un tour à l'autre : le cache d'`appinfo.vdf` se fie à la taille et à la date.
+    for (pattern, recursive, to_confirm) in [
+        ("*", "0", true),
+        ("*.sav", "1", true),
+        ("*.*", "0", true),
+        ("*.sav", "0", false),
+    ] {
+        let rules = ufs(
+            &[&[
+                ("root", "gameinstall"),
+                ("path", ""),
+                ("pattern", pattern),
+                ("recursive", recursive),
+            ]],
+            &[],
+        );
+        write_appinfo(&tree, &appinfo(MAGIC_V29, &[(GEO, Some(rules))]));
+        let (_, confirm) = cloud_paths(&tree, GEO).unwrap();
+        assert_eq!(confirm, to_confirm, "{pattern} {recursive}");
+        let report = scan(&options(&tree, Host::Linux(tree.linux_dirs()), None));
+        let game = report.game(&key).unwrap();
+        assert!(!game.files.is_empty(), "{pattern} {recursive}");
+        if to_confirm {
+            assert_eq!(game.confidence, Confidence::Heuristic, "{pattern} {recursive}");
+            assert!(game.needs_confirmation());
+            assert!(game.save_locations.is_empty(), "aucune écriture d'office");
+            assert!(game.files.iter().all(|f| f.origin == Confidence::Heuristic));
+        } else {
+            assert_eq!(game.confidence, Confidence::SteamCloud);
+            assert!(!game.needs_confirmation());
+            assert!(
+                game.save_locations
+                    .iter()
+                    .any(|l| l.contains(&install.join("save0.sav")))
+            );
+            assert!(
+                !game
+                    .save_locations
+                    .iter()
+                    .any(|l| l.contains(&install.join("data.pak")))
+            );
+        }
+    }
 }
 
 #[test]

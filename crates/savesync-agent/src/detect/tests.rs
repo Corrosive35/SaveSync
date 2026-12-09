@@ -500,3 +500,52 @@ fn save_location_patterns() {
     assert!(!saves.contains(Path::new("/jeux/autre/Saves/1.sav")));
     assert!(!saves.contains(&path("Saves/../../x.sav")), "jamais de remontée");
 }
+
+#[test]
+fn only_a_name_proper_to_one_game_makes_a_shared_root_a_save_folder() {
+    let windows = Environment::windows_native(&WindowsDirs::under_profile(
+        Path::new("/C/Users/Ana"),
+        Path::new("/C"),
+        "Ana",
+    ));
+    let linux = Environment::linux_native(&LinuxDirs::under_home(Path::new("/home/deck"), "deck"));
+    let shared = |env: &Environment, rule: &str| {
+        let (token, rest) = rule.strip_prefix('<').unwrap().split_once('>').unwrap();
+        let location = SaveLocation {
+            root: env
+                .root_dir(&RootToken::from_name(token).unwrap())
+                .unwrap()
+                .to_path_buf(),
+            pattern: rest.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect(),
+            case_insensitive: env.kind().case_insensitive(),
+        };
+        location.on_shared_root(std::slice::from_ref(env))
+    };
+    for (env, rule) in [
+        (&windows, "<home>/ACH_*.DAT"),
+        (&linux, "<xdgConfig>/Vampire_Survivors_*/SaveData.sav"),
+        (&linux, "<home>/.local/share/fs.json*"),
+        (&windows, "<home>/AppData/LocalLow/Team Cherry/*"),
+        (&windows, "<winLocalAppData>/Packages/poncle.VampireSurvivors/*"),
+        (&windows, "<winDocuments>/[S]ave*"),
+        (&linux, "<home>/.factorio"),
+    ] {
+        assert!(!shared(env, rule), "{rule} : dossier de saves");
+    }
+    for (env, rule) in [
+        (&linux, "<home>/*"),
+        (&linux, "<home>/**/*"),
+        (&linux, "<home>/.bas*"),
+        (&windows, "<home>/ACH*"),
+        (&windows, "<winAppData>/Micro*"),
+        (&windows, "<home>/AppD*"),
+        (&windows, "<home>/appdata/ROAMING/*"),
+        (&linux, "<xdgConfig>/syst*"),
+        (&linux, "<xdgConfig>/AUTO*"),
+        (&linux, "<xdgData>/Stea*"),
+        (&linux, "<home>/.config"),
+        (&linux, "<home>"),
+    ] {
+        assert!(shared(env, rule), "{rule} : écarté sans aperçu");
+    }
+}

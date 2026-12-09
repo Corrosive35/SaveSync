@@ -21,7 +21,14 @@ const MAX_STRINGS: u32 = 4 << 20;
 const MAX_CACHED_FILES: usize = 8;
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CloudRules(BTreeMap<u32, ManifestGame>);
+pub(crate) struct CloudRules(BTreeMap<u32, CloudGame>);
+
+#[derive(Debug, Clone)]
+struct CloudGame {
+    rules: ManifestGame,
+    /// Tout le dossier du jeu : rien n'y distingue les saves des fichiers du jeu.
+    to_confirm: bool,
+}
 
 type Parsed = BTreeMap<u32, Table>;
 
@@ -89,7 +96,7 @@ pub(super) fn build<'a>(
     options: &ScanOptions<'_>,
     warnings: &mut Vec<ScanWarning>,
 ) -> DetectedGame {
-    let Some(rules) = ctx.steam_appid.and_then(|appid| cloud.0.get(&appid)) else {
+    let Some(cloud_game) = ctx.steam_appid.and_then(|appid| cloud.0.get(&appid)) else {
         return build_game(ctx, options, warnings);
     };
     let mut fallback = ctx.clone();
@@ -99,7 +106,7 @@ pub(super) fn build<'a>(
         warnings.extend(first);
         return game;
     }
-    fallback.candidates = vec![rules];
+    fallback.candidates = vec![&cloud_game.rules];
     let mut second = Vec::new();
     let mut found = build_game(fallback, options, &mut second);
     let cloud_files = found.files.iter().any(|f| f.origin == Confidence::Manifest);
@@ -112,12 +119,18 @@ pub(super) fn build<'a>(
         return game;
     }
     warnings.extend(second);
-    found.confidence = Confidence::SteamCloud;
+    // À confirmer comme un jeu trouvé par déduction : sans dossier connu, rien n'est écrit d'office.
+    found.confidence = if cloud_game.to_confirm {
+        found.save_locations.clear();
+        Confidence::Heuristic
+    } else {
+        Confidence::SteamCloud
+    };
     found.manifest_titles = game.manifest_titles;
     found.registry_ignored = game.registry_ignored;
     for file in &mut found.files {
         if file.origin == Confidence::Manifest {
-            file.origin = Confidence::SteamCloud;
+            file.origin = found.confidence;
         }
     }
     found
@@ -216,9 +229,10 @@ fn expand_accounts(path: &str, accounts: &[u32]) -> Option<Vec<String>> {
     (!expanded.iter().any(|p| p.contains('{') && p.contains('}'))).then_some(expanded)
 }
 
-fn rules_game(appid: u32, ufs: &Table, accounts: &[u32]) -> Option<ManifestGame> {
+fn rules_game(appid: u32, ufs: &Table, accounts: &[u32]) -> Option<CloudGame> {
     let overrides = entries(ufs, "rootoverrides");
     let mut files: Vec<FileRule> = Vec::new();
+    let mut to_confirm = false;
     for save in entries(ufs, "savefiles") {
         let Some(root) = text(&save, "root").filter(|r| !r.is_empty()) else {
             continue;
@@ -270,6 +284,13 @@ fn rules_game(appid: u32, ufs: &Table, accounts: &[u32]) -> Option<ManifestGame>
                 let Some(parts) = clean_path(&path) else {
                     continue;
                 };
+                if parts.is_empty() {
+                    // Sans chemin, la règle viserait tout le dossier personnel, tout `%LOCALAPPDATA%`…
+                    if token != "<base>" {
+                        continue;
+                    }
+                    to_confirm |= recursive || pattern.chars().all(|c| matches!(c, '*' | '?' | '.'));
+                }
                 let mut rule = token.to_owned();
                 for part in &parts {
                     rule.push('/');
@@ -296,17 +317,20 @@ fn rules_game(appid: u32, ufs: &Table, accounts: &[u32]) -> Option<ManifestGame>
             }
         }
     }
-    (!files.is_empty()).then(|| ManifestGame {
-        title: format!("Steam Cloud {appid}"),
-        files,
-        install_dirs: Vec::new(),
-        steam_ids: vec![appid],
-        gog_ids: Vec::new(),
-        lutris_id: None,
-        aliases: Vec::new(),
-        steam_cloud: true,
-        has_registry: false,
-        registry: Vec::new(),
+    (!files.is_empty()).then(|| CloudGame {
+        rules: ManifestGame {
+            title: format!("Steam Cloud {appid}"),
+            files,
+            install_dirs: Vec::new(),
+            steam_ids: vec![appid],
+            gog_ids: Vec::new(),
+            lutris_id: None,
+            aliases: Vec::new(),
+            steam_cloud: true,
+            has_registry: false,
+            registry: Vec::new(),
+        },
+        to_confirm,
     })
 }
 

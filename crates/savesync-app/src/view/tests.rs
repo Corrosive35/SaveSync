@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use savesync_agent::detect::{Confidence, EnvKind, GameSource, SaveFile};
+use savesync_agent::restore::OverviewEntry;
 use savesync_core::ids::DeviceId;
 use savesync_core::{LogicalPath, Sha256, UnixMillis};
 
@@ -234,6 +235,44 @@ fn pairing_and_first_run_serialize_for_the_interface() {
         overview_status(&OverviewStatus::Waiting(Blocker::NotInstalled)).0,
         "not_installed"
     );
+}
+
+#[test]
+fn a_trapped_version_is_left_out_of_restore_all() {
+    let entry = |key: &str, name: &str, status: OverviewStatus| OverviewEntry {
+        key: key.parse().unwrap(),
+        name: name.into(),
+        version: snapshot(key, 3, 3_000, SnapshotReason::Auto),
+        status,
+        plan: None,
+    };
+    let overview = NewDeviceOverview {
+        games: vec![
+            entry(
+                "steam:504230",
+                "Celeste",
+                OverviewStatus::Blocked(vec![Blocker::UnusualFiles(1)]),
+            ),
+            entry("steam:367520", "Hollow Knight", OverviewStatus::Ready),
+        ],
+    };
+    let FirstRunView::Restore {
+        total,
+        restorable,
+        games,
+        ..
+    } = overview_view("Tower", &overview)
+    else {
+        panic!("vue de restauration attendue");
+    };
+    assert_eq!((total, restorable), (2, 1));
+    let celeste = &games[0];
+    assert_eq!((celeste.status, celeste.restorable), ("blocked", false));
+    assert_eq!(
+        celeste.detail.as_deref(),
+        Some(text::blocker(&Blocker::UnusualFiles(1)).as_str())
+    );
+    assert!(celeste.detail.as_deref().unwrap().contains("après votre vérification"));
 }
 
 #[test]

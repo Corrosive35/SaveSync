@@ -5,7 +5,7 @@ use std::sync::Arc;
 use savesync_agent::client::ClientError;
 use savesync_agent::detect::DetectedGame;
 use savesync_agent::engine::{BackupOutcome, SkipReason};
-use savesync_agent::restore::{self, Blocker, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
+use savesync_agent::restore::{self, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
 use savesync_agent::sync::Syncer;
 use savesync_core::api::{ErrorCode, GameSummary, ListSnapshotsQuery, UpdateSnapshotRequest};
 use savesync_core::{GameKey, SnapshotId, SnapshotReason};
@@ -356,35 +356,12 @@ impl Agent {
             };
             let _ = engine.client().update_snapshot(&key, &created.id, &update).await;
         }
-        let elsewhere = report
-            .not_written
-            .iter()
-            .any(|b| matches!(b, Blocker::NotInstalled | Blocker::PrefixMissing));
-        let to_check = report
-            .not_written
-            .iter()
-            .any(|b| matches!(b, Blocker::UnusualFiles(_) | Blocker::UnknownLocations));
-        Ok(match report.restored {
-            None if to_check => ActionDone {
-                message: text::KEPT_TO_CHECK.into(),
-                undo_key: None,
-            },
-            Some(done) => ActionDone {
-                message: text::KEPT_AND_PUT_BACK.into(),
-                undo_key: done.safety_copy.map(|_| key.to_string()),
-            },
-            None if elsewhere => ActionDone {
-                message: text::KEPT_ELSEWHERE.into(),
-                undo_key: None,
-            },
-            None if !report.not_written.is_empty() => ActionDone {
-                message: text::kept_not_here(&report.not_written[0].to_string()),
-                undo_key: None,
-            },
-            None => ActionDone {
-                message: text::KEPT.into(),
-                undo_key: None,
-            },
+        Ok(ActionDone {
+            message: text::kept(report.restored.is_some(), &report.not_written, game.steam_cloud),
+            undo_key: report
+                .restored
+                .and_then(|done| done.safety_copy)
+                .map(|_| key.to_string()),
         })
     }
 

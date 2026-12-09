@@ -33,10 +33,36 @@ pub const KEPT_AND_PUT_BACK: &str = "Partie gardée et remise en place sur cet a
 pub const KEPT_TO_CHECK: &str = "Partie gardée. Elle contient des fichiers inhabituels pour une sauvegarde : \
      vérifiez-la dans l'aperçu avant de la restaurer sur cet appareil.";
 pub const KEPT_ELSEWHERE: &str = "Partie gardée : elle sera mise en place sur cet appareil quand le jeu y sera prêt.";
+pub const KEPT_STEAM_CLOUD: &str = "Steam Cloud suit aussi ce jeu : si Steam signale un conflit au prochain \
+     lancement, choisissez les fichiers de cet appareil.";
 
 pub fn kept_not_here(reason: &str) -> String {
-    format!("Partie gardée sur le serveur, mais pas remise en place sur cet appareil : {reason}.")
+    format!(
+        "Partie gardée sur le serveur, mais pas remise en place sur cet appareil : {reason}. Tant qu'elle n'y est \
+         pas, une partie jouée sur cet appareil sera de nouveau à départager."
+    )
 }
+
+/// Après « Garder celle-ci » : où en est la partie choisie sur cet appareil.
+pub fn kept(put_back: bool, not_written: &[Blocker], steam_cloud: bool) -> String {
+    let any = |wanted: fn(&Blocker) -> bool| not_written.iter().any(wanted);
+    if any(|b| matches!(b, Blocker::UnusualFiles(_) | Blocker::UnknownLocations)) {
+        return KEPT_TO_CHECK.into();
+    }
+    if any(|b| matches!(b, Blocker::NotInstalled | Blocker::PrefixMissing)) {
+        return KEPT_ELSEWHERE.into();
+    }
+    if let Some(blocker) = not_written.first() {
+        return kept_not_here(&blocker.to_string());
+    }
+    let done = if put_back { KEPT_AND_PUT_BACK } else { KEPT };
+    if steam_cloud {
+        format!("{done} {KEPT_STEAM_CLOUD}")
+    } else {
+        done.into()
+    }
+}
+
 pub const LABEL_MAX: usize = 80;
 
 /// La nouvelle version actuelle porte le nom de cet appareil : l'étiquette dit d'où vient la partie.
@@ -247,5 +273,40 @@ mod tests {
             notify_offline("Hollow Knight"),
             "« Hollow Knight » n'a pas pu être sauvegardé : serveur injoignable, nouvel essai automatique."
         );
+    }
+
+    #[test]
+    fn kept_says_whether_the_part_is_here() {
+        assert_eq!(
+            kept(false, &[], false),
+            KEPT,
+            "jeu ouvert, fichiers déjà identiques : rien à écrire"
+        );
+        assert_eq!(kept(true, &[], false), KEPT_AND_PUT_BACK);
+        assert_eq!(kept(true, &[], true), format!("{KEPT_AND_PUT_BACK} {KEPT_STEAM_CLOUD}"));
+        assert_eq!(kept(false, &[], true), format!("{KEPT} {KEPT_STEAM_CLOUD}"));
+
+        let blocked = kept(false, &[Blocker::LocalChanged], true);
+        assert!(
+            blocked.starts_with(
+                "Partie gardée sur le serveur, mais pas remise en place sur cet appareil : les sauvegardes de cet \
+                 appareil ont changé"
+            ),
+            "{blocked}"
+        );
+        assert!(
+            blocked
+                .ends_with("Tant qu'elle n'y est pas, une partie jouée sur cet appareil sera de nouveau à départager.")
+        );
+        assert!(!blocked.contains(KEPT_STEAM_CLOUD), "la partie gardée n'est pas ici");
+        let open_and_more = kept(false, &[Blocker::GameRunning, Blocker::LocalChanged], false);
+        assert!(open_and_more.contains("le jeu est ouvert"), "{open_and_more}");
+
+        assert_eq!(kept(false, &[Blocker::UnusualFiles(1)], true), KEPT_TO_CHECK);
+        assert_eq!(
+            kept(false, &[Blocker::GameRunning, Blocker::UnknownLocations], false),
+            KEPT_TO_CHECK
+        );
+        assert_eq!(kept(false, &[Blocker::PrefixMissing], true), KEPT_ELSEWHERE);
     }
 }

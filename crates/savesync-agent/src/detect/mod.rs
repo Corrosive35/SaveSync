@@ -151,6 +151,57 @@ impl SaveLocation {
         }
         pattern_prefix(&self.pattern, &names, self.case_insensitive)
     }
+
+    /// Posé sur `<home>`, `<winAppData>`… sans nom propre au jeu juste en dessous : `~/.bashrc` y passerait pour une save.
+    pub(crate) fn on_shared_root(&self, envs: &[Environment]) -> bool {
+        let mut anchor = self.root.clone();
+        let mut next = None;
+        for part in &self.pattern {
+            match glob::literal_name(part) {
+                Some(name) => anchor.push(name),
+                None => {
+                    next = Some(part.as_str());
+                    break;
+                }
+            }
+        }
+        envs.iter().any(|env| env.is_shared_root(&anchor)) && !next.is_some_and(names_one_game)
+    }
+}
+
+/// Dossiers d'autres programmes, ou qui en lancent : un motif qui peut les désigner n'est pas propre à un jeu.
+const OTHER_PROGRAMS: [&str; 20] = [
+    "AppData",
+    "Documents",
+    "Desktop",
+    "Microsoft",
+    "Programs",
+    "Packages",
+    "WindowsPowerShell",
+    "PowerShell",
+    "Steam",
+    "autostart",
+    "autostart-scripts",
+    "systemd",
+    "environment.d",
+    "plasma-workspace",
+    "applications",
+    "dbus-1",
+    "flatpak",
+    "kservices5",
+    "nautilus",
+    "bin",
+];
+
+/// `ACH_*.DAT` ou `Vampire_Survivors_*`, pas `*`, `**`, `.bas*` ni `Micro*`.
+fn names_one_game(component: &str) -> bool {
+    let prefix = glob::literal_prefix(component);
+    component != "**"
+        && prefix.chars().count() >= 4
+        && !prefix.starts_with('.')
+        && !OTHER_PROGRAMS
+            .iter()
+            .any(|name| glob::component_matches(component, name, true))
 }
 
 fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr, case_insensitive: bool) -> bool {
@@ -286,7 +337,8 @@ impl ScanReport {
     }
 }
 
-/// Change quand un jeu est installé ou retiré, ou qu'un prefix Proton apparaît : bien moins cher qu'un scan.
+/// Change quand un jeu est installé ou retiré, qu'un prefix Proton apparaît ou qu'un réglage de Steam change :
+/// bien moins cher qu'un scan.
 pub fn install_fingerprint(host: &Host, steam_roots: Option<&[PathBuf]>) -> u64 {
     use std::hash::{Hash, Hasher};
 
@@ -317,14 +369,14 @@ pub fn install_fingerprint(host: &Host, steam_roots: Option<&[PathBuf]>) -> u64 
             }
         }
         for user in &install.users {
-            let shortcuts = install
-                .root
-                .join("userdata")
-                .join(user.account_id.to_string())
-                .join("config")
-                .join("shortcuts.vdf");
-            if let Ok(metadata) = std::fs::metadata(&shortcuts) {
-                (metadata.len(), metadata.modified().ok()).hash(&mut hasher);
+            let userdata = install.root.join("userdata").join(user.account_id.to_string());
+            for file in [
+                userdata.join("config").join("shortcuts.vdf"),
+                userdata.join("7").join("remote").join("sharedconfig.vdf"),
+            ] {
+                if let Ok(metadata) = std::fs::metadata(&file) {
+                    (&file, metadata.len(), metadata.modified().ok()).hash(&mut hasher);
+                }
             }
         }
     }
@@ -343,8 +395,9 @@ pub fn scan(options: &ScanOptions<'_>) -> ScanReport {
         .clone()
         .unwrap_or_else(|| steam::default_roots(&home));
     let mut steam_errors = Vec::new();
-    let installs = steam::find_installs(&candidates, &home, &mut steam_errors);
-    for install in &installs {
+    let mut installs = steam::find_installs(&candidates, &home, &mut steam_errors);
+    for install in &mut installs {
+        install.read_cloud_switches(&mut steam_errors);
         scan_install(install, options, &mut report, &mut steam_errors);
     }
     report

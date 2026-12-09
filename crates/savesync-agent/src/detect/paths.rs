@@ -177,6 +177,33 @@ impl Environment {
             .map(PathBuf::as_path)
     }
 
+    /// Dossiers où de nombreux programmes rangent leurs données : jamais à eux seuls celui des saves d'un jeu.
+    pub(crate) fn is_shared_root(&self, dir: &Path) -> bool {
+        let case_insensitive = self.kind.case_insensitive();
+        self.roots
+            .iter()
+            .filter(|(token, _)| {
+                matches!(
+                    token,
+                    RootToken::Home
+                        | RootToken::WinAppData
+                        | RootToken::WinLocalAppData
+                        | RootToken::WinLocalAppDataLow
+                        | RootToken::WinDocuments
+                        | RootToken::XdgData
+                        | RootToken::XdgConfig
+                )
+            })
+            .flat_map(|(_, dirs)| dirs)
+            .any(|root| {
+                root.components().count() == dir.components().count()
+                    && root
+                        .components()
+                        .zip(dir.components())
+                        .all(|(a, b)| same_component(a, b, case_insensitive))
+            })
+    }
+
     pub(crate) fn existing_root_dir(&self, token: &RootToken) -> Option<&Path> {
         self.candidates(token)?
             .iter()

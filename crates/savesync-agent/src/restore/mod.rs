@@ -69,8 +69,9 @@ pub struct UnusualFile {
 }
 
 /// Programmes et raccourcis : une version venue d'un autre appareil ne doit jamais en déposer d'office.
-pub const PROGRAM_EXTENSIONS: [&str; 14] = [
-    "exe", "dll", "com", "bat", "cmd", "ps1", "vbs", "js", "lnk", "scr", "msi", "so", "sh", "desktop",
+pub const PROGRAM_EXTENSIONS: [&str; 21] = [
+    "exe", "dll", "com", "bat", "cmd", "ps1", "vbs", "js", "lnk", "scr", "msi", "so", "sh", "desktop", "asi", "pyd",
+    "jar", "dylib", "cpl", "ocx", "asar",
 ];
 
 pub fn is_program_name(name: &str) -> bool {
@@ -853,20 +854,20 @@ impl<'a> Restorer<'a> {
             let Some(version) = summary.head.clone() else {
                 continue;
             };
+            // « Tout restaurer » n'affiche pas l'aperçu de chaque jeu : mêmes garde-fous que sans aperçu.
+            let options = RestoreOptions {
+                guarded: true,
+                ..RestoreOptions::default()
+            };
             let (status, plan) = match local_game(games, &summary) {
                 None => (OverviewStatus::Waiting(Blocker::NotInstalled), None),
-                Some(game) => {
-                    match self
-                        .plan_from(game, &summary, VersionChoice::Latest, RestoreOptions::default())
-                        .await
-                    {
-                        Ok(plan) => (status_of(&plan), Some(plan)),
-                        Err(RestoreError::Client(error)) if error.is_unreachable() || error.needs_user() => {
-                            return Err(error.into());
-                        }
-                        Err(error) => (OverviewStatus::Unavailable(error.to_string()), None),
+                Some(game) => match self.plan_from(game, &summary, VersionChoice::Latest, options).await {
+                    Ok(plan) => (status_of(&plan), Some(plan)),
+                    Err(RestoreError::Client(error)) if error.is_unreachable() || error.needs_user() => {
+                        return Err(error.into());
                     }
-                }
+                    Err(error) => (OverviewStatus::Unavailable(error.to_string()), None),
+                },
             };
             overview.games.push(OverviewEntry {
                 key: summary.key,

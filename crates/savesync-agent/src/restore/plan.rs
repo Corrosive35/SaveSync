@@ -13,7 +13,7 @@ use super::{
     Blocker, FileAction, LocalSaves, PlannedFile, PlannedRemoval, RestoreError, RestoreOptions, RestorePlan,
     UnusualFile, UnusualReason, is_program_name,
 };
-use crate::detect::{DetectedGame, EnvKind, Environment, Host};
+use crate::detect::{DetectedGame, EnvKind, Environment, Host, SaveLocation};
 use crate::engine::prepare::{is_racy, same_content};
 use crate::registry::{self, Link, RegistryAccess, Target};
 use crate::state::LocalState;
@@ -258,8 +258,18 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         .filter(|f| !removals.iter().any(|r| r.target == f.path))
         .map(|f| f.path.clone())
         .collect();
-    let unusual = unusual_files(&game, &planned, &removals);
-    if options.retrieval || options.guarded {
+    let unattended = options.retrieval || options.guarded;
+    let known: Vec<&SaveLocation> = game
+        .save_locations
+        .iter()
+        .filter(|l| !(unattended && l.on_shared_root(&envs)))
+        .collect();
+    let unusual = unusual_files(
+        (!game.save_locations.is_empty()).then_some(known.as_slice()),
+        &planned,
+        &removals,
+    );
+    if unattended {
         if game.save_locations.is_empty() {
             blockers.push(Blocker::UnknownLocations);
         } else if !unusual.is_empty() || !ignored.is_empty() {
@@ -299,8 +309,11 @@ fn is_file_path(path: &LogicalPath) -> bool {
 }
 
 /// Sans dossiers connus (jeu trouvé par déduction), seuls les programmes sont signalés : tout le reste serait suspect.
-fn unusual_files(game: &DetectedGame, planned: &[PlannedFile], removals: &[PlannedRemoval]) -> Vec<UnusualFile> {
-    let known = !game.save_locations.is_empty();
+fn unusual_files(
+    locations: Option<&[&SaveLocation]>,
+    planned: &[PlannedFile],
+    removals: &[PlannedRemoval],
+) -> Vec<UnusualFile> {
     planned
         .iter()
         .filter_map(|f| Some((&f.entry.path, f.target.as_ref()?)))
@@ -308,7 +321,7 @@ fn unusual_files(game: &DetectedGame, planned: &[PlannedFile], removals: &[Plann
         .filter_map(|(path, target)| {
             let reason = if is_program_name(path.file_name()) || executable_bit(target) {
                 UnusualReason::Program
-            } else if known && !game.save_locations.iter().any(|l| l.contains(target)) {
+            } else if locations.is_some_and(|known| !known.iter().any(|l| l.contains(target))) {
                 UnusualReason::OutsideSaves
             } else {
                 return None;

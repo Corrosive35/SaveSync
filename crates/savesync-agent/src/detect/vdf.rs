@@ -89,6 +89,7 @@ pub enum VdfError {
 }
 
 pub fn parse_text(text: &str) -> Result<Table, VdfError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lexer = Lexer {
         bytes: text.as_bytes(),
         text,
@@ -380,6 +381,11 @@ mod tests {
         let state = root.table("AppState").unwrap();
         assert_eq!(state.str("name"), Some("Hollow \"Knight\""));
         assert_eq!(state.table("UserConfig"), Some(&Table::default()));
+        assert_eq!(
+            parse_text(&format!("\u{feff}{text}")).unwrap(),
+            root,
+            "marque d'ordre des octets"
+        );
     }
 
     #[test]
