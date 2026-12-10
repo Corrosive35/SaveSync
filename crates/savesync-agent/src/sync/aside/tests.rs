@@ -463,6 +463,8 @@ fn shortcut(dir: &str) -> DetectedGame {
     }
 }
 
+/// Chemins de Linux : `/home/deck` n'est pas un chemin absolu sous Windows.
+#[cfg(unix)]
 #[test]
 fn the_folder_of_a_launcher_or_too_broad_never_proves_an_installation() {
     let host = crate::detect::Host::Linux(crate::detect::LinuxDirs::under_home(Path::new("/home/deck"), "deck"));
@@ -485,6 +487,36 @@ fn the_folder_of_a_launcher_or_too_broad_never_proves_an_installation() {
         assert!(dirs(dir).is_empty(), "{dir}");
     }
     let mut steam = shortcut("/home/deck/Games/Heroic/Celeste");
+    steam.source = GameSource::Steam;
+    assert_eq!(
+        install_dirs(&steam, &host).len(),
+        1,
+        "seul un raccourci peut viser un lanceur"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_folder_of_a_launcher_or_too_broad_never_proves_an_installation_on_windows() {
+    let dirs = crate::detect::WindowsDirs::under_profile(Path::new(r"C:\Users\Ana"), Path::new(r"C:\"), "Ana");
+    let host = crate::detect::Host::Windows(dirs);
+    let found = |dir: &str| install_dirs(&shortcut(dir), &host);
+    assert_eq!(
+        found(r"C:\Jeux\Celeste"),
+        [std::path::PathBuf::from(r"C:\Jeux\Celeste")]
+    );
+    for dir in [
+        r"C:\Windows\System32",
+        r"C:\Users\Ana",
+        r"C:\Users",
+        r"C:\",
+        r"C:\Users\Ana\AppData\Roaming\BoilR",
+        r"C:\Program Files\Heroic",
+        r"Jeux\relatif",
+    ] {
+        assert!(found(dir).is_empty(), "{dir}");
+    }
+    let mut steam = shortcut(r"C:\Jeux\Heroic\Celeste");
     steam.source = GameSource::Steam;
     assert_eq!(
         install_dirs(&steam, &host).len(),
