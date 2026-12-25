@@ -238,6 +238,7 @@ async fn windows_registry_goes_to_a_proton_prefix_and_comes_back() {
     assert!(!from_deck.needs_review);
 
     let syncer = Syncer::new(&pc_link.engine, pc.host(), idle()).with_registry(pc.access());
+    common::age_saves(find(&pc.scan(), GAME));
     let games = pc.scan();
     let outcome = syncer
         .sync_game(

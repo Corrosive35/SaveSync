@@ -3,6 +3,7 @@
 
   import { api, errorText, type NotifyMode, type SettingsView, type Theme } from '../lib/api';
   import { coverApi, tc } from '../lib/covers.svelte';
+  import { exportDiagnostic } from '../lib/diagnostic';
   import { ti } from '../lib/invite';
   import { t } from '../lib/strings';
   import { applyTheme } from '../lib/theme';
@@ -23,7 +24,8 @@
   let steamInput = $state('');
   let steamError = $state('');
   let steamBusy = $state(false);
-  let copied = $state(false);
+  let activating = $state(false);
+  let removingOptions = $state(false);
   let gridKey = $state('');
   let gridSaved = $state(false);
   let gridError = $state('');
@@ -71,21 +73,42 @@
     save(() => api.setAutostart(enabled));
   }
 
+  function setPrefill(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    save(() => api.setPrefill(enabled));
+  }
+
   function setAutoRetrieve(event: Event) {
     const enabled = (event.currentTarget as HTMLInputElement).checked;
     save(() => api.setAutoRetrieve(enabled));
   }
 
-  async function copyLaunchOption(text: string) {
+  function setAutoOptions(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    save(() => api.setAutoOptions(enabled));
+  }
+
+  async function activateNow() {
+    activating = true;
     try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const field = document.querySelector<HTMLTextAreaElement>('#launch-option');
-      field?.select();
-      document.execCommand('copy');
+      await api.activateLaunchOptions();
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    } finally {
+      activating = false;
     }
-    copied = true;
-    setTimeout(() => (copied = false), 2500);
+    await load();
+  }
+
+  async function removeOptions() {
+    removingOptions = false;
+    try {
+      const count = await api.removeLaunchOptions();
+      showToast({ message: t.removedOptions(count) });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+    await load();
   }
 
   function setNotifications(mode: NotifyMode) {
@@ -188,6 +211,46 @@
       </span>
     </section>
 
+    <section class="card stack">
+      <div class="setting">
+        <label class="label" for="auto-options">
+          <h2>{t.autoOptions}</h2>
+          <p class="muted small">{t.autoOptionsHelp}</p>
+        </label>
+        <span class="switch">
+          <input
+            id="auto-options"
+            type="checkbox"
+            role="switch"
+            checked={settings.launchOptions.enabled}
+            disabled={settings.launchOptions.sandboxed && !settings.launchOptions.enabled}
+            onchange={setAutoOptions}
+          />
+          <span class="track" aria-hidden="true"></span>
+        </span>
+      </div>
+      {#if settings.launchOptions.sandboxed}
+        <p class="muted small">{t.autoOptionsSandboxed}</p>
+      {:else if settings.launchOptions.enabled && settings.launchOptions.launcherMissing}
+        <p class="notice warn">{t.autoOptionsLauncherMissing}</p>
+      {:else if settings.launchOptions.enabled && settings.launchOptions.waiting > 0}
+        <div class="row">
+          <p class="grow small">{t.autoOptionsWaiting} {t.autoOptionsNowHelp}</p>
+          <button type="button" disabled={activating} onclick={activateNow}>
+            {#if activating}<span class="spinner"></span>{/if}
+            {t.autoOptionsNow}
+          </button>
+        </div>
+      {:else if settings.launchOptions.removing}
+        <p class="small">
+          {settings.launchOptions.removalFailed ? t.autoOptionsRemovalFailed : t.autoOptionsOff}
+        </p>
+      {/if}
+      {#if settings.launchOptions.unreadable}
+        <p class="notice warn">{t.autoOptionsUnreadable}</p>
+      {/if}
+    </section>
+
     <section class="card setting column">
       <h2 id="notifications-label">{t.notifications}</h2>
       <div class="options" role="radiogroup" aria-labelledby="notifications-label">
@@ -226,6 +289,23 @@
 
     <details class="advanced">
       <summary>{t.advanced}</summary>
+      {#if settings.prefillAvailable}
+        <section class="card setting">
+          <label class="label" for="prefill">
+            <h3>{t.prefill}</h3>
+            <p class="muted small">{t.prefillHelp}</p>
+          </label>
+          <span class="switch">
+            <input id="prefill" type="checkbox" role="switch" checked={settings.prefill} onchange={setPrefill} />
+            <span class="track" aria-hidden="true"></span>
+          </span>
+        </section>
+      {/if}
+      {#if settings.launchOptions.active > 0 || !settings.launchOptions.enabled}
+        <section class="card stack tight">
+          <button type="button" onclick={() => (removingOptions = true)}>{t.removeOptions}</button>
+        </section>
+      {/if}
       <div class="card stack">
         <div class="stack tight">
           <h3>{t.steamFolder}</h3>
@@ -255,25 +335,6 @@
             </div>
           </form>
         </div>
-        {#if settings.launchOption}
-          {@const option = settings.launchOption}
-          <div class="stack tight">
-            <h3><label for="launch-option">{t.launchOption}</label></h3>
-            <p class="muted small">{t.launchOptionHelp}</p>
-            <div class="copy-row">
-              <textarea
-                id="launch-option"
-                class="mono"
-                rows="2"
-                readonly
-                spellcheck="false"
-                value={option}
-                onfocus={(event) => event.currentTarget.select()}
-              ></textarea>
-              <button type="button" onclick={() => copyLaunchOption(option)}>{copied ? t.copied : t.copy}</button>
-            </div>
-          </div>
-        {/if}
         <div class="stack tight">
           <h3><label for="steamgriddb">{tc.steamGridDb}</label></h3>
           <p class="muted small">{tc.steamGridDbHelp}</p>
@@ -305,6 +366,13 @@
           {#if gridError}<p class="error small" role="alert">{gridError}</p>{/if}
         </div>
         <Updates />
+        <div class="stack tight">
+          <button onclick={() => exportDiagnostic()}>
+            <Icon name="folder" />
+            {t.exportDiagnostic}
+          </button>
+          <p class="muted small">{t.exportDiagnosticHelp}</p>
+        </div>
         <button onclick={() => api.openDataFolder().catch((e) => showToast({ message: errorText(e), error: true }))}>
           <Icon name="folder" />
           {t.openDataFolder}
@@ -315,6 +383,16 @@
     </details>
   {/if}
 </main>
+
+{#if removingOptions}
+  <Confirm
+    title={t.removeOptionsTitle}
+    body={t.removeOptionsBody}
+    confirmLabel={t.removeOptionsConfirm}
+    onConfirm={removeOptions}
+    onCancel={() => (removingOptions = false)}
+  />
+{/if}
 
 {#if confirming && settings?.serverName}
   <Confirm
@@ -489,19 +567,6 @@
     display: flex;
     align-items: flex-start;
     gap: 8px;
-  }
-
-  .copy-row textarea {
-    flex: 1;
-    min-width: 0;
-    min-height: 48px;
-    padding: 8px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--text);
-    resize: none;
-    line-height: 1.5;
   }
 
   .grow {

@@ -1,7 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use savesync_agent::detect::{Confidence, EnvKind, GameSource, SaveFile};
 use savesync_agent::restore::OverviewEntry;
+use savesync_agent::state::AsideKind;
 use savesync_core::ids::DeviceId;
 use savesync_core::{LogicalPath, Sha256, UnixMillis};
 
@@ -37,6 +38,12 @@ fn game(key: &str, name: &str, files: &[&str]) -> DetectedGame {
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        classes: Default::default(),
+        foreign_prefixes: Vec::new(),
+        cloud: Default::default(),
+        pending_prefix: None,
+        shared: Default::default(),
+        incomplete: false,
         aliases: Vec::new(),
     }
 }
@@ -69,6 +76,7 @@ fn summary(key: &str, head: Option<SnapshotSummary>, needs_review: bool) -> Game
         head,
         needs_review,
         keep_last: 20,
+        save_locations: Vec::new(),
     }
 }
 
@@ -133,6 +141,75 @@ fn dashboard_rows_and_untracked_games() {
     );
 }
 
+/// Geoplanetical sans règles lisibles sur le PC de bureau : il reste dans la liste, signalé.
+#[test]
+fn a_game_tracked_here_never_leaves_the_list_in_silence() {
+    use savesync_agent::detect::Presence;
+
+    let key = "steam:940230";
+    let geo = game(key, "Geoplanetical", &[]);
+    let server = vec![summary(
+        key,
+        Some(snapshot(key, 15, 2_000, SnapshotReason::Auto)),
+        false,
+    )];
+    let mut facts = GameFacts::default();
+    facts.local_heads.insert(geo.key.clone(), 1_000);
+    let once = Presence {
+        last_seen_ms: Some(500),
+        empty_scans: 1,
+        ..Presence::default()
+    };
+    facts.presence.insert(geo.key.clone(), once.clone());
+    let view = dashboard(std::slice::from_ref(&geo), &server, &facts);
+    assert!(view.untracked.is_empty(), "{:?}", view.untracked);
+    assert_ne!(
+        view.games[0].state,
+        RowState::Missing,
+        "un seul scan vide ne suffit pas"
+    );
+
+    facts.presence.insert(
+        geo.key.clone(),
+        Presence {
+            empty_scans: 2,
+            ..once.clone()
+        },
+    );
+    let hades = game("steam:1145360", "Hades", &["/home/deck/hades/Profile1.sav"]);
+    let view = dashboard(&[hades, geo.clone()], &server, &facts);
+    assert_eq!(view.games[0].state, RowState::Missing, "en tête de liste");
+    assert_eq!(view.games[0].last_seen_ms, Some(500));
+    assert_eq!(
+        view.games[0].message.as_deref(),
+        Some("Vos versions sont intactes sur le serveur.")
+    );
+    let view = dashboard(std::slice::from_ref(&geo), &[], &facts);
+    assert_eq!(view.games[0].state, RowState::Missing);
+    assert_eq!(view.games[0].message, None, "aucune version sur le serveur");
+
+    facts.presence.insert(
+        geo.key.clone(),
+        Presence {
+            empty_scans: 2,
+            hidden: true,
+            ..once
+        },
+    );
+    let view = dashboard(std::slice::from_ref(&geo), &server, &facts);
+    assert_ne!(view.games[0].state, RowState::Missing, "alerte masquée");
+    assert!(view.untracked.is_empty());
+
+    let view = dashboard(std::slice::from_ref(&geo), &server, &GameFacts::default());
+    assert_eq!(view.untracked.len(), 1, "jamais suivi ici");
+    assert_eq!(view.untracked[0].reason, "Aucune sauvegarde trouvée");
+
+    let mut uninstalled = geo.clone();
+    uninstalled.installed = false;
+    let view = dashboard(&[uninstalled], &server, &facts);
+    assert_eq!(view.untracked.len(), 1, "un jeu désinstallé n'est pas introuvable");
+}
+
 #[test]
 fn row_state_priorities() {
     let hades = game("steam:1145360", "Hades", &["/home/deck/hades/Profile1.sav"]);
@@ -176,6 +253,14 @@ fn versions_carry_their_reason_and_the_current_one() {
     let json = serde_json::to_value(&current).unwrap();
     assert_eq!(json["createdAtMs"], 3_000);
     assert_eq!(json["deviceName"], "PC Salon");
+    assert_eq!(json["archive"], false);
+
+    let mut archive = snapshot("steam:1145360", 4, 4_000, SnapshotReason::Auto);
+    archive.label = Some(savesync_agent::engine::ARCHIVE_LABEL.into());
+    assert!(
+        version_view(&archive, None).archive,
+        "l'écran masque alors le renommage"
+    );
 }
 
 #[test]
@@ -227,9 +312,9 @@ fn pairing_and_first_run_serialize_for_the_interface() {
         backup,
         serde_json::json!({"kind": "backup", "serverName": "Tower", "withSaves": 23})
     );
-    let (status, detail) = overview_status(&OverviewStatus::Waiting(Blocker::PrefixMissing));
+    let (status, detail) = overview_status(&OverviewStatus::Waiting(Blocker::PrefixNeeded));
     assert_eq!(status, "first_launch");
-    assert!(detail.unwrap().starts_with("Lancez le jeu"));
+    assert!(detail.unwrap().starts_with("Elle sera mise en place"));
     assert_eq!(overview_status(&OverviewStatus::Ready), ("ready", None));
     assert_eq!(
         overview_status(&OverviewStatus::Waiting(Blocker::NotInstalled)).0,
@@ -331,48 +416,64 @@ fn the_card_shows_until_the_deadline_while_the_copy_or_the_version_exists() {
         files_modified_ms: None,
         until_ms: 1_000,
         at_ms: 1,
+        from_device: Some("PC Bureau".into()),
     };
-    let card = aside_view(&aside, Some(12), Some(true), true, 999).unwrap();
-    assert_eq!(card.kind, "first_launch");
+    let card = aside_view(&aside, Some("PC Bureau".into()), Some(12), Some(true), true, 999).unwrap();
+    assert_eq!(card.from_device.as_deref(), Some("PC Bureau"));
     assert_eq!(card.version_seq, 42);
     assert!(card.copy_present && card.game_running);
     assert!(
-        aside_view(&aside, Some(12), Some(true), false, 1_000).is_none(),
+        aside_view(&aside, None, Some(12), Some(true), false, 1_000).is_none(),
         "échéance"
     );
     assert!(
-        aside_view(&aside, None, Some(true), false, 5).is_some(),
+        aside_view(&aside, None, None, Some(true), false, 5).is_some(),
         "version seule"
     );
     assert!(
-        aside_view(&aside, Some(3), Some(false), false, 5).is_some(),
+        aside_view(&aside, None, Some(3), Some(false), false, 5).is_some(),
         "copie seule"
     );
     assert!(
-        aside_view(&aside, None, Some(false), false, 5).is_none(),
+        aside_view(&aside, None, None, Some(false), false, 5).is_none(),
         "ni copie ni version"
     );
     assert!(
-        aside_view(&aside, None, None, false, 5).is_none(),
+        aside_view(&aside, None, None, None, false, 5).is_none(),
         "copie absente, serveur injoignable : rien à reprendre"
     );
 }
 
 #[test]
-fn notifications_name_the_kind_and_the_device() {
+fn notifications_name_the_device_the_part_comes_from() {
     assert_eq!(
-        text::notify_aside("Geoplanetical", AsideKind::FirstLaunch, Some("PC Bureau")),
-        "« Geoplanetical » : la partie de PC Bureau vous attend au prochain lancement. Les fichiers de votre premier \
-         lancement sont gardés : vous pouvez les reprendre depuis sa fiche."
-    );
-    assert_eq!(
-        text::notify_aside("Crimson Desert", AsideKind::Leftovers, None),
-        "« Crimson Desert » : partie la plus récente récupérée. Les fichiers d'une ancienne installation sont gardés : \
-         vous pouvez les reprendre depuis sa fiche."
+        text::notify_aside("Geoplanetical", Some("PC Bureau")),
+        "Geoplanetical : partie de PC Bureau récupérée. Les fichiers qui étaient ici sont gardés : vous pouvez les \
+         reprendre depuis sa fiche."
     );
     assert!(
-        text::notify_aside("Geoplanetical", AsideKind::FirstLaunch, None)
-            .starts_with("« Geoplanetical » : la partie la plus récente vous attend au prochain lancement.")
+        text::notify_aside("Crimson Desert", None).starts_with("Crimson Desert : partie la plus récente récupérée.")
     );
     assert_eq!(text::aside_forgotten(false), "Copie effacée de cet appareil.");
+}
+
+#[test]
+fn drives_are_named_as_steam_names_them() {
+    assert_eq!(
+        support_name(Path::new("/run/media/mmcblk0p1/steamapps/compatdata/1")),
+        "la carte SD"
+    );
+    assert_eq!(
+        support_name(Path::new("/run/media/deck/Jeux/steamapps/compatdata/1")),
+        "le disque « Jeux »"
+    );
+    assert_eq!(
+        support_name(Path::new("/media/ana/Disque2/SteamLibrary")),
+        "le disque « Disque2 »"
+    );
+    assert_eq!(support_name(Path::new("/mnt/ssd/SteamLibrary")), "le disque « ssd »");
+    assert_eq!(
+        support_name(Path::new("/home/deck/.local/share/Steam/steamapps/compatdata/1")),
+        "le disque interne"
+    );
 }

@@ -1,6 +1,19 @@
 import { callable } from '@decky/api';
 
-import type { ActionDone, BatchSummary, GameDetail, Games, Preview, Result, Review, Status } from './types';
+import type {
+  ActionDone,
+  BatchSummary,
+  DiagnosticSaved,
+  GameDetail,
+  Games,
+  LaunchPlan,
+  LaunchProgress,
+  PlannedOption,
+  Preview,
+  Result,
+  Review,
+  Status,
+} from './types';
 
 export const backend = {
   status: callable<[], Result<Status>>('status'),
@@ -15,5 +28,14 @@ export const backend = {
   keep: callable<[key: string, version: string], Result<ActionDone>>('keep'),
   takeAside: callable<[key: string], Result<ActionDone>>('take_aside'),
   forgetAside: callable<[key: string], Result<ActionDone>>('forget_aside'),
+  choosePart: callable<[key: string, keepHere: boolean], Result<ActionDone>>('choose_part'),
+  confirmPlace: callable<[key: string, pattern: string], Result<ActionDone>>('confirm_place'),
+  hideMissing: callable<[key: string], Result<ActionDone>>('hide_missing'),
+  exportDiagnostic: callable<[key?: string], Result<DiagnosticSaved>>('export_diagnostic'),
   startApp: callable<[], Result<null>>('start_app'),
+  launchPlan: callable<[], Result<LaunchPlan>>('launch_plan'),
+  launchDecide: callable<[current: { appid: number; options: string }[]], Result<PlannedOption[]>>('launch_decide'),
+  launchApplied: callable<[applied: PlannedOption[]], Result<null>>('launch_applied'),
+  reinstateLaunch: callable<[key: string], Result<null>>('reinstate_launch'),
+  launchProgress: callable<[], Result<LaunchProgress | null>>('launch_progress'),
 };

@@ -43,7 +43,7 @@ export type PairingResult =
   | { outcome: 'expired' }
   | { outcome: 'failed'; message: string };
 
-export type RowState = 'busy' | 'error' | 'review' | 'queued' | 'ok' | 'new';
+export type RowState = 'busy' | 'error' | 'review' | 'queued' | 'pending' | 'ok' | 'new' | 'missing';
 
 export interface RetrievedView {
   deviceName: string | null;
@@ -58,6 +58,8 @@ export interface GameRow {
   lastBackupMs: number | null;
   message: string | null;
   retrieved: RetrievedView | null;
+  lastSeenMs: number | null;
+  pendingFrom: string | null;
 }
 
 export interface UntrackedRow {
@@ -93,6 +95,7 @@ export interface VersionView {
   reason: VersionReason;
   pinned: boolean;
   label: string | null;
+  archive: boolean;
   fileCount: number;
   totalSize: number;
   current: boolean;
@@ -113,10 +116,8 @@ export interface LastRestoreView {
   aside: boolean;
 }
 
-export type AsideKind = 'leftovers' | 'first_launch';
-
 export interface AsideView {
-  kind: AsideKind;
+  fromDevice: string | null;
   filesModifiedMs: number | null;
   untilMs: number;
   versionId: string | null;
@@ -127,11 +128,20 @@ export interface AsideView {
   gameRunning: boolean;
 }
 
+export interface PlaceToConfirm {
+  pattern: string;
+  path: string;
+  /** `null` : trouvé par déduction sur cet appareil, ou appareil inconnu. */
+  deviceName: string | null;
+  foundHere: boolean;
+}
+
 export interface GameDetailView {
   key: string;
   name: string;
   state: RowState;
   message: string | null;
+  lastSeenMs: number | null;
   lastBackupMs: number | null;
   versionCount: number | null;
   size: number;
@@ -140,19 +150,24 @@ export interface GameDetailView {
   reachable: boolean;
   steamCloud: boolean;
   needsConfirmation: boolean;
+  toConfirm: PlaceToConfirm[];
   untracked: string | null;
   lastRestore: LastRestoreView | null;
   retrieved: RetrievedView | null;
   aside: AsideView | null;
+  choice: boolean;
   manualWaiting: VersionView | null;
   manualUnwatched: boolean;
   locations: LocationView[];
   moreLocations: number;
   folder: string | null;
+  foreignLocation: string | null;
   launcher: string;
   addedByHand: boolean;
   otherKeys: string[];
   steamCloudLocations: boolean;
+  launch: LaunchState;
+  pendingFrom: string | null;
 }
 
 export interface ReviewSideView {
@@ -229,7 +244,16 @@ export type FirstRunView =
       toAssociate: number;
       games: OverviewGame[];
     }
-  | { kind: 'backup'; serverName: string; withSaves: number };
+  | { kind: 'backup'; serverName: string; withSaves: number }
+  | { kind: 'question'; serverName: string; games: FirstLinkGame[] };
+
+export interface FirstLinkGame {
+  key: string;
+  name: string;
+  hereMs: number | null;
+  serverMs: number;
+  serverDevice: string | null;
+}
 
 export interface ProgressView {
   kind: 'backup' | 'restore';
@@ -248,6 +272,7 @@ export interface BatchSummary {
   queued: number;
   failed: FailureView[];
   offline: boolean;
+  waiting: string[];
 }
 
 export interface ActionDone {
@@ -266,6 +291,8 @@ export interface SettingsView {
   autostart: boolean;
   notifications: NotifyMode;
   autoRetrieve: boolean;
+  prefill: boolean;
+  prefillAvailable: boolean;
   theme: Theme;
   steamDir: string | null;
   steamFound: string[];
@@ -273,7 +300,21 @@ export interface SettingsView {
   appVersion: string;
   attribution: string;
   manifestUsed: boolean;
-  launchOption: string | null;
+  launchOptions: LaunchOptionsView;
+}
+
+export type LaunchState = 'active' | 'refused' | 'waiting' | 'unreadable' | 'steamCloud' | 'sandboxed' | 'off' | 'none';
+
+export interface LaunchOptionsView {
+  enabled: boolean;
+  offer: boolean;
+  removing: boolean;
+  removalFailed: boolean;
+  unreadable: boolean;
+  sandboxed: boolean;
+  waiting: number;
+  active: number;
+  launcherMissing: boolean;
 }
 
 export const api = {
@@ -285,6 +326,8 @@ export const api = {
   cancelPairing: () => invoke<void>('cancel_pairing'),
   firstRun: () => invoke<FirstRunView>('first_run'),
   finishFirstRun: () => invoke<void>('finish_first_run'),
+  answerFirstLink: (keepHere: boolean) => invoke<BatchSummary>('answer_first_link', { keepHere }),
+  choosePart: (key: string, keepHere: boolean) => invoke<ActionDone>('choose_part', { key, keepHere }),
   backupAll: () => invoke<BatchSummary>('backup_all'),
   restoreAll: (keys: string[] | null) => invoke<BatchSummary>('restore_all', { keys }),
   listGames: () => invoke<DashboardView>('list_games'),
@@ -303,14 +346,25 @@ export const api = {
   keepVersion: (key: string, version: string) => invoke<ActionDone>('keep_version', { key, version }),
   takeAside: (key: string) => invoke<ActionDone>('take_aside', { key }),
   forgetAside: (key: string) => invoke<ActionDone>('forget_aside', { key }),
+  confirmPlace: (key: string, pattern: string) => invoke<ActionDone>('confirm_place', { key, pattern }),
+  hideMissing: (key: string) => invoke<ActionDone>('hide_missing', { key }),
   updateVersion: (key: string, version: string, pinned: boolean | null, label: string | null) =>
     invoke<VersionView>('update_version', { key, version, pinned, label }),
   openSaveFolder: (key: string) => invoke<void>('open_save_folder', { key }),
+  openForeignFolder: (key: string) => invoke<void>('open_foreign_folder', { key }),
+  exportDiagnostic: (key: string | null = null) => invoke<DiagnosticSaved>('export_diagnostic', { key }),
+  gameDiagnostic: (key: string) => invoke<string>('game_diagnostic', { key }),
+  openDiagnosticFolder: () => invoke<void>('open_diagnostic_folder'),
   openDataFolder: () => invoke<void>('open_data_folder'),
   getSettings: () => invoke<SettingsView>('get_settings'),
   setAutostart: (enabled: boolean) => invoke<void>('set_autostart', { enabled }),
   setNotifications: (mode: NotifyMode) => invoke<void>('set_notifications', { mode }),
   setAutoRetrieve: (enabled: boolean) => invoke<void>('set_auto_retrieve', { enabled }),
+  setPrefill: (enabled: boolean) => invoke<void>('set_prefill', { enabled }),
+  setAutoOptions: (enabled: boolean) => invoke<void>('set_auto_options', { enabled }),
+  removeLaunchOptions: () => invoke<number>('remove_launch_options'),
+  reinstateLaunchOption: (key: string) => invoke<void>('reinstate_launch_option', { key }),
+  activateLaunchOptions: () => invoke<void>('activate_launch_options'),
   setTheme: (theme: Theme) => invoke<void>('set_theme', { theme }),
   setSteamDir: (path: string | null) => invoke<void>('set_steam_dir', { path }),
   unlink: () => invoke<void>('unlink'),
@@ -318,6 +372,11 @@ export const api = {
 
 export function on<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
   return listen<T>(event, (e) => handler(e.payload));
+}
+
+export interface DiagnosticSaved {
+  folder: string;
+  fileName: string;
 }
 
 export function errorText(error: unknown): string {

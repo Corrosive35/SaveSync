@@ -92,6 +92,10 @@ pub fn outcome(name: &str, outcome: &BackupOutcome) -> String {
         BackupOutcome::Skipped(SkipReason::Examining) => {
             format!("{name} : installé récemment, ses fichiers sont d'abord comparés à ceux du serveur.")
         }
+        BackupOutcome::Skipped(SkipReason::IncompleteScan) => format!(
+            "{name} : la recherche des sauvegardes n'a pas pu tout lire. Rien n'est envoyé, pour ne pas créer une \
+             version incomplète."
+        ),
     }
 }
 
@@ -145,7 +149,7 @@ pub fn overview_headline(server: &str, overview: &NewDeviceOverview) -> String {
         parts.push(format!("{} pas encore installé{}", not_installed, s(not_installed)));
     }
     if first_launch > 0 {
-        parts.push(format!("{first_launch} à lancer une première fois"));
+        parts.push(format!("{first_launch} en attente du premier lancement"));
     }
     if cloud > 0 {
         parts.push(format!("{cloud} suivi{} par Steam Cloud (exclu{})", s(cloud), s(cloud)));

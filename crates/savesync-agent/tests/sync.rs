@@ -289,8 +289,8 @@ async fn a_retrieval_never_replaces_progress_the_scan_missed() {
         .await
         .unwrap();
     assert!(
-        matches!(&outcome, SyncOutcome::Blocked(b) if b == &[Blocker::LocalChanged]),
-        "{outcome:?}"
+        matches!(&outcome, SyncOutcome::Held(Hold::Missing)),
+        "aucune save vue ici : rien n'est récupéré d'office, {outcome:?}"
     );
     assert_eq!(fs::read(&deck_save).unwrap(), b"progression du Deck");
     assert_eq!(restore::safety_copies(&deck.state).len(), copies, "rien n'a été écrit");
@@ -440,6 +440,7 @@ async fn a_kept_part_is_put_in_place_even_when_steam_cloud_tracks_the_game() {
     deck_tree.cloud(504230);
     let deck_save = celeste_saves(&deck_tree).join("0.celeste");
     write_old(&deck_save, b"fichiers du premier lancement");
+    deck.state.note_played_here(&CELESTE.parse().unwrap()).unwrap();
     let conflict = sent(backup_scanned(&deck, &deck_tree, CELESTE, SnapshotReason::Auto).await);
     assert!(conflict.needs_review);
 
@@ -483,6 +484,7 @@ async fn keeping_the_part_already_here_while_playing_ends_the_conflict() {
     deck_tree.game(504230, "Celeste");
     let deck_save = celeste_saves(&deck_tree).join("0.celeste");
     write_old(&deck_save, b"fichiers du premier lancement");
+    deck.state.note_played_here(&CELESTE.parse().unwrap()).unwrap();
     assert!(sent(backup_scanned(&deck, &deck_tree, CELESTE, SnapshotReason::Auto).await).needs_review);
     // Steam Cloud, ou une copie faite à la main, a déjà mis ici la partie du PC.
     write_old(&deck_save, b"partie du PC");
@@ -527,6 +529,7 @@ async fn keeping_the_other_part_first_sends_unsent_local_play() {
     deck_tree.cloud(504230);
     let deck_save = celeste_saves(&deck_tree).join("0.celeste");
     write_old(&deck_save, b"fichiers du premier lancement");
+    deck.state.note_played_here(&CELESTE.parse().unwrap()).unwrap();
     let conflict = sent(backup_scanned(&deck, &deck_tree, CELESTE, SnapshotReason::Auto).await);
     assert!(conflict.needs_review);
     write_old(&deck_save, b"partie continuee sur le Bazzite, jamais envoyee");
@@ -787,6 +790,12 @@ fn windows_hades(dirs: &WindowsDirs) -> DetectedGame {
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        classes: Default::default(),
+        foreign_prefixes: Vec::new(),
+        cloud: Default::default(),
+        pending_prefix: None,
+        shared: Default::default(),
+        incomplete: false,
         aliases: Vec::new(),
     }
 }
@@ -881,8 +890,7 @@ async fn the_launch_option_retrieves_runs_the_game_and_saves_after() {
             state: Arc::clone(&deck.state),
             connect,
             scan: Arc::new(move || scan_tree.scan(&manifest)),
-            budget: launch::DECISION_LIMIT,
-            after_budget: launch::AFTER_LIMIT,
+            limits: launch::Limits::default(),
         }
     };
     let client = deck.engine.client().clone();
@@ -934,5 +942,58 @@ async fn the_launch_option_retrieves_runs_the_game_and_saves_after() {
         },
     )
     .await;
-    assert_eq!(missing, 127);
+    assert_eq!(missing, launch::NOT_LAUNCHED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_uninstalled_and_reinstalled_while_the_app_was_closed_is_retrieved() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let pc = link(&server, "PC Salon").await;
+    let pc_tree = SteamTree::new(&pc.dir.path().join("home"));
+    pc_tree.game(504230, "Celeste");
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 1");
+    sent(backup_scanned(&pc, &pc_tree, CELESTE, SnapshotReason::Manual).await);
+    let deck = link(&server, "Steam Deck").await;
+    let deck_tree = SteamTree::new(&deck.dir.path().join("home"));
+    deck_tree.game(504230, "Celeste");
+    let mut checker = Checker::new();
+    assert!(matches!(
+        only(&check(&deck, &deck_tree, &mut checker).await),
+        Ok(SyncOutcome::Retrieved(_))
+    ));
+    let deck_save = celeste_saves(&deck_tree).join("0.celeste");
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 2");
+    sent(backup_scanned(&pc, &pc_tree, CELESTE, SnapshotReason::Auto).await);
+
+    let before_launch = SyncMode::BeforeLaunch { reinstalled: false };
+    let syncer = Syncer::new(&deck.engine, deck_tree.host(), idle());
+    fs::remove_file(&deck_save).unwrap();
+    let games = deck_tree.scan(&manifest());
+    let gone = syncer
+        .sync_game(
+            find(&games, CELESTE),
+            Some(&summary(&deck, CELESTE).await),
+            before_launch,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(gone, SyncOutcome::Held(Hold::Missing)), "{gone:?}");
+
+    // Désinstallé puis réinstallé sans que l'app tourne : Steam a réécrit l'appmanifest.
+    let manifest_path = deck_tree.root.join("steamapps/appmanifest_504230.acf");
+    let text = fs::read(&manifest_path).unwrap();
+    fs::write(&manifest_path, text).unwrap();
+    let games = deck_tree.scan(&manifest());
+    let back = syncer
+        .sync_game(
+            find(&games, CELESTE),
+            Some(&summary(&deck, CELESTE).await),
+            before_launch,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(back, SyncOutcome::Retrieved(_)), "{back:?}");
+    assert_eq!(fs::read(&deck_save).unwrap(), b"chapitre 2");
+    stop(server).await;
 }

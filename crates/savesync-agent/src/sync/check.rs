@@ -3,11 +3,12 @@ use std::future::Future;
 use std::time::Instant;
 
 use savesync_core::api::GameSummary;
-use savesync_core::{GameKey, SnapshotId};
+use savesync_core::{GameKey, SnapshotId, UnixMillis};
 
 use super::{Decision, SyncMode, SyncOutcome, Syncer, note_installed};
 use crate::client::{ClientError, GamesFetch};
 use crate::detect::DetectedGame;
+use crate::detect::shared::keys_of;
 use crate::restore::{RestoreError, local_game};
 use crate::retry::RetryBook;
 
@@ -17,8 +18,6 @@ pub struct CheckReport {
     pub error: Option<ClientError>,
     pub scanned: bool,
     pub outcomes: Vec<(GameKey, String, Result<SyncOutcome, RestoreError>)>,
-    /// Examen tout juste échoué : les deux parties seront gardées, sans attendre le prochain rattrapage.
-    pub released: Vec<DetectedGame>,
 }
 
 impl CheckReport {
@@ -39,6 +38,9 @@ pub struct Checker {
     failures: RetryBook<GameKey>,
     requested: BTreeSet<GameKey>,
     appeared: BTreeSet<GameKey>,
+    scanned: Option<(UnixMillis, u64, Vec<DetectedGame>)>,
+    /// Emplacements partagés changés depuis le dernier examen du jeu.
+    relocated: BTreeSet<GameKey>,
 }
 
 impl Checker {
@@ -60,6 +62,12 @@ impl Checker {
         self.appeared.extend(keys);
     }
 
+    /// Scan tout juste fait hors de la boucle : la vérification suivante s'en sert, sans relire le disque pendant que
+    /// le joueur lance peut-être le jeu qu'il vient d'ajouter.
+    pub fn reuse_scan(&mut self, at: UnixMillis, fingerprint: u64, games: Vec<DetectedGame>) {
+        self.scanned = Some((at, fingerprint, games));
+    }
+
     pub async fn check<S, F>(
         &mut self,
         syncer: &Syncer<'_>,
@@ -73,6 +81,7 @@ impl Checker {
         F: Future<Output = Option<Vec<DetectedGame>>>,
     {
         let mut report = CheckReport::default();
+        let scanned = self.scanned.take();
         let etag = self.list.as_ref().and(self.etag.as_deref());
         match syncer.engine.client().games_if_changed(etag).await {
             Ok(GamesFetch::Unchanged) => {}
@@ -85,6 +94,9 @@ impl Checker {
                     .max()
                 {
                     let _ = syncer.state().note_server_time(latest);
+                }
+                if let Ok(relocated) = syncer.state().receive_locations(&list.games) {
+                    self.relocated.extend(relocated);
                 }
                 self.etag = etag;
                 self.list = Some(list.games.clone());
@@ -116,10 +128,18 @@ impl Checker {
             }
         }
         let requested = std::mem::take(&mut self.requested);
+        for (key, shared) in state.shared_locations().unwrap_or_default() {
+            if (shared.recheck || installs_changed && !shared.unfollowed.joining.is_empty())
+                && let Some(summary) = list.iter().find(|s| keys_of(s).any(|k| *k == key))
+            {
+                self.relocated.insert(summary.key.clone());
+            }
+        }
         let mut candidates: Vec<&GameSummary> = Vec::new();
         for summary in &list {
             let current = (summary.head.as_ref().map(|h| h.id), summary.needs_review);
-            let changed = self.seen.get(&summary.key) != Some(&current);
+            let relocated = self.relocated.contains(&summary.key);
+            let changed = relocated || self.seen.get(&summary.key) != Some(&current);
             if changed {
                 self.failures.reset(&summary.key);
             }
@@ -132,7 +152,7 @@ impl Checker {
                 continue;
             };
             let base = state.head(&summary.key).ok().flatten();
-            if self.reinstalled.contains(&summary.key) || base.is_none_or(|b| b.snapshot_id != head.id) {
+            if relocated || self.reinstalled.contains(&summary.key) || base.is_none_or(|b| b.snapshot_id != head.id) {
                 candidates.push(summary);
             }
         }
@@ -140,8 +160,15 @@ impl Checker {
             self.remember(&list, fingerprint);
             return report;
         }
-        let Some(games) = scan().await else {
-            return report;
+        let reusable = scanned.filter(|(_, print, _)| fingerprint == Some(*print) && self.relocated.is_empty());
+        let games = match reusable {
+            Some((_, _, games)) => games,
+            None => {
+                let Some(games) = scan().await else {
+                    return report;
+                };
+                games
+            }
         };
         report.scanned = true;
         if let Ok(appeared) = note_installed(state, &games) {
@@ -155,6 +182,11 @@ impl Checker {
                 }
             }
         }
+        for summary in &list {
+            if let Some(game) = local_game(&games, summary) {
+                syncer.engine.publish_locations(game).await;
+            }
+        }
         let mut retry: BTreeSet<GameKey> = self
             .retry
             .iter()
@@ -163,12 +195,16 @@ impl Checker {
             .collect();
         for summary in candidates {
             let Some(game) = local_game(&games, summary) else {
+                self.relocated.remove(&summary.key);
                 continue;
             };
             if game.key_collision || game.files.is_empty() && !game.installed {
                 continue;
             }
             syncer.engine.remember_aliases(game);
+            syncer.engine.remember_classes(game);
+            // Levé avant : une nouvelle version connue peut le demander à nouveau.
+            let _ = state.update_shared(&game.key, |shared| shared.recheck = false);
             let mode = SyncMode::Background {
                 running: busy(game),
                 reinstalled: self.reinstalled.contains(&summary.key),
@@ -181,9 +217,6 @@ impl Checker {
                     ) && evaluation.hold.is_none()
                     {
                         on_retrieve(game);
-                    }
-                    if evaluation.not_new.is_some() {
-                        report.released.push(game.clone());
                     }
                     syncer.act(game, Some(summary), evaluation, mode).await
                 }
@@ -198,9 +231,13 @@ impl Checker {
             };
             if again {
                 retry.insert(summary.key.clone());
+                if self.relocated.contains(&summary.key) {
+                    let _ = state.update_shared(&game.key, |shared| shared.recheck = true);
+                }
             } else {
                 self.reinstalled.remove(&summary.key);
                 self.failures.reset(&summary.key);
+                self.relocated.remove(&summary.key);
             }
             report.outcomes.push((summary.key.clone(), game.name.clone(), result));
         }

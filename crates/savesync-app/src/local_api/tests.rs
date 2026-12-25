@@ -82,6 +82,12 @@ impl Deck {
         );
         write_old(&steam.join("config/loginusers.vdf"), users.as_bytes());
         fs::create_dir_all(steam.join("userdata/12345")).unwrap();
+        write_old(
+            &steam.join("appcache/appinfo.vdf"),
+            &[
+                0x29, 0x44, 0x56, 0x07, 1, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
         let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"504230\"\n\t\"name\"\t\t\"Celeste\"\n\t\"installdir\"\t\t\
                    \"Celeste\"\n\t\"StateFlags\"\t\t\"4\"\n}\n";
         write_old(&steam.join("steamapps/appmanifest_504230.acf"), acf.as_bytes());
@@ -417,7 +423,8 @@ async fn the_game_mode_sees_the_card_and_its_actions() {
     assert_eq!(game.status, 200, "{:?}", game.body);
     assert_eq!(game.body["retrieved"]["deviceName"], "PC Salon");
     let card = &game.body["aside"];
-    assert_eq!(card["kind"], "leftovers");
+    assert_eq!(card["fromDevice"], "PC Salon");
+    assert_eq!(game.body["choice"], false);
     assert_eq!(card["copyPresent"], true);
     assert_eq!(card["versionPresent"], true);
     assert_eq!(card["gameRunning"], false);

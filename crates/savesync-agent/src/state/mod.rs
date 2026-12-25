@@ -9,16 +9,20 @@ use rusqlite::{Connection, OptionalExtension, params};
 use savesync_core::ids::{DeviceId, ServerId};
 use savesync_core::pairing::CertFingerprint;
 use savesync_core::snapshot::Entry;
-use savesync_core::{GameKey, Sha256, SnapshotId, SnapshotReason, UnixMillis, UploadId};
+use savesync_core::{GameKey, LogicalPath, Sha256, SnapshotId, SnapshotReason, UnixMillis, UploadId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::detect::Host;
 
 mod aside;
+mod known;
+mod launch;
 mod secret;
+mod shared;
 
-pub use aside::{AsideKind, Examination, SEEN_GAP, SeenFiles, Session, SetAside};
+pub use aside::{AsideKind, FIRST_LINK_WAIT, FirstLinkChoice, SetAside};
+pub use launch::{LaunchOptionRow, LaunchSession, OptionState, PendingPull, SessionKind};
 pub use secret::{TokenLocation, TokenStore};
 
 pub const DB_FILE: &str = "state.sqlite";
@@ -91,12 +95,41 @@ CREATE TABLE IF NOT EXISTS asides (
     game TEXT PRIMARY KEY,
     data TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS known_locations (
+    game TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS shared_locations (
+    game TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS presence (
+    game TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS launch_options (
+    account INTEGER NOT NULL,
+    appid INTEGER NOT NULL,
+    original TEXT NOT NULL,
+    ours TEXT NOT NULL,
+    state TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (account, appid)
+) STRICT;
+CREATE TABLE IF NOT EXISTS pending_pulls (
+    game TEXT PRIMARY KEY,
+    snapshot_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    since_ms INTEGER NOT NULL,
+    attempts INTEGER NOT NULL
+) STRICT;
 ";
 
 const LINK_KEY: &str = "server_link";
 const AUTO_RETRIEVE_KEY: &str = "sync.auto_retrieve";
+const PREFILL_KEY: &str = "sync.prefill";
 const INSTALLED_KEY: &str = "sync.installed";
-const INSTALLED_AT_KEY: &str = "sync.installed_at";
 const SERVER_TIME_KEY: &str = "sync.server_time";
 
 #[derive(Debug, Error)]
@@ -169,6 +202,9 @@ pub struct BlobSource {
     pub sha256: Sha256,
     pub size: u64,
     pub path: PathBuf,
+    /// Absent des versions mises en file par une app plus ancienne.
+    #[serde(default)]
+    pub logical: Option<LogicalPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +222,20 @@ impl PreparedVersion {
     pub fn staged_path(&self, hash: &Sha256) -> PathBuf {
         self.staging.join(hash.to_hex())
     }
+
+    pub fn has_source(&self, hash: &Sha256) -> bool {
+        self.sources.iter().any(|s| s.sha256 == *hash) || self.staged_path(hash).is_file()
+    }
+
+    /// Fichier trouvé sur cet appareil, et non repris d'une version précédente qui aurait le même contenu ailleurs.
+    pub fn owns(&self, entry: &Entry) -> bool {
+        if self.sources.is_empty() || self.sources.iter().any(|s| s.logical.is_none()) {
+            return self.has_source(&entry.sha256);
+        }
+        self.sources
+            .iter()
+            .any(|s| s.sha256 == entry.sha256 && s.logical.as_ref() == Some(&entry.path))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +252,13 @@ pub struct LocalState {
     conn: Mutex<Connection>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshFile {
+    pub entry: Entry,
+    /// Où il a été posé sur cet appareil.
+    pub path: PathBuf,
+}
+
 impl LocalState {
     pub fn open(dir: &Path) -> Result<Self, StateError> {
         fs::create_dir_all(dir).map_err(StateError::io(format!("création de {}", dir.display())))?;
@@ -215,6 +272,8 @@ impl LocalState {
         }
         conn.execute_batch(SCHEMA)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        aside::migrate_examinations(&conn)?;
+        conn.execute("DELETE FROM settings WHERE key = 'sync.installed_at'", [])?;
         let expired = UnixMillis::now().0 - HASH_CACHE_TTL.as_millis() as i64;
         conn.execute("DELETE FROM hash_cache WHERE used_at_ms < ?1", [expired])?;
         let stale = UnixMillis::now().0 - PENDING_UPLOAD_TTL.as_millis() as i64;
@@ -260,7 +319,12 @@ impl LocalState {
             tx.execute("DELETE FROM heads", [])?;
             tx.execute("DELETE FROM retrievals", [])?;
             tx.execute("DELETE FROM uploads", [])?;
+            tx.execute("DELETE FROM known_locations", [])?;
+            tx.execute("DELETE FROM shared_locations", [])?;
+            tx.execute("DELETE FROM presence", [])?;
+            tx.execute("DELETE FROM pending_pulls", [])?;
             aside::keep_copies(&tx)?;
+            aside::forget_first_link(&tx)?;
         }
         tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -283,7 +347,12 @@ impl LocalState {
         tx.execute("DELETE FROM heads", [])?;
         tx.execute("DELETE FROM retrievals", [])?;
         tx.execute("DELETE FROM uploads", [])?;
+        tx.execute("DELETE FROM known_locations", [])?;
+        tx.execute("DELETE FROM shared_locations", [])?;
+        tx.execute("DELETE FROM presence", [])?;
+        tx.execute("DELETE FROM pending_pulls", [])?;
         aside::keep_copies(&tx)?;
+        aside::forget_first_link(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -387,12 +456,47 @@ impl LocalState {
         Ok(())
     }
 
+    pub fn remove_setting(&self, key: &str) -> Result<(), StateError> {
+        self.conn().execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn auto_retrieve(&self) -> Result<bool, StateError> {
         Ok(self.setting(AUTO_RETRIEVE_KEY)?.as_deref() != Some("false"))
     }
 
     pub fn set_auto_retrieve(&self, enabled: bool) -> Result<(), StateError> {
         self.set_setting(AUTO_RETRIEVE_KEY, if enabled { "true" } else { "false" })
+    }
+
+    /// Désactivé tant que les essais sur appareil (versions de Proton, carte SD) n'ont pas été faits.
+    pub fn prefill(&self) -> Result<bool, StateError> {
+        Ok(self.setting(PREFILL_KEY)?.as_deref() == Some("true"))
+    }
+
+    pub fn set_prefill(&self, enabled: bool) -> Result<(), StateError> {
+        self.set_setting(PREFILL_KEY, if enabled { "true" } else { "false" })
+    }
+
+    /// Partie mise en place sur une installation neuve : ses fichiers `Save`, jusqu'au premier envoi ou à la
+    /// récupération qui suit.
+    pub fn fresh(&self, game: &GameKey) -> Result<Option<Vec<FreshFile>>, StateError> {
+        match self.setting(&fresh_key(game))? {
+            Some(text) if !text.is_empty() => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| StateError::Corrupt(e.to_string())),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn set_fresh(&self, game: &GameKey, saves: &[FreshFile]) -> Result<(), StateError> {
+        self.set_setting(&fresh_key(game), &to_json(&saves)?)
+    }
+
+    pub fn clear_fresh(&self, game: &GameKey) -> Result<(), StateError> {
+        self.conn()
+            .execute("DELETE FROM settings WHERE key = ?1", [fresh_key(game)])?;
+        Ok(())
     }
 
     /// `None` tant qu'aucun scan n'a été noté : sans point de comparaison, aucun jeu n'est « réapparu ».
@@ -517,6 +621,20 @@ impl LocalState {
                 head.updated_at_ms.0
             ],
         )?;
+        // Nouvelle base : l'attente et l'explication d'un lancement sans la dernière partie n'ont plus d'objet.
+        self.conn().execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2)",
+            [format!("sync.played_here.{game}"), launch::session_key(game)],
+        )?;
+        self.conn()
+            .execute("DELETE FROM pending_pulls WHERE game = ?1", [game.to_string()])?;
+        // Un emplacement tout juste suivi ne se compare qu'à la dernière version : l'examen reste à faire.
+        self.update_shared(game, |shared| shared.recheck |= !shared.unfollowed.joining.is_empty())
+    }
+
+    pub fn forget_head(&self, game: &GameKey) -> Result<(), StateError> {
+        self.conn()
+            .execute("DELETE FROM heads WHERE game = ?1", [game.to_string()])?;
         Ok(())
     }
 
@@ -665,6 +783,10 @@ pub(crate) fn mtime_ns(time: SystemTime) -> i64 {
 
 fn to_json<T: Serialize>(value: &T) -> Result<String, StateError> {
     serde_json::to_string(value).map_err(|e| StateError::Corrupt(e.to_string()))
+}
+
+fn fresh_key(game: &GameKey) -> String {
+    format!("sync.fresh.{game}")
 }
 
 #[cfg(test)]

@@ -10,8 +10,9 @@
     type OverviewGame,
     type ProgressView,
   } from '../lib/api';
-  import { plural } from '../lib/format';
+  import { longDate, plural } from '../lib/format';
   import { pushBack } from '../lib/keys';
+  import { seeLaunchOffer } from '../lib/offer';
   import { t } from '../lib/strings';
   import Icon from './Icon.svelte';
   import Thumb from './Thumb.svelte';
@@ -25,12 +26,15 @@
     | { kind: 'ready'; view: FirstRunView }
     | { kind: 'choose'; view: RestoreView }
     | { kind: 'working'; mode: 'backup' | 'restore' }
-    | { kind: 'done'; mode: 'backup' | 'restore'; summary: BatchSummary };
+    | { kind: 'done'; mode: 'backup' | 'restore'; summary: BatchSummary }
+    | { kind: 'answered'; keepHere: boolean; summary: BatchSummary };
 
   let phase = $state<Phase>({ kind: 'loading' });
   let progress = $state<ProgressView | null>(null);
   let picked = $state<Record<string, boolean>>({});
   let finishing = $state(false);
+  let showGames = $state(false);
+  let launchOffer = $state<'none' | 'open' | 'accepted'>('none');
 
   const pickedKeys = $derived(Object.keys(picked).filter((key) => picked[key]));
 
@@ -54,7 +58,24 @@
     phase = { kind: 'working', mode };
     try {
       const summary = mode === 'backup' ? await api.backupAll() : await api.restoreAll(keys);
+      const offer = (await api.getSettings().catch(() => null))?.launchOptions.offer;
       phase = { kind: 'done', mode, summary };
+      if (offer) {
+        launchOffer = 'open';
+        seeLaunchOffer();
+      }
+    } catch (error) {
+      phase = { kind: 'error', message: errorText(error) };
+    }
+    focusFirst();
+  }
+
+  async function answer(keepHere: boolean) {
+    progress = null;
+    phase = { kind: 'working', mode: keepHere ? 'backup' : 'restore' };
+    try {
+      const summary = await api.answerFirstLink(keepHere);
+      phase = { kind: 'answered', keepHere, summary };
     } catch (error) {
       phase = { kind: 'error', message: errorText(error) };
     }
@@ -65,6 +86,16 @@
     picked = Object.fromEntries(view.games.filter((g) => g.restorable).map((g) => [g.key, true]));
     phase = { kind: 'choose', view };
     focusFirst();
+  }
+
+  async function tryLaunchOption() {
+    try {
+      await api.setAutoOptions(true);
+      launchOffer = 'accepted';
+      focusFirst();
+    } catch (error) {
+      phase = { kind: 'error', message: errorText(error) };
+    }
   }
 
   async function finish() {
@@ -107,6 +138,12 @@
     if (others > 0) parts.push(`${others} autre${others > 1 ? 's' : ''}`);
     return parts.join(', ');
   }
+
+  // B ou Échap valent la réponse par défaut : la question n'est jamais reposée.
+  $effect(() => {
+    if (phase.kind !== 'ready' || phase.view.kind !== 'question') return;
+    return pushBack(() => answer(false));
+  });
 
   $effect(() => {
     if (phase.kind !== 'choose') return;
@@ -154,6 +191,70 @@
       <button class="primary wide" data-autofocus disabled={finishing} onclick={finish}>{t.continue}</button>
       <button class="ghost" onclick={onSettings}>{t.openSettings}</button>
     {/if}
+  {:else if phase.kind === 'ready' && phase.view.kind === 'question'}
+    {@const view = phase.view}
+    {@const count = view.games.length}
+    <div class="hero">
+      <img src="/icon.svg" alt="" width="56" height="56" />
+      <h1>{t.firstLinkTitle(count, view.games[0]?.name ?? '')}</h1>
+      <p class="muted">{t.firstLinkText(count)}</p>
+    </div>
+    <button class="primary wide" data-autofocus aria-describedby="keep-server-help" onclick={() => answer(false)}>
+      {t.keepServer(count)}
+    </button>
+    <p id="keep-server-help" class="muted small center-text">{t.keepServerHelp}</p>
+    <button class="wide" aria-describedby="keep-here-help" onclick={() => answer(true)}>{t.keepHere(count)}</button>
+    <p id="keep-here-help" class="muted small center-text">{t.keepHereHelp}</p>
+    {#if count > 1 || showGames}
+      <button class="ghost" aria-expanded={showGames} onclick={() => (showGames = !showGames)}>
+        {t.seeGames(count)}
+      </button>
+    {/if}
+    {#if showGames || count === 1}
+      <ul class="card games">
+        {#each view.games as game (game.key)}
+          <li class="pick">
+            <Thumb name={game.name} key={game.key} size={48} />
+            <span class="grow">
+              <span class="name">{game.name}</span>
+              <span class="muted small">
+                {t.firstLinkLine(
+                  game.hereMs === null ? null : longDate(game.hereMs),
+                  longDate(game.serverMs),
+                  game.serverDevice,
+                )}
+              </span>
+            </span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {:else if phase.kind === 'answered'}
+    {@const summary = phase.summary}
+    {@const clean = summary.failed.length === 0 && summary.queued === 0 && summary.waiting.length === 0}
+    <div class="hero">
+      <span class="hero-icon" class:ok={clean} class:warn={!clean}>
+        <Icon name={clean ? 'check' : 'alert'} size={30} />
+      </span>
+      {#if phase.keepHere}
+        <h1>{t.firstLinkHereDone(summary.done)}</h1>
+      {:else if summary.done > 0}
+        <h1>{t.firstLinkServerDone(summary.done)}</h1>
+      {:else}
+        <h1>{t.firstLinkNoted}</h1>
+      {/if}
+    </div>
+    {#if summary.waiting.length > 0}
+      <p class="muted">{t.firstLinkWaiting(summary.waiting.join(', '), summary.waiting.length)}</p>
+    {/if}
+    {#if summary.failed.length > 0}
+      <ul class="card failures">
+        {#each summary.failed as failure (failure.name)}
+          <li><strong>{failure.name}</strong> <span class="muted">{failure.message}</span></li>
+        {/each}
+      </ul>
+    {/if}
+    <button class="primary wide" data-autofocus onclick={load}>{t.continue}</button>
   {:else if phase.kind === 'ready' && phase.view.kind === 'restore'}
     {@const view = phase.view}
     <div class="hero">
@@ -238,6 +339,14 @@
           <li><strong>{failure.name}</strong> <span class="muted">{failure.message}</span></li>
         {/each}
       </ul>
+    {/if}
+    {#if launchOffer !== 'none'}
+      <section class="card stack">
+        <p class="small">{launchOffer === 'accepted' ? t.launchTried : t.launchOffer}</p>
+        {#if launchOffer === 'open'}
+          <div class="actions"><button onclick={tryLaunchOption}>{t.launchTry}</button></div>
+        {/if}
+      </section>
     {/if}
     <button class="primary wide" data-autofocus disabled={finishing} onclick={finish}>{t.finish}</button>
   {/if}

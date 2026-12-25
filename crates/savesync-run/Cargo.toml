@@ -1,0 +1,18 @@
+[package]
+name = "savesync-run"
+description = "Démarrage du jeu depuis Steam : lanceur placé dans les options de lancement, et ce qu'il partage avec l'app."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "savesync-run"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

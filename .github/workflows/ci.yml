@@ -68,6 +68,15 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 -I -m unittest discover -s .github/scripts -v
 
+      # Tauri vérifie à la compilation que le lanceur Windows à joindre à l'installeur existe.
+      - name: Lanceur Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release -p savesync-run
+          mkdir -p crates/savesync-app/binaries
+          cp target/release/savesync-run.exe crates/savesync-app/binaries/savesync-run-x86_64-pc-windows-msvc.exe
+
       - name: Format
         run: cargo fmt --all --check
 
@@ -198,6 +207,15 @@ jobs:
           npm ci
           npm run build
 
+      # Tauri vérifie à la compilation que le lanceur Windows à joindre à l'installeur existe.
+      - name: Lanceur Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release -p savesync-run
+          mkdir -p crates/savesync-app/binaries
+          cp target/release/savesync-run.exe crates/savesync-app/binaries/savesync-run-x86_64-pc-windows-msvc.exe
+
       # Pas de FUSE sur les runners ; strip de linuxdeploy trop ancien pour les bibliothèques récentes.
       # Clé jetable : la chaîne des fichiers de mise à jour est vérifiée sans le secret de publication.
       - name: Installeurs
@@ -238,3 +256,8 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.files }}
           if-no-files-found: error
+
+      - name: Désinstallation et réinstallation, jeux toujours lançables
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python -I .github/scripts/windows_uninstall.py target/release/bundle/nsis/*-setup.exe

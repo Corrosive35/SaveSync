@@ -4,7 +4,8 @@
   import { api, errorText, on, type GameDetailView, type VersionView } from '../lib/api';
   import { asideParagraph, forgetBody } from '../lib/aside';
   import { groupByDay, plural, relativeTime, size, timeOfDay, versionDate } from '../lib/format';
-  import { t } from '../lib/strings';
+  import { copyDiagnostic, exportDiagnostic } from '../lib/diagnostic';
+  import { missingLine, t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
   import Confirm from './Confirm.svelte';
   import Header from './Header.svelte';
@@ -26,6 +27,8 @@
   let removing = $state(false);
   let asking = $state<'take' | 'forget' | null>(null);
   let taking = $state(false);
+  let choosing = $state(false);
+  let confirming = $state<string | null>(null);
   let now = $state(Date.now());
 
   const groups = $derived(groupByDay(versions, (v) => v.createdAtMs, now));
@@ -108,6 +111,19 @@
     }
   }
 
+  async function choosePart(keepHere: boolean) {
+    choosing = true;
+    try {
+      const done = await api.choosePart(key, keepHere);
+      showToast({ message: done.message });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    } finally {
+      choosing = false;
+    }
+    await load();
+  }
+
   async function forgetAside() {
     asking = null;
     try {
@@ -119,6 +135,42 @@
     await load();
     await tick();
     document.querySelector<HTMLElement>('[data-backup]')?.focus();
+  }
+
+  function putBack() {
+    previewing = versions.find((v) => v.current) ?? versions[0] ?? null;
+  }
+
+  async function reinstateLaunch() {
+    try {
+      await api.reinstateLaunchOption(key);
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+    load();
+  }
+
+  async function confirmPlace(pattern: string) {
+    confirming = pattern;
+    try {
+      const done = await api.confirmPlace(key, pattern);
+      showToast({ message: done.message, action: done.undoKey ? { label: t.undo, run: undo } : undefined });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    } finally {
+      confirming = null;
+    }
+    await load();
+  }
+
+  async function hideMissing() {
+    try {
+      const done = await api.hideMissing(key);
+      showToast({ message: done.message });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+    load();
   }
 
   async function closePreview(restored: boolean) {
@@ -216,10 +268,23 @@
           <p class="notice warn"><strong>{t.stateReview}.</strong> {detail.message}</p>
         {:else if detail.state === 'queued'}
           <p class="notice">Une sauvegarde de ce jeu attend le retour du serveur.</p>
+        {:else if detail.state === 'pending'}
+          <p class="notice"><strong>{t.pendingTitle(detail.pendingFrom)}.</strong> {detail.message ?? ''}</p>
+        {:else if detail.state === 'missing'}
+          <p class="notice warn">
+            <strong>{t.stateMissing}.</strong>
+            {missingLine(detail.lastSeenMs, detail.message)}
+          </p>
+          {#if versions.length > 0}
+            <button class="primary wide" onclick={putBack}>{t.putBackServer}</button>
+          {/if}
+          <button class="wide" onclick={() => exportDiagnostic(key)}>{t.exportDiagnostic}</button>
+          <button class="wide" onclick={hideMissing}>{t.hideMissing}</button>
+          <p class="muted small">{t.hideMissingHelp}</p>
         {/if}
         {#if detail.untracked}
           <p class="notice">{detail.untracked}.</p>
-        {:else}
+        {:else if detail.state !== 'missing'}
           <button
             class="wide"
             class:primary={detail.state !== 'review'}
@@ -258,6 +323,44 @@
         </section>
       {/if}
 
+      {#if detail.choice}
+        <section class="card aside stack">
+          <p id="choice-text">{t.choiceText(detail.name)}</p>
+          <div class="actions">
+            <button aria-describedby="choice-text" disabled={choosing} onclick={() => choosePart(false)}>
+              {#if choosing}<span class="spinner"></span>{/if}
+              {t.choiceServer}
+            </button>
+            <button class="ghost" aria-describedby="choice-text" disabled={choosing} onclick={() => choosePart(true)}>
+              {t.choiceHere}
+            </button>
+          </div>
+        </section>
+      {/if}
+
+      {#if detail.toConfirm.length > 0}
+        <section class="card aside stack">
+          <h2 id="places-title">{t.placesTitle}</h2>
+          <p class="muted small">{t.placesHelp}</p>
+          {#each detail.toConfirm as place, index (place.pattern)}
+            <div class="stack">
+              <p id="place-{index}"><code>{place.path}</code></p>
+              <p class="muted small">{t.placeFrom(place.deviceName, place.foundHere)}</p>
+              <div class="actions">
+                <button
+                  aria-describedby="place-{index}"
+                  disabled={confirming !== null}
+                  onclick={() => confirmPlace(place.pattern)}
+                >
+                  {#if confirming === place.pattern}<span class="spinner"></span>{/if}
+                  {t.confirmPlace}
+                </button>
+              </div>
+            </div>
+          {/each}
+        </section>
+      {/if}
+
       {#if detail.manualWaiting}
         {@const waiting = detail.manualWaiting}
         <div class="notice warn stack">
@@ -292,7 +395,7 @@
       {#if detail.steamCloud}
         <p class="muted small note">{t.steamCloudNote}</p>
       {/if}
-      {#if detail.needsConfirmation}
+      {#if detail.needsConfirmation && detail.toConfirm.length === 0}
         <p class="muted small note">{t.confirmNote}</p>
       {/if}
 
@@ -363,6 +466,15 @@
               {t.openFolder}
             </button>
           {/if}
+          {#if detail.foreignLocation}
+            <p class="muted small">{t.foundAt} : <span class="mono">{detail.foreignLocation}</span></p>
+            <button
+              onclick={() => api.openForeignFolder(key).catch((e) => showToast({ message: errorText(e), error: true }))}
+            >
+              <Icon name="folder" />
+              {t.openThisFolder}
+            </button>
+          {/if}
           <div class="stack tight">
             <h3>{t.locations}</h3>
             {#if detail.locations.length === 0}
@@ -382,6 +494,28 @@
           </div>
           {#if detail.steamCloudLocations}
             <p class="muted small">{t.steamCloudLocations}</p>
+          {/if}
+          <div class="actions">
+            <button onclick={() => exportDiagnostic(key)}>{t.exportDiagnostic}</button>
+            <button onclick={() => copyDiagnostic(key)}>{t.copyDiagnostic}</button>
+          </div>
+          {#if detail.launch === 'active'}
+            <p class="muted small">{t.launchActive}</p>
+          {:else if detail.launch === 'refused'}
+            <div class="row">
+              <p class="grow small">{t.launchRefused}</p>
+              <button onclick={reinstateLaunch}>{t.launchReinstate}</button>
+            </div>
+          {:else if detail.launch === 'waiting'}
+            <p class="muted small">{t.launchWaiting}</p>
+          {:else if detail.launch === 'unreadable'}
+            <p class="muted small">{t.launchUnreadable}</p>
+          {:else if detail.launch === 'steamCloud'}
+            <p class="muted small">{t.launchSteamCloud}</p>
+          {:else if detail.launch === 'sandboxed'}
+            <p class="muted small">{t.launchSandboxed}</p>
+          {:else if detail.launch === 'off'}
+            <p class="muted small">{t.launchOff}</p>
           {/if}
           <p class="muted small">{t.launcher} : {detail.launcher}</p>
           <p class="muted small">{t.gameId} : <span class="mono">{detail.key}</span></p>
@@ -403,7 +537,7 @@
 
 {#if asking === 'take' && detail?.aside}
   <Confirm
-    title={t.takeTitle(detail.aside.kind)}
+    title={t.takeTitle}
     body={detail.state === 'review' ? `${t.takeBody} ${t.takeEndsReview}` : t.takeBody}
     confirmLabel={t.takeAside}
     onConfirm={takeAside}
@@ -411,7 +545,7 @@
   />
 {:else if asking === 'forget' && detail?.aside}
   <Confirm
-    title={t.forgetTitle(detail.aside.kind)}
+    title={t.forgetTitle}
     body={forgetBody(detail.aside)}
     confirmLabel={t.forgetAside}
     danger={detail.aside.versionPresent !== true}

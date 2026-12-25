@@ -46,6 +46,8 @@ pub struct ManifestGame {
     pub has_registry: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registry: Vec<FileRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_exes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +175,16 @@ impl Manifest {
             let files = rules(entry.files);
             let registry = rules(entry.registry);
             let has_registry = !registry.is_empty();
+            let mut launch_exes: Vec<String> = entry
+                .launch
+                .iter()
+                .flat_map(|launch| launch.iter())
+                .filter_map(|(path, _)| scalar_text(path))
+                .filter_map(|path| path.rsplit(['/', '\\']).next().map(str::to_lowercase))
+                .filter(|name| !name.is_empty())
+                .collect();
+            launch_exes.sort();
+            launch_exes.dedup();
             if files.is_empty() && !has_registry {
                 continue;
             }
@@ -206,6 +218,7 @@ impl Manifest {
                 steam_cloud: entry.cloud.and_then(|c| c.steam).unwrap_or(false),
                 has_registry,
                 registry,
+                launch_exes,
             });
         }
         let positions: HashMap<String, usize> = games.iter().enumerate().map(|(i, g)| (g.title.clone(), i)).collect();
@@ -376,6 +389,7 @@ struct RawGame {
     files: Option<indexmap_like::OrderedMap<Option<RawFile>>>,
     #[serde(rename = "installDir")]
     install_dir: Option<yaml_serde::Mapping>,
+    launch: Option<yaml_serde::Mapping>,
     registry: Option<indexmap_like::OrderedMap<Option<RawFile>>>,
     steam: Option<RawStore>,
     gog: Option<RawStore>,

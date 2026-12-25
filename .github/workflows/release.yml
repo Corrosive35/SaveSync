@@ -75,6 +75,15 @@ jobs:
           npm ci
           npm run build
 
+      # Tauri vérifie à la compilation que le lanceur Windows à joindre à l'installeur existe.
+      - name: Lanceur Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release -p savesync-run
+          mkdir -p crates/savesync-app/binaries
+          cp target/release/savesync-run.exe crates/savesync-app/binaries/savesync-run-x86_64-pc-windows-msvc.exe
+
       # Sans le secret, les Releases continuent de sortir, sans fichiers de mise à jour.
       - name: Installeurs
         working-directory: SaveSync/crates/savesync-app

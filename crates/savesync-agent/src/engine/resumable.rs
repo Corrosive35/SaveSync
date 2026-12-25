@@ -11,7 +11,7 @@ use crate::state::PendingUpload;
 
 const MIB: u64 = 1024 * 1024;
 /// Un serveur mis à jour pendant que l'app tourne est vu au plus tard après ce délai.
-const FEATURE_RECHECK: Duration = Duration::from_secs(3600);
+pub(super) const FEATURE_RECHECK: Duration = Duration::from_secs(3600);
 /// Une session perdue (serveur redémarré) est recréée, mais pas indéfiniment.
 const MAX_NEW_SESSIONS: u32 = 2;
 

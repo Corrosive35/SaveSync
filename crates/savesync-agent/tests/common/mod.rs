@@ -52,7 +52,17 @@ pub struct Linked {
     pub engine: Engine,
 }
 
+/// Appareil relié depuis longtemps : la question de la première liaison a eu sa réponse par défaut.
 pub async fn link(server: &RunningServer, name: &str) -> Linked {
+    let linked = link_new(server, name).await;
+    linked
+        .state
+        .set_first_link_choice(savesync_agent::state::FirstLinkChoice::Server)
+        .unwrap();
+    linked
+}
+
+pub async fn link_new(server: &RunningServer, name: &str) -> Linked {
     let found = probe(&address(server)).await.expect("prise de contact");
     assert_eq!(found.fingerprint, server.info.tls_fingerprint);
     assert_eq!(found.info.server_id, server.info.server_id);
@@ -190,9 +200,20 @@ pub fn hand_game(key: &str, name: &str, files: &[(&str, &Path)]) -> DetectedGame
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        classes: Default::default(),
+        foreign_prefixes: Vec::new(),
+        cloud: Default::default(),
+        pending_prefix: None,
+        shared: Default::default(),
+        incomplete: false,
         aliases: Vec::new(),
     }
 }
+
+/// Steam en a toujours un : sans lui, les règles Steam Cloud sont inconnues et le scan incomplet.
+pub const EMPTY_APPINFO: [u8; 24] = [
+    0x29, 0x44, 0x56, 0x07, 1, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
 
 pub struct SteamTree {
     pub home: PathBuf,
@@ -203,6 +224,7 @@ impl SteamTree {
     pub fn new(home: &Path) -> Self {
         let root = home.join(".local/share/Steam");
         fs::create_dir_all(root.join("steamapps")).unwrap();
+        write_old(&root.join("appcache/appinfo.vdf"), &EMPTY_APPINFO);
         let users = format!(
             "\"users\"\n{{\n\t\"{}\"\n\t{{\n\t\t\"AccountName\"\t\t\"ana\"\n\t\t\"PersonaName\"\t\t\"Ana\"\n\t\t\
              \"MostRecent\"\t\t\"1\"\n\t}}\n}}\n",
@@ -259,6 +281,30 @@ impl SteamTree {
         );
     }
 
+    /// `config.vdf` : outil de compatibilité choisi par appid (`0` : Steam Play pour tous les jeux).
+    pub fn compat_tools(&self, mapping: &[(u32, &str)]) {
+        let entries: String = mapping
+            .iter()
+            .map(|(appid, tool)| {
+                format!("\"{appid}\" {{ \"name\" \"{tool}\" \"config\" \"\" \"priority\" \"250\" }}\n")
+            })
+            .collect();
+        let config = format!(
+            "\"InstallConfigStore\"\n{{\n\"Software\"\n{{\n\"Valve\"\n{{\n\"Steam\"\n{{\n\"CompatToolMapping\"\n{{\n{entries}}}\n}}\n}}\n}}\n}}\n"
+        );
+        write_old(&self.root.join("config/config.vdf"), config.as_bytes());
+    }
+
+    /// `StateFlags` de l'appmanifest (4 : installé ; 1026 : téléchargement en cours).
+    pub fn state_flags(&self, appid: u32, flags: u32) {
+        let path = self.root.join(format!("steamapps/appmanifest_{appid}.acf"));
+        let acf = fs::read_to_string(&path).unwrap();
+        let start = acf.find("\"StateFlags\"").unwrap();
+        let end = start + acf[start..].find('\n').unwrap();
+        let acf = format!("{}\"StateFlags\"\t\t\"{flags}\"{}", &acf[..start], &acf[end..]);
+        fs::write(path, acf).unwrap();
+    }
+
     pub fn host(&self) -> Host {
         Host::Linux(LinuxDirs::under_home(&self.home, "deck"))
     }
@@ -291,4 +337,13 @@ pub async fn versions(linked: &Linked, key: &str) -> Vec<SnapshotSummary> {
 
 pub async fn stop(server: RunningServer) {
     server.shutdown().await.unwrap();
+}
+
+/// Fichiers écrits par le test, pas par un jeu à l'instant : sinon la retenue « vient d'écrire » s'applique.
+pub fn age_saves(game: &savesync_agent::detect::DetectedGame) {
+    for file in &game.files {
+        if let Ok(handle) = fs::File::options().write(true).open(&file.path) {
+            let _ = handle.set_modified(SystemTime::now() - Duration::from_secs(3600));
+        }
+    }
 }

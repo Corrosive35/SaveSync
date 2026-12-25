@@ -1,26 +1,57 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use savesync_core::api::SnapshotSummary;
 use savesync_core::{SnapshotReason, UnixMillis};
 
 use crate::client::ServerClient;
 use crate::detect::{DetectedGame, Host};
 use crate::engine::watch::{NoProbe, ProcessHints, appid_from_environ, system_probe};
 use crate::engine::{BackupOutcome, Engine, SkipReason};
-use crate::restore::{RestoreError, millis, safety};
-use crate::state::{AsideKind, LocalState, Session};
-use crate::sync::{Decision, Hold, NotNew, Step, SyncMode, SyncOutcome, Syncer, note_installed};
+use crate::restore::{Blocker, RestoreError, safety};
+use crate::state::{LaunchSession, LocalState, SessionKind};
+use crate::sync::{Decision, Hold, Step, SyncMode, SyncOutcome, Syncer, note_installed};
 
-/// Tout ce qui passe par le réseau avant le jeu tient dans ce délai, sinon le jeu démarre sans rien écrire.
-pub const DECISION_LIMIT: Duration = Duration::from_secs(15);
 /// Après la partie, Steam attend que SaveSync rende la main : au-delà, abandon sans rien écrire.
 pub const AFTER_LIMIT: Duration = Duration::from_secs(30);
 pub const LOG_FILE: &str = "launch.log";
+pub const PROGRESS_FILE: &str = "launch-progress.json";
+/// Sortie de `run` quand le jeu n'a pas pu être lancé par SaveSync : le lanceur le démarre lui-même.
+pub const NOT_LAUNCHED: i32 = 125;
+
+/// Délais avant le jeu. Le jeu démarre toujours à la fin, et un abandon n'écrit rien.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub connect: Duration,
+    /// Scan du jeu et décision, depuis le lancement.
+    pub prepare: Duration,
+    /// Transfert qui avance, depuis le lancement.
+    pub transfer: Duration,
+    /// Transfert sans un octet reçu.
+    pub stall: Duration,
+    pub after: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(5),
+            prepare: Duration::from_secs(20),
+            transfer: Duration::from_secs(180),
+            stall: Duration::from_secs(20),
+            after: AFTER_LIMIT,
+        }
+    }
+}
+
+/// Au-delà, l'utilisateur voit que la partie est en cours de récupération.
+pub const SHOW_AFTER: Duration = Duration::from_secs(2);
 const LOG_LIMIT: u64 = 256 * 1024;
 
 pub type Connect = Box<dyn FnOnce() -> Result<ServerClient, String> + Send>;
@@ -32,8 +63,7 @@ pub struct Launcher {
     /// Lu dans le temps imparti : le trousseau du système peut attendre un déverrouillage.
     pub connect: Connect,
     pub scan: Scan,
-    pub budget: Duration,
-    pub after_budget: Duration,
+    pub limits: Limits,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,8 +78,12 @@ pub struct Log {
 
 impl Log {
     pub fn new(data_dir: &Path) -> Self {
+        Self::named(data_dir, LOG_FILE)
+    }
+
+    pub fn named(data_dir: &Path, file: &str) -> Self {
         Self {
-            path: data_dir.join(LOG_FILE),
+            path: data_dir.join(file),
         }
     }
 
@@ -70,49 +104,73 @@ impl Log {
 
 /// Ne bloque jamais le jeu : toute erreur est notée et le jeu démarre quand même.
 pub async fn run(launcher: Launcher, request: LaunchRequest) -> i32 {
+    let through_launcher = std::env::var_os(savesync_run::STARTED_VAR).is_some();
+    run_from(launcher, request, through_launcher).await
+}
+
+/// `through_launcher` : appelé par une option que SaveSync a posée, et non par une commande de l'utilisateur.
+pub async fn run_from(launcher: Launcher, request: LaunchRequest, through_launcher: bool) -> i32 {
     let log = Log::new(launcher.state.dir());
     let Some((program, args)) = request.command.split_first() else {
         log.write("aucune commande à lancer");
         return 2;
     };
+    if !crate::launch_options::retrieves(&launcher.state, through_launcher) {
+        log.write("récupération au lancement coupée : le jeu est lancé directement");
+        return launch_plain(&request.command);
+    }
     let Launcher {
         host,
         state,
         connect,
         scan,
-        budget,
-        after_budget,
+        limits,
     } = launcher;
-    let deadline = tokio::time::Instant::now() + budget;
-
-    let prepared = tokio::time::timeout_at(deadline, async {
-        let client = tokio::task::spawn_blocking(connect)
-            .await
-            .map_err(|e| e.to_string())??;
+    let started = tokio::time::Instant::now();
+    let started_at = std::time::SystemTime::now();
+    let connected = tokio::time::timeout(limits.connect, tokio::task::spawn_blocking(connect)).await;
+    let client = match connected {
+        Ok(Ok(Ok(client))) => Ok(client),
+        Ok(Ok(Err(message))) => Err(message),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("serveur injoignable".into()),
+    };
+    let mut scanning = {
         let scan = Arc::clone(&scan);
-        let games = tokio::task::spawn_blocking(move || scan())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>((client, games))
-    })
-    .await;
+        tokio::task::spawn_blocking(move || scan())
+    };
+    let scanned = tokio::time::timeout_at(started + limits.prepare, &mut scanning).await;
     let mut reinstalled = false;
-    let (engine, game) = match prepared {
-        Ok(Ok((client, games))) => {
+    // Sans récupération réussie avant la partie, ce qui sera joué est une progression faite ici.
+    let mut played_here_risk = true;
+    // Scan trop long : il continue pendant la partie, pour noter l'attente et sauvegarder ensuite.
+    let mut late_scan = None;
+    let (engine, game) = match scanned {
+        Err(_) => {
+            log.write("SaveSync n'a pas pu se préparer à temps : lancement sans récupération");
+            late_scan = Some((scanning, client.ok()));
+            (None, None)
+        }
+        Ok(Ok(games)) => {
             let game = identify(&games, request.game.as_deref());
             if game.is_none() {
                 log.write("jeu non reconnu : lancement sans récupération");
             }
             let appeared = note_installed(&state, &games).unwrap_or_default();
             reinstalled = game.as_ref().is_some_and(|g| appeared.contains(&g.key));
-            (Some(Engine::new(Arc::clone(&state), client)), game)
+            match client {
+                Ok(client) => (Some(Engine::new(Arc::clone(&state), client)), game),
+                Err(message) => {
+                    match &game {
+                        Some(game) => offline(&state, game, &log, &message),
+                        None => log.write(&format!("{message} : lancement sans récupération")),
+                    }
+                    (None, game)
+                }
+            }
         }
-        Ok(Err(message)) => {
-            log.write(&format!("{message} : lancement sans récupération"));
-            (None, None)
-        }
-        Err(_) => {
-            log.write("SaveSync n'a pas pu se préparer à temps : lancement sans récupération");
+        Ok(Err(_)) => {
+            log.write("recherche des jeux interrompue : lancement sans récupération");
             (None, None)
         }
     };
@@ -126,45 +184,54 @@ pub async fn run(launcher: Launcher, request: LaunchRequest) -> i32 {
         );
         // Isolée dans sa tâche : même une erreur imprévue (panique) laisse le jeu démarrer.
         let task = tokio::spawn(async move {
-            before(&engine, &host, &game, reinstalled, deadline, &Log::new(&dir)).await;
+            let log = Log::new(&dir);
+            before(&engine, &host, &game, reinstalled, started, limits, &log).await
         });
-        if task.await.is_err() {
-            log.write("récupération interrompue : lancement quand même");
+        match task.await {
+            Ok(played_here) => played_here_risk = played_here,
+            Err(_) => log.write("récupération interrompue : lancement quand même"),
         }
     }
 
     log.write(&format!("lancement de {}", program.to_string_lossy()));
-    let mut command = game_command(program, args);
-    let (started, started_ms) = (Instant::now(), UnixMillis::now());
-    let status = tokio::task::spawn_blocking(move || command.status()).await;
-    if let Some(game) = &game {
-        let ended_ms = UnixMillis::now();
-        let duration = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        let session = Session {
-            start_ms: started_ms.0,
-            end_ms: ended_ms.0,
-            duration_ms: duration.max(ended_ms.0 - started_ms.0),
-            complete: true,
-        };
-        let _ = state.record_session(&game.key, session);
+    let command = game_command(program, args);
+    let status = tokio::task::spawn_blocking(move || savesync_run::play(command)).await;
+    if let Some(game) = game.as_ref().filter(|g| played_here_risk || g.steam_cloud) {
+        let _ = state.note_played_here(&game.key);
     }
     let code = match status {
-        Ok(Ok(status)) => exit_code(status),
+        Ok(Ok(code)) => code,
         Ok(Err(error)) => {
             log.write(&format!("impossible de lancer {} : {error}", program.to_string_lossy()));
-            return 127;
+            return NOT_LAUNCHED;
         }
         Err(error) => {
             log.write(&format!("lancement interrompu : {error}"));
-            return 127;
+            return NOT_LAUNCHED;
         }
     };
     log.write(&format!("partie terminée (code de sortie {code})"));
 
+    let late_start = late_scan.as_ref().map(|_| started_at);
+    let (engine, game) = match late_scan {
+        Some((scanning, client)) => {
+            late(
+                &state,
+                &log,
+                scanning,
+                client,
+                request.game.as_deref(),
+                started_at,
+                limits,
+            )
+            .await
+        }
+        None => (engine, game),
+    };
     if let (Some(engine), Some(game)) = (engine, game) {
         let dir = state.dir().to_path_buf();
         let task = tokio::spawn(async move {
-            after(&engine, &host, &scan, &game, after_budget, &Log::new(&dir)).await;
+            after(&engine, &host, &scan, &game, late_start, limits.after, &Log::new(&dir)).await;
         });
         if task.await.is_err() {
             log.write("sauvegarde après la partie interrompue");
@@ -177,8 +244,8 @@ pub fn launch_plain(command: &[OsString]) -> i32 {
     let Some((program, args)) = command.split_first() else {
         return 2;
     };
-    match game_command(program, args).status() {
-        Ok(status) => exit_code(status),
+    match savesync_run::play(game_command(program, args)) {
+        Ok(code) => code,
         Err(error) => {
             let _ = writeln!(
                 std::io::stderr(),
@@ -193,6 +260,11 @@ pub fn launch_plain(command: &[OsString]) -> i32 {
 fn game_command(program: &OsStr, args: &[OsString]) -> Command {
     let mut command = Command::new(program);
     command.args(args);
+    leave_appimage(&mut command);
+    command
+}
+
+pub(crate) fn leave_appimage(command: &mut Command) {
     if let Some(appdir) = std::env::var_os("APPDIR").filter(|dir| !dir.is_empty()) {
         for (name, value) in appimage_cleanup(std::env::vars_os(), &appdir) {
             match value {
@@ -201,60 +273,359 @@ fn game_command(program: &OsStr, args: &[OsString]) -> Command {
             };
         }
     }
-    command
 }
 
+/// Vrai si ce qui sera joué peut être une progression faite ici, sur une partie qui n'est pas la dernière.
 async fn before(
     engine: &Engine,
     host: &Host,
     game: &DetectedGame,
     reinstalled: bool,
-    deadline: tokio::time::Instant,
+    started: tokio::time::Instant,
+    limits: Limits,
     log: &Log,
-) {
-    // Le processus lancé par Steam porte déjà l'identifiant du jeu : la sonde le croirait ouvert.
-    let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let syncer = Syncer::new(engine, host.clone(), Box::new(NoProbe)).with_lock_wait(wait);
+) -> bool {
+    let state = engine.state();
+    let progress = Progress::new(state.dir(), game);
+    let deadline = started + limits.prepare;
+    // Le processus lancé par Steam porte déjà l'identifiant du jeu : la sonde le croirait ouvert. Le verrou peut être
+    // tenu par un téléchargement de l'app : son avancement compte, dans la limite du transfert.
+    let syncer = Syncer::new(engine, host.clone(), Box::new(NoProbe)).with_lock_wait(limits.transfer);
     let mode = SyncMode::BeforeLaunch { reinstalled };
-    let prepared = tokio::time::timeout_at(deadline, async {
-        let summary = engine.client().game(&game.key).await?;
-        let evaluation = syncer.evaluate(game, summary.as_ref(), mode).await?;
-        if matches!(
-            evaluation.decision,
-            Decision::Retrieve | Decision::Recover | Decision::SetAside
-        ) && evaluation.hold.is_none()
-        {
-            log.write(&format!(
-                "« {} » : récupération de la version la plus récente…",
-                game.name
-            ));
-        }
-        syncer.prepare_act(game, summary.as_ref(), evaluation, mode).await
-    })
-    .await;
-    let outcome = match prepared {
-        Err(_) => {
-            log.write(&format!(
-                "« {} » : pas prêt à temps (serveur lent ou autre opération en cours), rien n'a été écrit : \
-                 lancement quand même",
-                game.name
-            ));
-            return;
+    let summary = match tokio::time::timeout_at(deadline, engine.client().game(&game.key)).await {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(error)) if error.is_unreachable() => {
+            offline(state, game, log, &error.to_string());
+            return true;
         }
         Ok(Err(error)) => {
             log.write(&format!(
                 "« {} » : vérification impossible ({error}), rien n'a été écrit : lancement quand même",
                 game.name
             ));
-            return;
+            return true;
         }
-        Ok(Ok(Step::Done(outcome))) => Ok(outcome),
-        Ok(Ok(Step::Ready(prepared))) => syncer.finish(game, *prepared).await,
+        Err(_) => {
+            log.write(&format!(
+                "« {} » : pas prêt à temps (serveur lent), rien n'a été écrit : lancement quand même",
+                game.name
+            ));
+            return true;
+        }
     };
-    match outcome {
-        Ok(outcome) => log.write(&format!("« {} » : {}", game.name, describe(&outcome))),
-        Err(error) => log.write(&format!("« {} » : récupération impossible ({error})", game.name)),
+    let late = |detail: &str| {
+        log.write(&format!(
+            "« {} » : {detail}, rien n'a été écrit : lancement quand même",
+            game.name
+        ));
+        let base = state.head(&game.key).ok().flatten().map(|b| b.snapshot_id);
+        if let Some(head) = summary
+            .as_ref()
+            .and_then(|s| s.head.as_ref())
+            .filter(|h| Some(h.id) != base)
+        {
+            stale(state, game, head, NOT_READY, true, log);
+            progress.failed(head.device_name.as_deref(), NOT_READY);
+        }
+    };
+    let evaluation = match tokio::time::timeout_at(deadline, syncer.evaluate(game, summary.as_ref(), mode)).await {
+        Ok(Ok(evaluation)) => evaluation,
+        Ok(Err(RestoreError::Client(error))) if error.is_unreachable() => {
+            offline(state, game, log, &error.to_string());
+            return true;
+        }
+        Ok(Err(error)) => {
+            late(&format!("vérification impossible ({error})"));
+            return true;
+        }
+        Err(_) => {
+            late("pas prêt à temps");
+            return true;
+        }
+    };
+    let head = evaluation.head.clone();
+    let device = head.as_ref().and_then(|h| h.device_name.clone());
+    let total = head.as_ref().map_or(0, |h| h.total_size);
+    let retrieving = matches!(
+        evaluation.decision,
+        Decision::Retrieve | Decision::Recover | Decision::SetAside
+    ) && evaluation.hold.is_none();
+    if retrieving {
+        log.write(&format!(
+            "« {} » : récupération de la version la plus récente…",
+            game.name
+        ));
+        progress.retrieving(device.as_deref(), percent(0, total));
     }
+    let busy = retrieving && matches!(state.try_lock_game(&game.key), Ok(None));
+    let client = engine.client().clone();
+    let staging = state.staging_root();
+    let act = syncer.prepare_act(game, summary.as_ref(), evaluation, mode);
+    let prepared = watch_transfer(act, &client, &staging, started, limits, |received| {
+        if retrieving {
+            progress.retrieving(device.as_deref(), percent(received, total));
+        }
+    })
+    .await;
+    let outcome = match prepared {
+        Err(_) if busy => Err(BUSY.to_owned()),
+        Err(reason) => Err(reason.to_owned()),
+        Ok(Err(RestoreError::Client(error))) if error.is_unreachable() => Err("le serveur est injoignable".into()),
+        Ok(Err(RestoreError::Busy)) => Err(BUSY.to_owned()),
+        Ok(Err(error)) => Err(not_placed(game, &error, log)),
+        Ok(Ok(Step::Done(outcome))) => Ok(outcome),
+        Ok(Ok(Step::Ready(prepared))) => syncer
+            .finish(game, *prepared)
+            .await
+            .map_err(|error| not_placed(game, &error, log)),
+    };
+    if let Ok(outcome) = &outcome {
+        log.write(&format!("« {} » : {}", game.name, describe(outcome)));
+    }
+    // Premier lancement attendu (prefix pas encore créé) : ce qui sera joué ne compte pas comme une progression.
+    // La question de première liaison n'est jamais une partie jouée ici.
+    let first_launch = matches!(&outcome, Ok(SyncOutcome::Blocked(blockers)) if blockers.iter().all(Blocker::is_waiting))
+        || matches!(&outcome, Ok(SyncOutcome::Held(Hold::FirstLinkPending)));
+    let base = state.head(&game.key).ok().flatten().map(|b| b.snapshot_id);
+    if let Some(head) = head.as_ref().filter(|h| Some(h.id) != base && !first_launch) {
+        // Fichiers inhabituels, dossiers à confirmer, jeu non suivi : rien ne se fera seul, la fiche l'explique.
+        let manual = matches!(&outcome, Ok(SyncOutcome::Held(Hold::Unwatched)))
+            || matches!(&outcome, Ok(SyncOutcome::Blocked(blockers))
+                if blockers.iter().any(|b| matches!(b, Blocker::UnusualFiles(_) | Blocker::UnknownLocations)));
+        let reason = match &outcome {
+            Err(reason) => Some(reason.clone()),
+            Ok(SyncOutcome::Held(hold)) if !matches!(hold, Hold::SteamCloud | Hold::Disabled) => {
+                Some(hold_text(*hold).to_owned())
+            }
+            Ok(outcome @ SyncOutcome::Blocked(_)) => Some(describe(outcome)),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            stale(state, game, head, &reason, !manual, log);
+            progress.failed(device.as_deref(), &reason);
+        }
+    } else if retrieving {
+        progress.done();
+    }
+    !first_launch && state.head(&game.key).ok().flatten().is_none()
+}
+
+/// Scan fini pendant la partie : ce qui a été joué l'a été sans la dernière partie du serveur, s'il en avait une.
+async fn late(
+    state: &Arc<LocalState>,
+    log: &Log,
+    scanning: tokio::task::JoinHandle<Vec<DetectedGame>>,
+    client: Option<ServerClient>,
+    query: Option<&str>,
+    started: std::time::SystemTime,
+    limits: Limits,
+) -> (Option<Arc<Engine>>, Option<DetectedGame>) {
+    let Ok(Ok(games)) = tokio::time::timeout(limits.after, scanning).await else {
+        return (None, None);
+    };
+    let Some(game) = identify(&games, query) else {
+        return (None, None);
+    };
+    let Some(client) = client else {
+        let _ = crate::engine::note_session(state, &game, Some(started));
+        offline(state, &game, log, "serveur injoignable");
+        return (None, Some(game));
+    };
+    let engine = Arc::new(Engine::new(Arc::clone(state), client));
+    let base = state.head(&game.key).ok().flatten().map(|b| b.snapshot_id);
+    if let Ok(Ok(Some(summary))) = tokio::time::timeout(limits.connect, engine.client().game(&game.key)).await
+        && let Some(head) = summary.head.filter(|h| Some(h.id) != base)
+    {
+        stale(state, &game, &head, NOT_READY, true, log);
+    }
+    (Some(engine), Some(game))
+}
+
+const BUSY: &str = "SaveSync s'occupait déjà de ce jeu";
+const NOT_READY: &str = "SaveSync n'a pas pu se préparer à temps";
+
+fn not_placed(game: &DetectedGame, error: &RestoreError, log: &Log) -> String {
+    log.write(&format!("« {} » : récupération impossible ({error})", game.name));
+    "elle n'a pas pu être mise en place".into()
+}
+
+/// Taille de la version entière : seuls les fichiers changés sont téléchargés, d'où le plafond avant la fin.
+fn percent(received: u64, total: u64) -> Option<u8> {
+    (total > 0).then(|| (received.saturating_mul(100) / total).min(99) as u8)
+}
+
+/// Seuls les téléchargements de restauration comptent : une copie ou un envoi d'un autre jeu n'est pas un progrès.
+fn staged_bytes(root: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("restore-"))
+        .map(|entry| dir_bytes(&entry.path()))
+        .sum()
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dir_bytes(&entry.path()),
+            Ok(_) => entry.metadata().map_or(0, |m| m.len()),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Attend la préparation tant que des octets arrivent, ici ou dans la zone de préparation (téléchargement de l'app
+/// qui tient le verrou du jeu), dans la limite du transfert.
+async fn watch_transfer<T>(
+    work: impl Future<Output = T>,
+    client: &ServerClient,
+    staging: &Path,
+    started: tokio::time::Instant,
+    limits: Limits,
+    mut on_progress: impl FnMut(u64),
+) -> Result<T, &'static str> {
+    tokio::pin!(work);
+    let first = client.received();
+    let moved = || client.received().wrapping_add(staged_bytes(staging));
+    let mut last = (moved(), tokio::time::Instant::now());
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            done = &mut work => return Ok(done),
+            _ = ticker.tick() => {
+                let now = tokio::time::Instant::now();
+                let seen = moved();
+                if seen != last.0 {
+                    last = (seen, now);
+                    on_progress(client.received().saturating_sub(first));
+                } else if now.duration_since(last.1) >= limits.stall {
+                    return Err("le téléchargement a pris trop de temps");
+                }
+                if now.duration_since(started) >= limits.transfer {
+                    return Err("le téléchargement a pris trop de temps");
+                }
+            }
+        }
+    }
+}
+
+fn offline(state: &LocalState, game: &DetectedGame, log: &Log, error: &str) {
+    log.write(&format!(
+        "« {} » : serveur injoignable ({error}) : lancement sans récupération",
+        game.name
+    ));
+    let _ = state.set_launch_session(
+        &game.key,
+        &LaunchSession {
+            kind: SessionKind::Offline,
+            head: None,
+            device: None,
+            at_ms: UnixMillis::now().0,
+        },
+    );
+}
+
+fn stale(state: &LocalState, game: &DetectedGame, head: &SnapshotSummary, reason: &str, pending: bool, log: &Log) {
+    let device = head.device_name.clone();
+    log.write(&format!(
+        "« {} » démarre sans la partie de {} : {reason}. Rien n'est perdu, elle sera mise en place après la partie \
+         si possible.",
+        game.name,
+        device.as_deref().unwrap_or("votre autre appareil")
+    ));
+    if pending {
+        let _ = state.note_pending_pull(&game.key, head.id, head.seq, reason);
+    }
+    let _ = state.set_launch_session(
+        &game.key,
+        &LaunchSession {
+            kind: SessionKind::Stale,
+            head: Some(head.id),
+            device,
+            at_ms: UnixMillis::now().0,
+        },
+    );
+}
+
+/// État de la récupération avant le jeu, lu par l'app et le plugin pour l'afficher.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchProgress {
+    pub game: String,
+    pub name: String,
+    pub device: Option<String>,
+    pub phase: LaunchPhase,
+    pub percent: Option<u8>,
+    pub reason: Option<String>,
+    pub started_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchPhase {
+    Retrieving,
+    Failed,
+    Done,
+}
+
+struct Progress {
+    path: PathBuf,
+    game: String,
+    name: String,
+    started_ms: i64,
+}
+
+impl Progress {
+    fn new(data_dir: &Path, game: &DetectedGame) -> Self {
+        Self {
+            path: data_dir.join(PROGRESS_FILE),
+            game: game.key.to_string(),
+            name: game.name.clone(),
+            started_ms: UnixMillis::now().0,
+        }
+    }
+
+    fn write(&self, phase: LaunchPhase, device: Option<&str>, percent: Option<u8>, reason: Option<&str>) {
+        let progress = LaunchProgress {
+            game: self.game.clone(),
+            name: self.name.clone(),
+            device: device.map(str::to_owned),
+            phase,
+            percent,
+            reason: reason.map(str::to_owned),
+            started_ms: self.started_ms,
+            updated_ms: UnixMillis::now().0,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&progress) {
+            let tmp = self.path.with_extension("json.tmp");
+            if fs::write(&tmp, bytes).is_ok() {
+                let _ = fs::rename(&tmp, &self.path);
+            }
+        }
+    }
+
+    fn retrieving(&self, device: Option<&str>, percent: Option<u8>) {
+        self.write(LaunchPhase::Retrieving, device, percent, None);
+    }
+
+    fn failed(&self, device: Option<&str>, reason: &str) {
+        self.write(LaunchPhase::Failed, device, None, Some(reason));
+    }
+
+    fn done(&self) {
+        self.write(LaunchPhase::Done, None, None, None);
+    }
+}
+
+pub fn read_progress(data_dir: &Path) -> Option<LaunchProgress> {
+    serde_json::from_slice(&fs::read(data_dir.join(PROGRESS_FILE)).ok()?).ok()
 }
 
 enum After {
@@ -285,7 +656,16 @@ async fn still_open(host: &Host, game: &DetectedGame) -> bool {
 }
 
 /// Seule la mise en place locale, sans réseau, peut dépasser le budget une fois commencée.
-async fn after(engine: &Engine, host: &Host, scan: &Scan, game: &DetectedGame, budget: Duration, log: &Log) {
+/// `late_start` : partie lancée sans scan préalable ; le scan d'après la partie dit si elle a créé le prefix.
+async fn after(
+    engine: &Engine,
+    host: &Host,
+    scan: &Scan,
+    game: &DetectedGame,
+    late_start: Option<std::time::SystemTime>,
+    budget: Duration,
+    log: &Log,
+) {
     let deadline = tokio::time::Instant::now() + budget;
     let syncer = Syncer::new(engine, host.clone(), Box::new(NoProbe));
     let mode = SyncMode::BeforeLaunch { reinstalled: false };
@@ -295,25 +675,23 @@ async fn after(engine: &Engine, host: &Host, scan: &Scan, game: &DetectedGame, b
         let scan = Arc::clone(scan);
         let games = tokio::task::spawn_blocking(move || scan()).await.ok()?;
         let game = games.into_iter().find(|g| g.key == key)?;
-        let examined = state.examination(&key).ok().flatten().is_some() && state.head(&key).ok().flatten().is_none();
-        if examined && still_open(host, &game).await {
+        if let Some(started) = late_start {
+            let _ = engine.note_session(&game, Some(started)).await;
+        }
+        let no_base = !game.steam_cloud && state.head(&key).ok().flatten().is_none();
+        if no_base && still_open(host, &game).await {
             return Some((game, After::StillOpen));
         }
-        if examined && let Ok(Some(summary)) = engine.client().game(&key).await {
+        if no_base
+            && !state.played_here(&key).unwrap_or(true)
+            && let Ok(Some(summary)) = engine.client().game(&key).await
+        {
             match syncer.evaluate(&game, Some(&summary), mode).await {
                 Ok(evaluation) if matches!(evaluation.decision, Decision::SetAside | Decision::Recover) => {
                     let step = syncer.prepare_act(&game, Some(&summary), evaluation, mode).await;
                     return Some((game, After::Step(step)));
                 }
-                Ok(evaluation) => {
-                    if let Some(reason) = evaluation.not_new {
-                        log.write(&format!(
-                            "« {} » : pas une installation neuve ({}), fichiers laissés tels quels",
-                            game.name,
-                            not_new_text(reason)
-                        ));
-                    }
-                }
+                Ok(_) => {}
                 Err(error) => return Some((game, After::Step(Err(error)))),
             }
         }
@@ -382,37 +760,10 @@ fn backup_text(outcome: Result<BackupOutcome, crate::engine::EngineError>) -> St
         Ok(BackupOutcome::Queued { .. }) => "serveur injoignable : la sauvegarde partira plus tard".into(),
         Ok(BackupOutcome::Skipped(SkipReason::Busy)) => "sauvegarde déjà en cours".into(),
         Ok(BackupOutcome::Skipped(SkipReason::Examining)) => {
-            "fichiers d'avant l'installation à examiner : SaveSync décidera à sa prochaine vérification".into()
+            "le serveur a une autre partie de ce jeu : SaveSync décidera à sa prochaine vérification".into()
         }
         Ok(BackupOutcome::Skipped(_)) => "rien à sauvegarder".into(),
         Err(error) => format!("sauvegarde impossible ({error})"),
-    }
-}
-
-pub fn not_new_text(reason: NotNew) -> String {
-    let minutes = millis(crate::sync::aside::MAX_FIRST_SESSION) / 60_000;
-    match reason {
-        NotNew::AutoOff => "récupération automatique coupée".into(),
-        NotNew::ClockBehind => "horloge de l'appareil revenue en arrière".into(),
-        NotNew::NotInstalledAfter => "jeu installé avant que SaveSync le voie".into(),
-        NotNew::Sessions => "plusieurs parties depuis l'installation".into(),
-        NotNew::SessionNotSeen => "partie que SaveSync n'a pas vue en entier".into(),
-        NotNew::LongSession => format!("partie de plus de {minutes} min"),
-        NotNew::RecentFile | NotNew::CreatedAfter | NotNew::FileBefore => {
-            "fichiers modifiés ou repris depuis l'installation".into()
-        }
-        NotNew::UnknownDate => "date d'un fichier illisible".into(),
-        NotNew::OtherAccount => "fichiers d'un autre compte Steam".into(),
-        NotNew::NewFolder => "fichiers dans un dossier que la dernière version n'a pas".into(),
-        NotNew::CannotPutInPlace => "la dernière version ne peut pas être mise en place d'office".into(),
-        NotNew::StillDownloading => "téléchargement de Steam inachevé depuis plus d'un jour".into(),
-    }
-}
-
-fn aside_files(kind: AsideKind) -> &'static str {
-    match kind {
-        AsideKind::Leftovers => "fichiers d'une ancienne installation",
-        AsideKind::FirstLaunch => "fichiers du premier lancement",
     }
 }
 
@@ -426,16 +777,14 @@ pub fn describe(outcome: &SyncOutcome) -> String {
             };
             match &done.aside {
                 Some(aside) => format!(
-                    "{} gardés dans les versions (n° {}), {retrieved}",
-                    aside_files(aside.kind),
+                    "fichiers qui étaient ici gardés dans les versions (n° {}), {retrieved}",
                     aside.version.seq
                 ),
                 None => retrieved,
             }
         }
         SyncOutcome::SetAside { done, then } => format!(
-            "{} gardés dans les versions (n° {}) ; {}",
-            aside_files(done.kind),
+            "fichiers qui étaient ici gardés dans les versions (n° {}) ; {}",
             done.version.seq,
             describe(then)
         ),
@@ -453,13 +802,22 @@ pub fn hold_text(hold: Hold) -> &'static str {
     match hold {
         Hold::Disabled => "récupération automatique coupée dans les réglages",
         Hold::SteamCloud => "Steam Cloud remet lui-même les sauvegardes de ce jeu en place",
-        Hold::Review => "deux parties différentes attendent votre choix",
-        Hold::Running => "le jeu est ouvert",
+        Hold::Review => "deux parties de ce jeu sont à départager",
+        Hold::Running => "le jeu est encore ouvert",
         Hold::Queued => "une sauvegarde de cet appareil attend d'être envoyée",
-        Hold::Busy => "une sauvegarde ou une restauration de ce jeu est en cours",
+        Hold::Busy => BUSY,
         Hold::TooManyFiles => "trop de fichiers",
         Hold::Unwatched => "SaveSync ne peut pas savoir si ce jeu est ouvert : restaurez cette version depuis sa fiche",
-        Hold::Installing => "Steam installe encore ce jeu",
+        Hold::Installing => "Steam installe ou met à jour le jeu",
+        Hold::IncompleteScan => "les informations de Steam n'ont pas pu être lues",
+        Hold::Missing => "les sauvegardes de ce jeu sont introuvables sur cet appareil",
+        Hold::NoSavesInVersion => "la dernière version du serveur ne contient aucune sauvegarde",
+        Hold::FirstLinkPending => {
+            "cet appareil a déjà une partie de ce jeu : choisissez laquelle continuer dans SaveSync"
+        }
+        Hold::RecentWrite => "le jeu vient d'écrire ses sauvegardes",
+        Hold::Locked => "un fichier de sauvegarde est utilisé par un autre programme",
+        Hold::ChoicePending => "vous devez d'abord choisir laquelle continuer, dans la fiche du jeu",
     }
 }
 
@@ -509,20 +867,6 @@ pub fn appimage_cleanup(
     fixes
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,10 +899,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exit_codes_are_relayed() {
-        let status = Command::new("sh").args(["-c", "exit 3"]).status().unwrap();
-        assert_eq!(exit_code(status), 3);
-        let killed = Command::new("sh").args(["-c", "kill -9 $$"]).status().unwrap();
-        assert_eq!(exit_code(killed), 137);
         assert_eq!(launch_plain(&["sh".into(), "-c".into(), "exit 4".into()]), 4);
         assert_eq!(launch_plain(&["/nulle/part/jeu".into()]), 127);
         assert_eq!(launch_plain(&[]), 2);

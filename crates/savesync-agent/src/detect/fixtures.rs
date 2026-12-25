@@ -14,6 +14,11 @@ pub(crate) fn write_files(base: &Path, files: &[(&str, &[u8])]) {
     }
 }
 
+/// Steam en a toujours un : sans lui, les règles Steam Cloud sont inconnues et le scan incomplet.
+pub(crate) const EMPTY_APPINFO: [u8; 24] = [
+    0x29, 0x44, 0x56, 0x07, 1, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 pub(crate) struct SteamTree {
     pub root: PathBuf,
     pub home: PathBuf,
@@ -35,6 +40,7 @@ impl SteamTree {
 
     pub fn at(root: &Path, home: &Path) -> Self {
         fs::create_dir_all(root.join("steamapps")).expect("steamapps");
+        write_files(root, &[("appcache/appinfo.vdf", &EMPTY_APPINFO)]);
         fs::create_dir_all(home).expect("home");
         Self {
             root: root.to_path_buf(),

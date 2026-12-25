@@ -5,13 +5,16 @@ use std::time::SystemTime;
 use savesync_core::snapshot::MAX_ENTRIES;
 use savesync_core::{GameKey, LogicalPath, RootToken};
 
+pub mod classes;
 pub mod custom;
 pub mod heuristic;
 pub mod host;
+pub mod known;
 pub mod launchers;
 pub mod manifest;
 pub mod manifest_cache;
 pub mod paths;
+pub mod shared;
 pub mod steam;
 mod steam_cloud;
 pub mod vdf;
@@ -23,13 +26,23 @@ mod glob;
 #[cfg(test)]
 mod tests;
 
+pub use classes::{FileClass, FileClasses};
 pub use custom::CustomGame;
 pub use host::{Host, HostError, LinuxDirs, WindowsDirs};
+pub use known::{
+    KnownLocation, KnownSource, MISSING_AFTER_SCANS, Presence, SCAN_LOG_FILE, has_saves, keep_cloud_class,
+    scan_remembering,
+};
 pub use launchers::LauncherRoots;
 pub use manifest::{ATTRIBUTION as MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestError, ManifestGame};
 pub use manifest_cache::{Fetched, ManifestCache, ManifestFetcher, UpdateOutcome};
 pub use paths::{EnvKind, Environment, MappingError};
 pub use steam::{Packaging, SteamInstall, SteamUser};
+pub use steam_cloud::RULES_FILE as STEAM_CLOUD_RULES_FILE;
+
+pub fn appinfo_status(steam_root: &Path, data_dir: Option<&Path>) -> Vec<String> {
+    steam_cloud::appinfo_status(steam_root, data_dir)
+}
 
 use glob::{Collector, WalkIssue};
 
@@ -47,6 +60,15 @@ pub struct ScanOptions<'a> {
     pub launchers: Option<LauncherRoots>,
     pub custom_games: Vec<CustomGame>,
     pub registry: Option<crate::registry::RegistryAccess>,
+    /// Où garder les règles Steam Cloud lues ; `None` : jamais gardées.
+    pub data_dir: Option<PathBuf>,
+    pub known: BTreeMap<GameKey, Vec<KnownLocation>>,
+    pub shared: BTreeMap<GameKey, shared::SharedInput>,
+    /// Jeux qui ont une base ici : leurs emplacements mémorisés sont toujours cherchés.
+    pub based: BTreeSet<GameKey>,
+    pub read_only: bool,
+    /// `STEAM_COMPAT_DATA_PATH` du jeu que Steam lance : lève le doute sur Proton pour ce jeu.
+    pub compat_dir: Option<PathBuf>,
 }
 
 impl<'a> ScanOptions<'a> {
@@ -61,6 +83,12 @@ impl<'a> ScanOptions<'a> {
             launchers: None,
             custom_games: Vec::new(),
             registry: None,
+            data_dir: None,
+            known: BTreeMap::new(),
+            shared: BTreeMap::new(),
+            based: BTreeSet::new(),
+            read_only: false,
+            compat_dir: None,
         }
     }
 
@@ -99,6 +127,10 @@ pub enum Confidence {
     Unknown,
     Manual,
     SteamCloud,
+    /// Trouvé seulement là où ce jeu avait ses saves lors d'un scan précédent.
+    Remembered,
+    /// Emplacement confirmé par l'utilisateur sur cet appareil.
+    Confirmed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,8 +272,38 @@ pub struct DetectedGame {
     pub truncated: bool,
     pub key_collision: bool,
     pub suggested_key: Option<GameKey>,
+    /// Manifeste absent, fichier illisible, règles Steam Cloud illisibles ou reprises d'une lecture précédente : ne
+    /// rien trouver ne prouve pas qu'il n'y a rien.
+    pub incomplete: bool,
     /// Autres clés du même jeu sur cet appareil (raccourci Steam vers Heroic…), enregistrées comme alias.
     pub aliases: Vec<GameKey>,
+    pub classes: FileClasses,
+    pub foreign_prefixes: Vec<PathBuf>,
+    pub cloud: CloudFacts,
+    /// Prefix Proton pas encore créé d'un jeu qui passera sûrement par Proton : où mettre sa partie avant le premier
+    /// lancement.
+    pub pending_prefix: Option<PendingPrefix>,
+    pub shared: shared::SharedScan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrefix {
+    pub dir: PathBuf,
+    /// Emplacements des saves une fois ce prefix créé.
+    pub save_locations: Vec<SaveLocation>,
+}
+
+/// Ce qui a mené au classement Steam Cloud d'un jeu Steam, pour la décision et pour le diagnostic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudFacts {
+    /// Règles Steam Cloud illisibles sur une installation sans save ni base : la récupération attend, sans que
+    /// le jeu soit classé Steam Cloud (aucun envoi n'est étiqueté).
+    pub doubt: bool,
+    /// Réglage du compte illisible : le classement de la lecture précédente est gardé.
+    pub setting_unknown: bool,
+    /// Règles Steam Cloud reprises d'une lecture précédente : elles peuvent ne plus être à jour.
+    pub rules_cached: bool,
+    pub reasons: String,
 }
 
 impl DetectedGame {
@@ -319,6 +381,39 @@ pub enum ScanWarning {
         path: PathBuf,
         error: String,
     },
+    RulesChanged {
+        game: GameKey,
+    },
+    ForeignPrefix {
+        game: GameKey,
+        path: PathBuf,
+    },
+}
+
+impl ScanWarning {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::SteamFile { path, error } => format!("fichier Steam {} : {error}", path.display()),
+            Self::Unreadable { path, error } => format!("illisible : {} : {error}", path.display()),
+            Self::NotUtf8 { path } => format!("nom de fichier illisible : {}", path.display()),
+            Self::Unmappable { game, path, error } => format!("{game} : {} : {error}", path.display()),
+            Self::DuplicatePath { game, logical, ignored } => {
+                format!("{game} : {logical} en double, {} ignoré", ignored.display())
+            }
+            Self::TooManyFiles { game, limit } => format!("{game} : plus de {limit} fichiers"),
+            Self::InvalidAppId { appid } => format!("numéro de jeu Steam {appid} invalide"),
+            Self::LauncherFile { path, error } => format!("fichier de lanceur {} : {error}", path.display()),
+            Self::RulesChanged { game } => {
+                format!("{game} : rien aux emplacements connus, sauvegardes retrouvées à leur ancien emplacement")
+            }
+            Self::ForeignPrefix { game, path } => {
+                format!(
+                    "{game} : sauvegardes dans le prefix d'une autre bibliothèque, {}",
+                    path.display()
+                )
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -328,6 +423,8 @@ pub struct ScanReport {
     pub orphan_prefixes: Vec<OrphanPrefix>,
     pub key_collisions: Vec<KeyCollision>,
     pub warnings: Vec<ScanWarning>,
+    /// Pour le journal du scan : règles reprises, emplacements mémorisés…
+    pub notes: Vec<String>,
     pub manifest_used: bool,
 }
 
@@ -360,8 +457,9 @@ pub fn install_fingerprint(host: &Host, steam_roots: Option<&[PathBuf]>) -> u64 
         install.root.hash(&mut hasher);
         for library in &install.libraries {
             let apps = library.join("steamapps");
+            // Pas la date : Steam réécrit l'appmanifest tout au long d'un téléchargement.
             for name in names(&apps).iter().filter(|n| n.starts_with("appmanifest_")) {
-                name.hash(&mut hasher);
+                (name, steam::manifest_finished(&apps.join(name))).hash(&mut hasher);
             }
             let compat = apps.join("compatdata");
             for name in names(&compat) {
@@ -373,6 +471,7 @@ pub fn install_fingerprint(host: &Host, steam_roots: Option<&[PathBuf]>) -> u64 
             for file in [
                 userdata.join("config").join("shortcuts.vdf"),
                 userdata.join("7").join("remote").join("sharedconfig.vdf"),
+                install.root.join("config").join("config.vdf"),
             ] {
                 if let Ok(metadata) = std::fs::metadata(&file) {
                     (&file, metadata.len(), metadata.modified().ok()).hash(&mut hasher);
@@ -396,9 +495,10 @@ pub fn scan(options: &ScanOptions<'_>) -> ScanReport {
         .unwrap_or_else(|| steam::default_roots(&home));
     let mut steam_errors = Vec::new();
     let mut installs = steam::find_installs(&candidates, &home, &mut steam_errors);
+    let mut by_folder = Vec::new();
     for install in &mut installs {
         install.read_cloud_switches(&mut steam_errors);
-        scan_install(install, options, &mut report, &mut steam_errors);
+        by_folder.extend(scan_install(install, options, &mut report, &mut steam_errors));
     }
     report
         .warnings
@@ -409,12 +509,102 @@ pub fn scan(options: &ScanOptions<'_>) -> ScanReport {
     report.steam_installs = installs;
     launchers::scan(options, &mut report);
     custom::scan(options, &mut report);
+    release_claimed(&mut report, by_folder, &options.based);
     launchers::merge_duplicates(&mut report);
     dedupe_and_flag_collisions(&mut report);
+    let mut notes = std::mem::take(&mut report.notes);
+    known::apply(&mut report, options, &mut notes);
+    shared::apply(&mut report, options, &mut notes);
+    report.notes = notes;
+    for game in &mut report.games {
+        let classes = &game.classes;
+        game.files.retain(|f| classes.class(&f.logical) != FileClass::Junk);
+    }
     report
         .games
         .sort_by(|a, b| (a.name.to_lowercase(), &a.key).cmp(&(b.name.to_lowercase(), &b.key)));
     report
+}
+
+/// Steam crée `remotecache.vdf` dès sa première synchro : sans lui, seule une installation neuve (ni save ni base
+/// ici) dont le compte a Steam Cloud actif et des règles `ufs` attend ses saves de Steam.
+fn classify_cloud(
+    install: &SteamInstall,
+    cloud: &steam_cloud::CloudRules,
+    game: &mut DetectedGame,
+    appid: u32,
+    based: bool,
+) {
+    use steam::CloudSetting;
+    let setting = install.cloud_setting(appid);
+    let remote = install.has_remote_cache(appid);
+    let rules = cloud.has_rules(appid);
+    let doubtful = cloud.uncertain(appid) && !cloud.cached_rules(appid);
+    let saves = game.classes.has_saves_in(&game.files);
+    let steam_cloud = match setting {
+        CloudSetting::Off => false,
+        _ if remote => install.uses_cloud(appid),
+        _ if saves && based => false,
+        CloudSetting::On | CloudSetting::Unknown => rules,
+    };
+    let doubt = !steam_cloud && setting != CloudSetting::Off && !remote && !saves && !based && doubtful;
+    let accounts: Vec<String> = install
+        .owners(appid)
+        .iter()
+        .map(|user| user.account_id.to_string())
+        .collect();
+    let yes_no = |value: bool| if value { "oui" } else { "non" };
+    let reasons = format!(
+        "comptes : {} ; remotecache.vdf : {} ; réglage Steam Cloud : {} ; règles ufs : {}{} ; saves ici : {} ; \
+         base : {} ; classement : {}",
+        if accounts.is_empty() {
+            "aucun".into()
+        } else {
+            accounts.join(", ")
+        },
+        yes_no(remote),
+        match setting {
+            CloudSetting::On => "actif",
+            CloudSetting::Off => "coupé",
+            CloudSetting::Unknown => "illisible ou absent",
+        },
+        yes_no(rules),
+        if doubtful { " (illisibles)" } else { "" },
+        yes_no(saves),
+        yes_no(based),
+        if steam_cloud {
+            "Steam Cloud"
+        } else if doubt {
+            "doute, récupération retenue"
+        } else {
+            "hors Steam Cloud"
+        },
+    );
+    game.steam_cloud = steam_cloud;
+    game.cloud = CloudFacts {
+        doubt,
+        setting_unknown: setting == CloudSetting::Unknown,
+        rules_cached: cloud.cached_rules(appid),
+        reasons,
+    };
+}
+
+fn pending_prefix(
+    install: &SteamInstall,
+    options: &ScanOptions<'_>,
+    library: &Path,
+    appid: u32,
+    native_linux: Option<bool>,
+) -> Option<PathBuf> {
+    match install.uses_proton(appid, native_linux) {
+        steam::ProtonUse::Yes => Some(library.join("steamapps").join("compatdata").join(appid.to_string())),
+        steam::ProtonUse::No => None,
+        steam::ProtonUse::Unknown => options
+            .compat_dir
+            .as_ref()
+            .filter(|dir| dir.is_absolute() && dir.file_name().is_some_and(|n| n == appid.to_string().as_str()))
+            .cloned(),
+    }
 }
 
 #[derive(Clone)]
@@ -435,12 +625,14 @@ struct GameContext<'a> {
     steam_remote: bool,
 }
 
+/// Un raccourci rattaché par son dossier est rendu aussi sans ce rattachement : un autre jeu suit peut-être ce titre.
 fn scan_install(
     install: &SteamInstall,
     options: &ScanOptions<'_>,
     report: &mut ScanReport,
     errors: &mut Vec<steam::SteamFileError>,
-) {
+) -> Vec<DetectedGame> {
+    let mut by_folder = Vec::new();
     let linux = matches!(options.host, Host::Linux(_));
     let (apps, tools) = install.installed_apps(errors);
     let shortcuts = install.shortcuts(errors);
@@ -452,7 +644,10 @@ fn scan_install(
     let cloud = steam_cloud::CloudRules::load(
         install,
         apps.iter().map(|a| a.appid).chain(prefixes.keys().copied()),
+        options.data_dir.as_deref(),
+        options.read_only,
         errors,
+        &mut report.notes,
     );
     let mut seen: BTreeSet<u32> = tools;
 
@@ -490,12 +685,50 @@ fn scan_install(
                 .flatten()
                 .or_else(|| prefixes.get(&app.appid).cloned()),
             candidates,
-            steam_cloud: install.uses_cloud(app.appid),
+            steam_cloud: false,
             steam_remote: true,
         };
-        report
-            .games
-            .push(steam_cloud::build(ctx, &cloud, options, &mut report.warnings));
+        let other_prefixes: Vec<PathBuf> = install
+            .libraries
+            .iter()
+            .filter_map(|library| steam::library_prefix(library, app.appid))
+            .filter(|path| Some(path) != ctx.prefix.as_ref())
+            .collect();
+        let alternative = (!other_prefixes.is_empty()).then(|| ctx.clone());
+        let pending = pending_prefix(install, options, &app.library, app.appid, cloud.native_linux(app.appid))
+            .filter(|_| linux && ctx.prefix.is_none())
+            .map(|dir| {
+                let mut ready = ctx.clone();
+                ready.prefix = Some(dir.clone());
+                (dir, ready)
+            });
+        let mut game = steam_cloud::build(ctx, &cloud, options, &mut report.warnings);
+        let based = options.based.contains(&game.key);
+        classify_cloud(install, &cloud, &mut game, app.appid, based);
+        if let Some((dir, ctx)) = pending {
+            let ready = steam_cloud::build(ctx, &cloud, options, &mut Vec::new());
+            game.pending_prefix = Some(PendingPrefix {
+                dir,
+                save_locations: ready.save_locations,
+            });
+        }
+        if let Some(ctx) = alternative
+            && game.proton_prefix.is_some()
+            && !known::has_saves(&game)
+        {
+            for prefix in other_prefixes {
+                let mut other = ctx.clone();
+                other.prefix = Some(prefix.clone());
+                if known::has_saves(&steam_cloud::build(other, &cloud, options, &mut Vec::new())) {
+                    report.warnings.push(ScanWarning::ForeignPrefix {
+                        game: game.key.clone(),
+                        path: prefix.clone(),
+                    });
+                    game.foreign_prefixes.push(prefix);
+                }
+            }
+        }
+        report.games.push(game);
     }
 
     for shortcut in shortcuts {
@@ -506,6 +739,10 @@ fn scan_install(
             .cloned()
             .unwrap_or_else(|| GameKey::non_steam_from_name(&shortcut.name));
         let base = shortcut.base_dir();
+        let (candidates, folder) = options
+            .manifest
+            .map(|m| shortcut_candidates(m, &shortcut, base.as_deref(), &options.host))
+            .unwrap_or_default();
         let ctx = GameContext {
             install,
             key,
@@ -523,11 +760,34 @@ fn scan_install(
             base,
             store_game_id: None,
             prefix: prefixes.get(&shortcut.appid).cloned(),
-            candidates: options.manifest.map(|m| m.by_name(&shortcut.name)).unwrap_or_default(),
+            candidates,
             steam_cloud: false,
             steam_remote: false,
         };
-        report.games.push(build_game(ctx, options, &mut report.warnings));
+        if folder {
+            let alone = GameContext {
+                candidates: Vec::new(),
+                ..ctx.clone()
+            };
+            by_folder.push(build_game(alone, options, &mut Vec::new()));
+        }
+        // Un raccourci n'est pas dans `appinfo.vdf` : seul un outil choisi pour lui dit qu'il passe par Proton.
+        let pending = pending_prefix(install, options, &install.root, shortcut.appid, Some(true))
+            .filter(|_| linux && ctx.prefix.is_none())
+            .map(|dir| {
+                let mut ready = ctx.clone();
+                ready.prefix = Some(dir.clone());
+                (dir, ready)
+            });
+        let mut game = build_game(ctx, options, &mut report.warnings);
+        if let Some((dir, ctx)) = pending {
+            let ready = build_game(ctx, options, &mut Vec::new());
+            game.pending_prefix = Some(PendingPrefix {
+                dir,
+                save_locations: ready.save_locations,
+            });
+        }
+        report.games.push(game);
     }
 
     for (appid, path) in prefixes {
@@ -577,6 +837,125 @@ fn scan_install(
         report
             .games
             .push(steam_cloud::build(ctx, &cloud, options, &mut report.warnings));
+    }
+    by_folder
+}
+
+const LAUNCHER_DIRS: [&str; 8] = [
+    "boilr",
+    "steam-rom-manager",
+    "steam rom manager",
+    "steamrommanager",
+    "heroic",
+    "lutris",
+    "legendary",
+    "flatpak",
+];
+
+/// Le dossier d'un lanceur (raccourci créé par BoilR ou SRM) ou un dossier trop large n'appartient pas au jeu.
+pub(crate) fn shortcut_folder(dir: &Path, host: &Host) -> bool {
+    let text = dir.to_string_lossy().to_lowercase();
+    !LAUNCHER_DIRS.iter().any(|name| text.contains(name)) && !crate::engine::watch::too_broad(dir, host)
+}
+
+const GENERIC_FOLDERS: [&str; 23] = [
+    "win64",
+    "win32",
+    "x64",
+    "x86",
+    "x86_64",
+    "bin",
+    "bin64",
+    "bin32",
+    "binaries",
+    "build",
+    "builds",
+    "common",
+    "steam",
+    "game",
+    "games",
+    "content",
+    "data",
+    "release",
+    "shipping",
+    "windows",
+    "windowsnoeditor",
+    "system",
+    "engine",
+];
+
+/// Le nom d'un raccourci est libre : sans entrée à ce nom, son dossier, s'il désigne un seul jeu sans doute possible.
+fn shortcut_candidates<'m>(
+    manifest: &'m Manifest,
+    shortcut: &steam::Shortcut,
+    dir: Option<&Path>,
+    host: &Host,
+) -> (Vec<&'m ManifestGame>, bool) {
+    let by_name = manifest.by_name(&shortcut.name);
+    if !by_name.is_empty() {
+        return (by_name, false);
+    }
+    match dir.and_then(|dir| folder_match(manifest, dir, &shortcut.exe_path(), host)) {
+        Some(game) => (vec![game], true),
+        None => (Vec::new(), false),
+    }
+}
+
+/// Un mod rangé dans le dossier d'un jeu Steam (SKSE…) ou un dossier `Binaries/Win64` ne désigne pas le jeu ; un
+/// jeu sans règle de fichiers couperait l'heuristique pour rien.
+fn folder_match<'m>(manifest: &'m Manifest, dir: &Path, exe: &Path, host: &Host) -> Option<&'m ManifestGame> {
+    let names: Vec<String> = dir
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if names
+        .windows(2)
+        .any(|pair| pair[0] == "steamapps" && pair[1] == "common")
+    {
+        return None;
+    }
+    let generic = |path: &Path| {
+        path.file_name()
+            .is_none_or(|name| GENERIC_FOLDERS.contains(&name.to_string_lossy().to_lowercase().as_str()))
+    };
+    let folder = dir.ancestors().take(3).find(|path| !generic(path))?;
+    if !(shortcut_folder(dir, host) && shortcut_folder(folder, host)) {
+        return None;
+    }
+    let found = manifest.by_install_dir(folder.file_name()?.to_str()?);
+    let [game] = found.as_slice() else {
+        return None;
+    };
+    let exe = exe.file_name()?.to_string_lossy().to_lowercase();
+    let launched = game.launch_exes.is_empty() || game.launch_exes.contains(&exe);
+    // `<base>` reste le dossier du raccourci : remonté jusqu'au jeu, ses règles `<base>` viseraient `Binaries/Win64`.
+    let based = folder != dir && game.files.iter().any(|rule| rule.path.starts_with("<base>"));
+    (launched && !based && !game.files.is_empty()).then_some(*game)
+}
+
+/// Deux clés qui suivent les mêmes fichiers se les écraseraient à chaque récupération. Tout est jugé avant de
+/// remplacer : le résultat ne dépend pas de l'ordre de `shortcuts.vdf`. Un jeu qui a une base garde ce qu'il suit.
+fn release_claimed(report: &mut ScanReport, by_folder: Vec<DetectedGame>, based: &BTreeSet<GameKey>) {
+    let claimed: Vec<(usize, DetectedGame)> = by_folder
+        .into_iter()
+        .filter(|alone| !based.contains(&alone.key))
+        .filter_map(|alone| {
+            let index = report
+                .games
+                .iter()
+                .position(|g| g.key == alone.key && g.steam_appid == alone.steam_appid)?;
+            let titles = &report.games[index].manifest_titles;
+            let claimed = report.games.iter().enumerate().any(|(other, game)| {
+                other != index && game.key != alone.key && game.manifest_titles.iter().any(|t| titles.contains(t))
+            });
+            claimed.then_some((index, alone))
+        })
+        .collect();
+    for (index, alone) in claimed {
+        report.games[index] = alone;
     }
 }
 
@@ -630,6 +1009,7 @@ fn game_environments(
 struct FileSet {
     files: BTreeMap<LogicalPath, SaveFile>,
     truncated: bool,
+    skipped: bool,
 }
 
 impl FileSet {
@@ -642,6 +1022,7 @@ impl FileSet {
         warnings: &mut Vec<ScanWarning>,
     ) {
         self.truncated |= collector.truncated;
+        self.skipped |= !collector.issues.is_empty();
         for issue in collector.issues {
             warnings.push(match issue {
                 WalkIssue::Unreadable(path, error) => ScanWarning::Unreadable { path, error },
@@ -652,6 +1033,7 @@ impl FileSet {
             let logical = match env.to_logical(&found.path) {
                 Ok(logical) => logical,
                 Err(error) => {
+                    self.skipped = true;
                     warnings.push(ScanWarning::Unmappable {
                         game: key.clone(),
                         path: found.path,
@@ -691,9 +1073,18 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
     let mut set = FileSet {
         files: BTreeMap::new(),
         truncated: false,
+        skipped: false,
     };
     let remaining = |set: &FileSet| limit.saturating_sub(set.files.len());
 
+    let classes = FileClasses::from_rules(
+        ctx.candidates.iter().flat_map(|g| g.files.iter()),
+        ctx.game_dir
+            .as_deref()
+            .or(ctx.candidates.first().map(|g| g.title.as_str())),
+        ctx.store_game_id.as_deref(),
+    );
+    let keep = |parts: &[&str], is_dir: bool| parts.last().is_none_or(|name| !classes.prunable(name, is_dir));
     let mut applicable_rules = 0;
     let mut save_locations = Vec::new();
     for game in &ctx.candidates {
@@ -703,7 +1094,7 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
                 applicable_rules += 1;
                 save_locations.extend(rule_location(&rule.path, env, &ctx));
                 for path in expand_rule(&rule.path, env, &ctx, &mut collector) {
-                    glob::collect_files(&path, &|_, _| true, &mut collector);
+                    glob::collect_files(&path, &keep, &mut collector);
                 }
             }
             set.add(collector, env, Confidence::Manifest, &ctx.key, warnings);
@@ -752,7 +1143,7 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
         let before = set.files.len();
         for dir in ctx.install.remote_dirs(appid) {
             let mut collector = Collector::new(remaining(&set));
-            glob::collect_files(&dir, &|_, _| true, &mut collector);
+            glob::collect_files(&dir, &keep, &mut collector);
             set.add(collector, env, Confidence::SteamRemote, &ctx.key, warnings);
         }
         remote_used = set.files.len() > before;
@@ -795,7 +1186,13 @@ fn build_game(ctx: GameContext<'_>, options: &ScanOptions<'_>, warnings: &mut Ve
         truncated: set.truncated,
         key_collision: false,
         suggested_key: None,
+        incomplete: options.manifest.is_none() || set.skipped,
         aliases: Vec::new(),
+        classes,
+        foreign_prefixes: Vec::new(),
+        cloud: Default::default(),
+        pending_prefix: None,
+        shared: Default::default(),
     }
 }
 

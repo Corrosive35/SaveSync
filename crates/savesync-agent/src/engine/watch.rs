@@ -3,16 +3,15 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use savesync_core::{GameKey, SnapshotReason, UnixMillis};
 
 use super::{BackupOutcome, Engine, FlushReport, SkipReason};
 use crate::detect::{DetectedGame, GameSource, Host};
-use crate::state::Session;
-use crate::sync::aside::{SEEN_GAP, keep_uninstalled};
+use crate::sync::aside::keep_uninstalled;
 use crate::sync::live::{self, Live, LiveConfig};
-use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Syncer, note_installed};
+use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Hold, SyncOutcome, Syncer, note_installed};
 
 /// Observe seulement : jamais de mise en pause de processus (anti-triche).
 pub trait GameProbe: Send {
@@ -86,6 +85,8 @@ pub struct WatchConfig {
     pub catch_up: Duration,
     pub retry: Duration,
     pub check: Duration,
+    /// Un jeu ajouté doit être noté avant son premier lancement : c'est la seule preuve qu'il n'avait rien avant.
+    pub installs: Duration,
 }
 
 impl Default for WatchConfig {
@@ -96,6 +97,7 @@ impl Default for WatchConfig {
             catch_up: Duration::from_secs(30 * 60),
             retry: Duration::from_secs(60),
             check: CHECK_INTERVAL,
+            installs: Duration::from_secs(5),
         }
     }
 }
@@ -113,13 +115,6 @@ pub enum WatchAction {
 /// Flux d'événements ouvert : la vérification périodique ne sert plus que de filet de sécurité.
 pub const LIVE_CHECK_FACTOR: u32 = 5;
 
-#[derive(Debug, Clone, Copy)]
-struct Opened {
-    at: Instant,
-    at_ms: i64,
-    seen: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct Scheduler {
     config: WatchConfig,
@@ -130,10 +125,8 @@ pub struct Scheduler {
     next_flush: Option<Instant>,
     next_check: Instant,
     last_check: Option<Instant>,
-    /// Dernière observation de la liste des jeux ouverts : une partie n'est vue en entière qu'à `SEEN_GAP` près.
-    last_poll: Option<(Instant, i64)>,
-    opened: BTreeMap<u32, Opened>,
-    sessions: BTreeMap<u32, Vec<Session>>,
+    played: BTreeMap<u32, SystemTime>,
+    started: BTreeMap<u32, SystemTime>,
 }
 
 impl Scheduler {
@@ -147,19 +140,14 @@ impl Scheduler {
             next_flush: None,
             next_check: now,
             last_check: None,
-            last_poll: None,
-            opened: BTreeMap::new(),
-            sessions: BTreeMap::new(),
+            played: BTreeMap::new(),
+            started: BTreeMap::new(),
         }
     }
 
-    pub fn take_sessions(&mut self, appid: u32) -> Vec<Session> {
-        self.sessions.remove(&appid).unwrap_or_default()
-    }
-
-    /// La sonde a échoué : le début ou la fin d'une partie en cours ne sera pas vu à temps.
-    pub fn lost_sight(&mut self) {
-        self.last_poll = None;
+    /// Une partie a été vue ouverte puis fermée depuis la dernière sauvegarde de ce jeu : quand elle a commencé.
+    pub fn take_played(&mut self, appid: u32) -> Option<SystemTime> {
+        self.played.remove(&appid)
     }
 
     pub fn running(&self) -> &BTreeSet<u32> {
@@ -175,44 +163,19 @@ impl Scheduler {
     }
 
     pub fn observe(&mut self, now: Instant, running: BTreeSet<u32>) -> Vec<WatchAction> {
-        self.observe_at(now, UnixMillis::now().0, running)
-    }
-
-    /// Durées et écarts au plus large de l'horloge monotone et de l'horloge murale : une mise en veille compte.
-    pub fn observe_at(&mut self, now: Instant, now_ms: i64, running: BTreeSet<u32>) -> Vec<WatchAction> {
-        let gap = i64::try_from(SEEN_GAP.as_millis()).unwrap_or(i64::MAX);
-        let seen = self.last_poll.is_some_and(|(at, at_ms)| {
-            now.saturating_duration_since(at) <= SEEN_GAP && now_ms.saturating_sub(at_ms) <= gap
-        });
-        let (before, before_ms) = self.last_poll.unwrap_or((now, now_ms));
         let mut actions = Vec::new();
         for appid in running.difference(&self.running) {
             self.due.remove(appid);
-            self.opened.insert(
-                *appid,
-                Opened {
-                    at: before,
-                    at_ms: before_ms,
-                    seen,
-                },
-            );
+            self.started.insert(*appid, SystemTime::now());
             actions.push(WatchAction::Started(*appid));
         }
         for appid in self.running.difference(&running) {
             self.due.insert(*appid, now + self.config.quiet);
-            if let Some(opened) = self.opened.remove(appid) {
-                let monotonic = i64::try_from(now.saturating_duration_since(opened.at).as_millis()).unwrap_or(i64::MAX);
-                self.sessions.entry(*appid).or_default().push(Session {
-                    start_ms: opened.at_ms,
-                    end_ms: now_ms,
-                    duration_ms: monotonic.max(now_ms.saturating_sub(opened.at_ms)),
-                    complete: opened.seen && seen,
-                });
-            }
+            let started = self.started.remove(appid).unwrap_or_else(SystemTime::now);
+            self.played.insert(*appid, started);
             actions.push(WatchAction::Stopped(*appid));
         }
         self.running = running;
-        self.last_poll = Some((now, now_ms));
         let ready: Vec<u32> = self
             .due
             .iter()
@@ -315,6 +278,25 @@ pub struct Watch {
 }
 
 const RETRIEVE_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// À relever sur l'appareil : dans la boucle, un scan plus long peut faire manquer le début ou la fin d'une partie ;
+/// en tâche de fond, il concurrence le jeu qu'on lance.
+const SLOW_SCAN: Duration = Duration::from_secs(2);
+
+fn timed(scan: Scan, data_dir: PathBuf) -> Scan {
+    Arc::new(move || {
+        let started = Instant::now();
+        let games = scan();
+        let took = started.elapsed();
+        if took > SLOW_SCAN {
+            crate::launch::Log::new(&data_dir).write(&format!(
+                "recherche des jeux lente : {} jeux en {:.1} s",
+                games.len(),
+                took.as_secs_f64()
+            ));
+        }
+        games
+    })
+}
 
 pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEvent), stop: impl Future<Output = ()>) {
     let Watch {
@@ -323,8 +305,14 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
         config,
         sync,
     } = watch;
+    let scan = timed(scan, engine.state().dir().to_path_buf());
     let mut scheduler = Scheduler::new(config.clone(), Instant::now());
     let mut checker = Checker::new();
+    let mut installs = Installs::default();
+    if let Some(sync) = &sync {
+        let fingerprint = Arc::clone(&sync.fingerprint);
+        installs.known = tokio::task::spawn_blocking(move || fingerprint()).await.ok();
+    }
     let mut probe_failed = false;
     let state = engine.state();
     let mut live = false;
@@ -356,24 +344,22 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
             }
         };
         let actions = scheduler.observe(Instant::now(), running);
-        if probe_failed {
-            scheduler.lost_sight();
-        }
         for action in actions {
             match action {
                 WatchAction::Started(appid) => on_event(WatchEvent::GameStarted(appid)),
                 WatchAction::Stopped(appid) => on_event(WatchEvent::GameStopped(appid)),
                 WatchAction::Backup(appid) => {
-                    let sessions = scheduler.take_sessions(appid);
+                    let played = scheduler.take_played(appid);
                     let Some(games) = scan_games(&scan, &mut on_event).await else {
                         continue;
                     };
                     checker.saw_appeared(note_installed(state, &games).unwrap_or_default());
                     for game in games.iter().filter(|g| g.steam_appid == Some(appid)) {
-                        for session in &sessions {
-                            let _ = state.record_session(&game.key, *session);
+                        if let Some(started) = played {
+                            let _ = engine.note_session(game, Some(started)).await;
                         }
-                        if backup(engine, game, &mut on_event).await {
+                        let pending = state.pending_pull(&game.key).ok().flatten().is_some();
+                        if backup(engine, game, &mut on_event).await || pending {
                             checker.examine_soon(game.key.clone());
                             scheduler.check_soon(Instant::now());
                         }
@@ -403,24 +389,34 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                         )
                         .await;
                     scheduler.checked(Instant::now(), report.reachable());
-                    let released = report.released.clone();
-                    on_event(WatchEvent::Checked(report));
-                    for game in &released {
-                        if !game.steam_appid.is_some_and(|id| scheduler.is_pending(id)) {
-                            backup(engine, game, &mut on_event).await;
+                    // Retenue passagère (sauvegarde tout juste écrite, fichier verrouillé) : nouvel essai dès sa fin.
+                    let mut waiting = false;
+                    for (key, _, outcome) in &report.outcomes {
+                        if matches!(outcome, Ok(SyncOutcome::Held(Hold::RecentWrite | Hold::Locked))) {
+                            checker.examine_soon(key.clone());
+                            waiting = true;
                         }
                     }
+                    if waiting {
+                        scheduler.check_after_event(Instant::now(), crate::sync::RECENT_WRITE + Duration::from_secs(5));
+                    }
+                    on_event(WatchEvent::Checked(report));
                 }
                 WatchAction::CatchUp => {
                     if let Some(games) = scan_games(&scan, &mut on_event).await {
                         checker.saw_appeared(note_installed(state, &games).unwrap_or_default());
                         let mut examine = false;
                         for game in &games {
+                            engine.remember_classes(game);
                             let busy = game.steam_appid.is_some_and(|id| scheduler.is_pending(id));
                             if busy {
                                 continue;
                             }
-                            let held = if game.installed {
+                            // Sans partie vue, un envoi ne part que sur la tête : sinon la vérification décide.
+                            let blind = game.installed && !engine.catch_up_allowed(game).await.unwrap_or(false);
+                            let held = if blind {
+                                true
+                            } else if game.installed {
                                 backup(engine, game, &mut on_event).await
                             } else {
                                 keep(engine, game, &mut on_event).await
@@ -447,9 +443,23 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
         }
         let waiting = engine.state().queue_len().map(|n| n > 0).unwrap_or(false);
         scheduler.set_waiting(Instant::now(), waiting);
+        // Un jeu ajouté pendant une partie est noté à sa fin, avec le scan de la sauvegarde.
+        if let Some(sync) = sync.as_ref().filter(|_| scheduler.running().is_empty()) {
+            installs.start(Instant::now(), &config, &sync.fingerprint, &scan);
+        }
         tokio::select! {
             () = &mut stop => break,
             () = tokio::time::sleep(config.poll) => {}
+            done = installs.scanned() => {
+                if let Some((print, at, games)) = done {
+                    let appeared = note_installed(state, &games).unwrap_or_default();
+                    if !appeared.is_empty() {
+                        checker.saw_appeared(appeared);
+                        checker.reuse_scan(at, print, games);
+                        scheduler.check_soon(Instant::now());
+                    }
+                }
+            }
             signal = next_signal(&mut signals) => match signal {
                 Some(first) => {
                     let now = Instant::now();
@@ -478,6 +488,42 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                 None => signals = None,
             },
         }
+    }
+}
+
+type Scanned = (u64, Option<(UnixMillis, Vec<DetectedGame>)>);
+
+/// Hors de la boucle : un scan au lancement d'un jeu ne doit pas faire manquer le début de la partie.
+#[derive(Default)]
+struct Installs {
+    next: Option<Instant>,
+    known: Option<u64>,
+    pending: Option<tokio::task::JoinHandle<Scanned>>,
+}
+
+impl Installs {
+    fn start(&mut self, now: Instant, config: &WatchConfig, fingerprint: &Fingerprint, scan: &Scan) {
+        if self.pending.is_some() || self.next.is_some_and(|next| now < next) {
+            return;
+        }
+        self.next = Some(now + config.installs);
+        let (fingerprint, scan, known) = (Arc::clone(fingerprint), Arc::clone(scan), self.known);
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            let print = fingerprint();
+            let games = (known != Some(print)).then(|| (UnixMillis::now(), scan()));
+            (print, games)
+        }));
+    }
+
+    async fn scanned(&mut self) -> Option<(u64, UnixMillis, Vec<DetectedGame>)> {
+        let Some(task) = self.pending.as_mut() else {
+            return std::future::pending().await;
+        };
+        let done = task.await.ok();
+        self.pending = None;
+        let (print, games) = done?;
+        self.known = Some(print);
+        games.map(|(at, games)| (print, at, games))
     }
 }
 
@@ -786,7 +832,7 @@ pub mod registry {
         }
     }
 
-    fn tasklist() -> io::Result<BTreeSet<String>> {
+    pub(crate) fn tasklist() -> io::Result<BTreeSet<String>> {
         let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         let output = Command::new(windows.join("System32").join("tasklist.exe"))
             .args(["/fo", "csv", "/nh"])
@@ -900,62 +946,16 @@ mod tests {
     }
 
     #[test]
-    fn a_game_session_is_seen_in_full_only_if_closed_just_before_and_after() {
+    fn a_closed_game_counts_as_played_once() {
         let start = Instant::now();
         let mut scheduler = Scheduler::new(WatchConfig::default(), start);
         let t = |s: u64| start + Duration::from_secs(s);
-        let w = |s: u64| 1_800_000_000_000 + i64::try_from(s).unwrap() * 1000;
-        let mut at = |s: u64, ids: &[u32]| {
-            scheduler.observe_at(t(s), w(s), set(ids));
-        };
-        at(0, &[]);
-        at(2, &[7]);
-        at(150, &[7]);
-        at(180, &[7]);
-        at(182, &[]);
-        let full = Session {
-            start_ms: w(0),
-            end_ms: w(182),
-            duration_ms: 182_000,
-            complete: true,
-        };
-        assert_eq!(
-            scheduler.take_sessions(7),
-            [full],
-            "fermé vu 2 s avant et 2 s après ; les écarts pendant la partie ne comptent pas"
-        );
-        assert!(scheduler.take_sessions(7).is_empty());
-
-        scheduler.observe_at(t(200), w(200), set(&[]));
-        scheduler.observe_at(t(230), w(230), set(&[9]));
-        scheduler.observe_at(t(232), w(232), set(&[]));
-        assert!(
-            !scheduler.take_sessions(9)[0].complete,
-            "début vu en retard : boucle occupée par un envoi"
-        );
-        scheduler.observe_at(t(240), w(240), set(&[9]));
-        scheduler.observe_at(t(300), w(300), set(&[]));
-        assert!(!scheduler.take_sessions(9)[0].complete, "fin vue en retard");
-        scheduler.observe_at(t(302), w(302), set(&[9]));
-        scheduler.lost_sight();
-        scheduler.observe_at(t(304), w(304), set(&[]));
-        assert!(!scheduler.take_sessions(9)[0].complete, "sonde en échec");
-
-        let mut restarted = Scheduler::new(WatchConfig::default(), t(400));
-        restarted.observe_at(t(400), w(400), set(&[7]));
-        restarted.observe_at(t(402), w(402), set(&[]));
-        assert!(
-            !restarted.take_sessions(7)[0].complete,
-            "app redémarrée pendant la partie"
-        );
-
-        restarted.observe_at(t(404), w(404), set(&[7]));
-        restarted.observe_at(t(406), w(406) + 3 * 3_600_000, set(&[]));
-        let slept = restarted.take_sessions(7)[0];
-        assert!(
-            slept.duration_ms >= 3 * 3_600_000 && !slept.complete,
-            "mise en veille : l'horloge murale compte"
-        );
+        scheduler.observe(t(0), set(&[]));
+        scheduler.observe(t(2), set(&[7]));
+        assert!(scheduler.take_played(7).is_none(), "encore ouvert");
+        scheduler.observe(t(150), set(&[]));
+        assert!(scheduler.take_played(7).is_some());
+        assert!(scheduler.take_played(7).is_none());
     }
 
     #[test]
@@ -1102,6 +1102,12 @@ mod tests {
             truncated: false,
             key_collision: false,
             suggested_key: None,
+            classes: Default::default(),
+            foreign_prefixes: Vec::new(),
+            cloud: Default::default(),
+            pending_prefix: None,
+            shared: Default::default(),
+            incomplete: false,
             aliases: Vec::new(),
         }
     }

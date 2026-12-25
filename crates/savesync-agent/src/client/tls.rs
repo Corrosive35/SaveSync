@@ -11,6 +11,8 @@ use super::ClientError;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Le serveur ferme une connexion inactive au bout de 30 s : la réutiliser juste à ce moment fait échouer la requête.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Default)]
 pub(crate) struct Observed {
@@ -97,6 +99,7 @@ pub(crate) fn pinned_http_client(
         .tls_backend_preconfigured(config)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .user_agent(concat!("SaveSync/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| ClientError::Protocol(format!("client HTTP : {e}")))

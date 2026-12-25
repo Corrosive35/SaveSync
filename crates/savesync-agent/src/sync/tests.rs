@@ -2,8 +2,9 @@ use savesync_core::api::SnapshotSummary;
 use savesync_core::snapshot::Entry;
 use savesync_core::{LogicalPath, Sha256, SnapshotId, SnapshotReason, UnixMillis};
 
-use super::decide::{self, Decision, Guards, Hold, LocalOrigin, LocalSide, ServerSide};
+use super::decide::{self, Decision, Guards, Hold, LocalSide, ServerSide};
 use super::review::other_side;
+use crate::detect::FileClasses;
 
 fn entry(path: &str, content: &[u8]) -> Entry {
     Entry {
@@ -23,19 +24,58 @@ fn local_side_compares_contents_only() {
     let base = vec![entry("<home>/a.sav", b"1"), entry("<home>/b.sav", b"2")];
     let mut touched_dates = base.clone();
     touched_dates[0].mtime_ms = UnixMillis(999);
-    assert_eq!(decide::local_side(&[], Some(&base)), LocalSide::Empty);
-    assert_eq!(decide::local_side(&[], None), LocalSide::Empty);
     assert_eq!(
-        decide::local_side(&touched_dates, Some(&base)),
+        decide::local_side(&[], Some(&base), &FileClasses::default()),
+        LocalSide::Empty
+    );
+    assert_eq!(decide::local_side(&[], None, &FileClasses::default()), LocalSide::Empty);
+    assert_eq!(
+        decide::local_side(&touched_dates, Some(&base), &FileClasses::default()),
         LocalSide::SameAsBase,
         "une date différente seule ne compte pas"
     );
-    assert_eq!(decide::local_side(&base[..1], Some(&base)), LocalSide::Changed);
     assert_eq!(
-        decide::local_side(&[entry("<home>/a.sav", b"x")], Some(&base[..1])),
+        decide::local_side(&base[..1], Some(&base), &FileClasses::default()),
         LocalSide::Changed
     );
-    assert_eq!(decide::local_side(&base, None), LocalSide::Changed, "jamais vu ici");
+    assert_eq!(
+        decide::local_side(
+            &[entry("<home>/a.sav", b"x")],
+            Some(&base[..1]),
+            &FileClasses::default()
+        ),
+        LocalSide::Changed
+    );
+    assert_eq!(
+        decide::local_side(&base, None, &FileClasses::default()),
+        LocalSide::Changed,
+        "jamais vu ici"
+    );
+}
+
+#[test]
+fn a_beta4_base_with_a_log_and_settings_stays_the_same() {
+    let classes = FileClasses::default();
+    let base = vec![
+        entry("<winLocalAppData>/Jeu/Saved/Logs/Jeu.log", b"journal"),
+        entry(
+            "<winLocalAppData>/Jeu/Saved/Config/Windows/GameUserSettings.ini",
+            b"1080p",
+        ),
+        entry("<winLocalAppData>/Jeu/Saved/SaveGames/0.sav", b"partie"),
+    ];
+    let mut local = vec![base[2].clone()];
+    assert_eq!(decide::local_side(&local, Some(&base), &classes), LocalSide::SameAsBase);
+    local.push(entry(
+        "<winLocalAppData>/Jeu/Saved/Config/Windows/GameUserSettings.ini",
+        b"4k",
+    ));
+    assert_eq!(decide::local_side(&local, Some(&base), &classes), LocalSide::SameAsBase);
+    assert_eq!(
+        decide::local_side(&local[1..], Some(&base), &classes),
+        LocalSide::Empty,
+        "un réglage seul n'est pas une partie"
+    );
 }
 
 #[test]
@@ -75,7 +115,7 @@ fn decision_table() {
     ];
     for (local, server, local_is_head, reinstalled, expected) in cases {
         assert_eq!(
-            decide::decide(local, server, local_is_head, reinstalled, LocalOrigin::Unknown),
+            decide::decide(local, server, local_is_head, reinstalled),
             expected,
             "{local:?} / {server:?} / {local_is_head} / réinstallé : {reinstalled}"
         );
@@ -83,53 +123,26 @@ fn decision_table() {
 }
 
 #[test]
-fn changed_without_base_is_split_in_four_cases_in_order() {
+fn guards_also_hold_a_set_aside() {
     use Decision::*;
-    use LocalOrigin as O;
-    let changed =
-        |local_is_head, origin| decide::decide(LocalSide::Changed, ServerSide::Moved, local_is_head, false, origin);
-    assert_eq!(
-        changed(true, O::OnServer),
-        Adopt,
-        "1. contenu = tête, avant tout le reste"
-    );
-    assert_eq!(changed(true, O::NewHere), Adopt);
-    assert_eq!(
-        changed(false, O::OnServer),
-        Recover,
-        "2. une version gardée par le serveur"
-    );
-    assert_eq!(changed(false, O::NewHere), SetAside, "3. jeu neuf ici");
-    assert_eq!(changed(false, O::Unknown), BothChanged, "4. sinon, les deux ont changé");
-    for origin in [O::OnServer, O::NewHere] {
-        for (local, server) in [
-            (LocalSide::Empty, ServerSide::Moved),
-            (LocalSide::SameAsBase, ServerSide::Moved),
-            (LocalSide::Changed, ServerSide::NoVersion),
-            (LocalSide::Changed, ServerSide::SameAsBase),
-        ] {
-            assert_eq!(
-                decide::decide(local, server, false, false, origin),
-                decide::decide(local, server, false, false, O::Unknown),
-                "seule la ligne « changé » face à une tête qui a bougé change : {local:?} {server:?}"
-            );
-        }
-    }
-    let all = Guards {
+    let steam_cloud = Guards {
         steam_cloud: true,
         ..Guards::default()
     };
-    assert_eq!(
-        decide::hold(Recover, all),
-        Some(Hold::SteamCloud),
-        "le cas 2 récupère avec ses conditions"
-    );
-    assert_eq!(
-        decide::hold(SetAside, all),
-        None,
-        "la mise de côté a ses propres critères"
-    );
+    assert_eq!(decide::hold(Recover, steam_cloud), Some(Hold::SteamCloud));
+    assert_eq!(decide::hold(SetAside, steam_cloud), Some(Hold::SteamCloud));
+    let review = Guards {
+        review: true,
+        ..Guards::default()
+    };
+    assert_eq!(decide::hold(SetAside, review), Some(Hold::Review));
+    assert_eq!(decide::hold(BothChanged, review), None);
     assert!(Hold::Installing.is_temporary());
+    assert!(
+        Hold::FirstLinkPending.is_temporary(),
+        "la règle par défaut s'applique au bout de 24 h"
+    );
+    assert!(!Hold::ChoicePending.is_temporary());
 }
 
 #[test]
@@ -141,6 +154,9 @@ fn only_retrieval_can_be_held_and_steam_cloud_first() {
         running: true,
         queued: true,
         unwatched: true,
+        incomplete_scan: true,
+        missing: true,
+        recent_write: true,
     };
     for decision in [
         Decision::Nothing,
@@ -157,12 +173,31 @@ fn only_retrieval_can_be_held_and_steam_cloud_first() {
                 steam_cloud: false,
                 ..all
             },
+            Some(Hold::Missing),
+        ),
+        (
+            Guards {
+                steam_cloud: false,
+                missing: false,
+                ..all
+            },
+            Some(Hold::IncompleteScan),
+        ),
+        (
+            Guards {
+                steam_cloud: false,
+                incomplete_scan: false,
+                missing: false,
+                ..all
+            },
             Some(Hold::Review),
         ),
         (
             Guards {
                 steam_cloud: false,
                 review: false,
+                incomplete_scan: false,
+                missing: false,
                 ..all
             },
             Some(Hold::Disabled),
@@ -188,6 +223,13 @@ fn only_retrieval_can_be_held_and_steam_cloud_first() {
                 ..Guards::default()
             },
             Some(Hold::Unwatched),
+        ),
+        (
+            Guards {
+                recent_write: true,
+                ..Guards::default()
+            },
+            Some(Hold::RecentWrite),
         ),
         (Guards::default(), None),
     ];
@@ -248,4 +290,38 @@ fn the_other_side_is_the_latest_version_outside_the_head_line() {
     assert_eq!(other_side(&pc_again, &both).map(|s| s.id), Some(deck_again.id));
 
     assert_eq!(other_side(&pc, &[pc.clone(), snapshot(1, None, Auto)]), None);
+}
+
+#[test]
+fn the_save_lock_is_probed_only_before_a_retrieval_free_to_write() {
+    use super::{SyncMode, probes_lock};
+    let closed = SyncMode::Background {
+        running: false,
+        reinstalled: false,
+    };
+    for decision in [Decision::Retrieve, Decision::Recover, Decision::SetAside] {
+        assert!(probes_lock(decision, None, closed), "{decision:?}");
+        assert!(probes_lock(decision, None, SyncMode::Answered), "{decision:?}");
+    }
+    for decision in [
+        Decision::Nothing,
+        Decision::Send,
+        Decision::Adopt,
+        Decision::BothChanged,
+    ] {
+        assert!(!probes_lock(decision, None, closed), "{decision:?}");
+    }
+    assert!(!probes_lock(Decision::Retrieve, Some(Hold::Review), closed));
+    assert!(!probes_lock(Decision::Retrieve, Some(Hold::RecentWrite), closed));
+    let running = SyncMode::Background {
+        running: true,
+        reinstalled: false,
+    };
+    assert!(!probes_lock(Decision::Retrieve, None, running));
+    assert!(!probes_lock(
+        Decision::Retrieve,
+        None,
+        SyncMode::BeforeLaunch { reinstalled: false }
+    ));
+    assert!(!probes_lock(Decision::Retrieve, None, SyncMode::Manual));
 }

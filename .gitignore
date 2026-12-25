@@ -18,3 +18,4 @@ Thumbs.db
 /decky/out/
 __pycache__/
 /crates/savesync-app/gen/
+/crates/savesync-app/binaries/

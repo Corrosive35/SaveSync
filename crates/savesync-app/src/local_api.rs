@@ -18,16 +18,19 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 use crate::agent::Agent;
+use crate::agent::launch_options::{CurrentOption, DeckPlan, LaunchOptionsView, PlannedOption};
 use crate::status::StatusView;
 use crate::view::{
-    ActionDone, AsideView, BatchSummary, GameRow, LastRestoreView, PreviewView, RetrievedView, ReviewView, RowState,
-    VersionView,
+    ActionDone, AsideView, BatchSummary, GameRow, LastRestoreView, PlaceView, PreviewView, RetrievedView, ReviewView,
+    RowState, VersionView,
 };
+use savesync_agent::launch::{self, LaunchProgress};
+use savesync_agent::launch_options::LaunchState;
 
 pub const ACCESS_FILE: &str = "local-api.json";
 pub const RECENT_VERSIONS: usize = 5;
 const ACCESS_VERSION: u32 = 1;
-const MAX_BODY: usize = 16 * 1024;
+const MAX_BODY: usize = 256 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const REFUSED: &str = "Accès refusé.";
 
@@ -68,7 +71,7 @@ struct StatusReply {
     #[serde(flatten)]
     status: StatusView,
     app_version: &'static str,
-    launch_option: Option<String>,
+    launch_options: LaunchOptionsView,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +97,7 @@ struct GameReply {
     name: String,
     state: RowState,
     message: Option<String>,
+    last_seen_ms: Option<i64>,
     last_backup_ms: Option<i64>,
     reachable: bool,
     steam_cloud: bool,
@@ -104,6 +108,10 @@ struct GameReply {
     last_restore: Option<LastRestoreView>,
     retrieved: Option<RetrievedView>,
     aside: Option<AsideView>,
+    choice: bool,
+    launch: LaunchState,
+    pending_from: Option<String>,
+    to_confirm: Vec<PlaceView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,7 +190,17 @@ fn router(agent: Arc<Agent>, guard: Arc<Guard>) -> Router {
         .route("/v1/games/{key}/keep", post(keep))
         .route("/v1/games/{key}/aside/take", post(take_aside))
         .route("/v1/games/{key}/aside/forget", post(forget_aside))
+        .route("/v1/games/{key}/choice", post(choose_part))
+        .route("/v1/games/{key}/missing/hide", post(hide_missing))
+        .route("/v1/games/{key}/locations/confirm", post(confirm_place))
+        .route("/v1/diagnostic", post(export_diagnostic))
+        .route("/v1/games/{key}/diagnostic", post(export_game_diagnostic))
         .route("/v1/plans/{id}/apply", post(apply))
+        .route("/v1/launch-options", get(launch_plan))
+        .route("/v1/launch-options/decide", post(launch_decide))
+        .route("/v1/launch-options/applied", post(launch_applied))
+        .route("/v1/games/{key}/launch-option", post(reinstate))
+        .route("/v1/launch/progress", get(launch_progress))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(guard, check))
         .with_state(agent)
@@ -240,8 +258,34 @@ async fn status(State(agent): State<Arc<Agent>>) -> Json<StatusReply> {
     Json(StatusReply {
         status: agent.status(),
         app_version: env!("CARGO_PKG_VERSION"),
-        launch_option: crate::commands::launch_option(),
+        launch_options: agent.launch_options_view(),
     })
+}
+
+async fn launch_plan(State(agent): State<Arc<Agent>>) -> Json<DeckPlan> {
+    Json(agent.deck_plan().await)
+}
+
+async fn launch_decide(
+    State(agent): State<Arc<Agent>>,
+    Json(current): Json<Vec<CurrentOption>>,
+) -> Reply<Vec<PlannedOption>> {
+    reply(agent.deck_decide(current).await)
+}
+
+async fn launch_applied(State(agent): State<Arc<Agent>>, Json(applied): Json<Vec<PlannedOption>>) -> Reply<()> {
+    reply(agent.deck_applied(applied))
+}
+
+async fn reinstate(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<()> {
+    let key = key
+        .parse()
+        .map_err(|_| Refusal(StatusCode::UNPROCESSABLE_ENTITY, crate::text::UNKNOWN_GAME.into()))?;
+    reply(agent.reinstate_launch_option(&key).await)
+}
+
+async fn launch_progress(State(agent): State<Arc<Agent>>) -> Json<Option<LaunchProgress>> {
+    Json(launch::read_progress(agent.data_dir()))
 }
 
 async fn games(State(agent): State<Arc<Agent>>) -> Json<GamesReply> {
@@ -277,6 +321,7 @@ async fn game(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) ->
         name: detail.name,
         state: detail.state,
         message: detail.message,
+        last_seen_ms: detail.last_seen_ms,
         last_backup_ms: detail.last_backup_ms,
         reachable: detail.reachable,
         steam_cloud: detail.steam_cloud,
@@ -285,6 +330,10 @@ async fn game(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) ->
         last_restore: detail.last_restore,
         retrieved: detail.retrieved,
         aside: detail.aside,
+        choice: detail.choice,
+        launch: detail.launch,
+        pending_from: detail.pending_from,
+        to_confirm: detail.to_confirm,
     }))
 }
 
@@ -326,6 +375,63 @@ async fn take_aside(State(agent): State<Arc<Agent>>, Segment(key): Segment<Strin
 
 async fn forget_aside(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ActionDone> {
     reply(agent.forget_aside(&key).await)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartChoice {
+    keep_here: bool,
+}
+
+async fn choose_part(
+    State(agent): State<Arc<Agent>>,
+    Segment(key): Segment<String>,
+    Json(choice): Json<PartChoice>,
+) -> Reply<ActionDone> {
+    reply(agent.choose_part(&key, choice.keep_here).await)
+}
+
+async fn hide_missing(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ActionDone> {
+    reply(agent.hide_missing(&key).await)
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaceChoice {
+    pattern: String,
+}
+
+async fn confirm_place(
+    State(agent): State<Arc<Agent>>,
+    Segment(key): Segment<String>,
+    Json(choice): Json<PlaceChoice>,
+) -> Reply<ActionDone> {
+    reply(agent.confirm_place(&key, &choice.pattern).await)
+}
+
+#[derive(Debug, Serialize)]
+struct DiagnosticReply {
+    path: String,
+}
+
+async fn export_diagnostic(State(agent): State<Arc<Agent>>) -> Reply<DiagnosticReply> {
+    let saved = agent.export_diagnostic(None).await;
+    reply(saved.map(|path| DiagnosticReply {
+        path: path.display().to_string(),
+    }))
+}
+
+async fn export_game_diagnostic(
+    State(agent): State<Arc<Agent>>,
+    Segment(key): Segment<String>,
+) -> Reply<DiagnosticReply> {
+    let game = match crate::agent::games::parse_key(&key) {
+        Ok(game) => game,
+        Err(message) => return reply(Err(message)),
+    };
+    let saved = agent.export_diagnostic(Some(game)).await;
+    reply(saved.map(|path| DiagnosticReply {
+        path: path.display().to_string(),
+    }))
 }
 
 #[cfg(test)]

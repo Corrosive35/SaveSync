@@ -224,6 +224,39 @@ def game_path(key, suffix=""):
     return "/v1/games/" + urllib.parse.quote(key, safe="") + suffix
 
 
+MAX_OPTIONS = 5000
+MAX_OPTION_SIZE = 4096
+MAX_PATTERN = 512
+
+
+def option_list(items, with_original):
+    """Options de lancement venues de l'interface : bornées avant d'atteindre l'app."""
+    if not isinstance(items, list) or len(items) > MAX_OPTIONS:
+        raise Refused("Options de lancement illisibles.")
+    out = []
+    fields = ("options", "original") if with_original else ("options",)
+    for item in items:
+        if not isinstance(item, dict):
+            raise Refused("Options de lancement illisibles.")
+        appid = item.get("appid")
+        if not isinstance(appid, int) or isinstance(appid, bool) or not 0 <= appid < 2**32:
+            raise Refused("Options de lancement illisibles.")
+        clean = {"appid": appid}
+        for field in fields:
+            value = item.get(field)
+            if not isinstance(value, str) or len(value) > MAX_OPTION_SIZE:
+                raise Refused("Options de lancement illisibles.")
+            clean[field] = value
+        out.append(clean)
+    return out
+
+
+def pattern_body(pattern):
+    if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_PATTERN:
+        raise Refused("Cet emplacement n'est plus proposé pour ce jeu.")
+    return {"pattern": pattern}
+
+
 def version_body(version, steam_cloud=False):
     if not isinstance(version, str) or not 0 < len(version) <= 64:
         raise Refused("Cette version n'existe plus sur le serveur.")
@@ -453,6 +486,43 @@ class Plugin:
 
     async def forget_aside(self, key):
         return await self._run(lambda: self.agent.call("POST", game_path(key, "/aside/forget"), timeout=60))
+
+    async def choose_part(self, key, keep_here):
+        body = {"keepHere": keep_here is True}
+        return await self._run(lambda: self.agent.call("POST", game_path(key, "/choice"), body, timeout=1800))
+
+    async def confirm_place(self, key, pattern):
+        return await self._run(
+            lambda: self.agent.call(
+                "POST", game_path(key, "/locations/confirm"), pattern_body(pattern), timeout=1800
+            )
+        )
+
+    async def hide_missing(self, key):
+        return await self._run(lambda: self.agent.call("POST", game_path(key, "/missing/hide"), timeout=60))
+
+    async def export_diagnostic(self, key=None):
+        path = game_path(key, "/diagnostic") if key else "/v1/diagnostic"
+        return await self._run(lambda: self.agent.call("POST", path, timeout=120))
+
+    async def launch_plan(self):
+        return await self._run(lambda: self.agent.call("GET", "/v1/launch-options", timeout=60))
+
+    async def launch_decide(self, current):
+        return await self._run(
+            lambda: self.agent.call("POST", "/v1/launch-options/decide", option_list(current, False), timeout=60)
+        )
+
+    async def launch_applied(self, applied):
+        return await self._run(
+            lambda: self.agent.call("POST", "/v1/launch-options/applied", option_list(applied, True), timeout=60)
+        )
+
+    async def reinstate_launch(self, key):
+        return await self._run(lambda: self.agent.call("POST", game_path(key, "/launch-option"), timeout=60))
+
+    async def launch_progress(self):
+        return await self._run(lambda: self.agent.call("GET", "/v1/launch/progress", timeout=3))
 
     async def start_app(self):
         return await self._run(lambda: self.agent.start())

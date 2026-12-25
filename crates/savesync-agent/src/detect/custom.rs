@@ -5,7 +5,10 @@ use savesync_core::GameKey;
 
 use super::glob::{Collector, collect_files};
 use super::paths::{EnvKind, Environment};
-use super::{Confidence, DetectedGame, FileSet, GameSource, Host, SaveLocation, ScanOptions, ScanReport, ScanWarning};
+use super::{
+    Confidence, DetectedGame, FileClasses, FileSet, GameSource, Host, SaveLocation, ScanOptions, ScanReport,
+    ScanWarning,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CustomGame {
@@ -32,6 +35,7 @@ pub fn detect(custom: &CustomGame, host: &Host, limit: usize, warnings: &mut Vec
     let mut set = FileSet {
         files: BTreeMap::new(),
         truncated: false,
+        skipped: false,
     };
     set.add(collector, &env, Confidence::Manual, &custom.key, warnings);
     if set.truncated {
@@ -58,6 +62,12 @@ pub fn detect(custom: &CustomGame, host: &Host, limit: usize, warnings: &mut Vec
         truncated: set.truncated,
         key_collision: false,
         suggested_key: None,
+        classes: FileClasses::everything(),
+        foreign_prefixes: Vec::new(),
+        cloud: Default::default(),
+        pending_prefix: None,
+        shared: Default::default(),
+        incomplete: set.skipped,
         aliases: Vec::new(),
     }
 }

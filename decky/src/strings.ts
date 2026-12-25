@@ -21,6 +21,27 @@ export const t = {
   stateBusy: 'en cours…',
   stateQueued: 'en attente',
   stateNew: 'pas encore sauvegardé',
+  stateMissing: 'Sauvegarde introuvable sur cet appareil',
+  missingSeen: (date: string) => `Trouvée ici pour la dernière fois le ${date}.`,
+  putBackServer: 'Remettre la partie du serveur',
+  placesHelp:
+    'Emplacements à confirmer : confirmez seulement si vous reconnaissez le dossier de ce jeu. Dans le doute, ne faites rien. Avant de confirmer, mettez SaveSync à jour sur tous vos appareils.',
+  placeFrom: (device: string | null, foundHere: boolean) => {
+    if (!foundHere)
+      return `Proposé par ${device ?? 'un autre de vos appareils'}. Rien n'y est lu ni envoyé avant votre confirmation.`;
+    return device
+      ? `Proposé par ${device}. SaveSync pense aussi que ce jeu y range ses sauvegardes sur cet appareil.`
+      : 'Trouvé sur cet appareil : SaveSync pense que ce jeu y range ses sauvegardes et les sauvegarde déjà. Confirmé, il servira aussi à vos autres appareils.';
+  },
+  confirmPlace: 'Confirmer cet emplacement',
+  confirming: "Confirmation de l'emplacement…",
+  hideMissing: 'Masquer cette alerte',
+  hideMissingHelp: 'Elle reviendra si les sauvegardes réapparaissent puis disparaissent à nouveau.',
+  hiding: "Masquage de l'alerte…",
+  exportDiagnostic: 'Exporter le diagnostic',
+  exporting: 'Export du diagnostic…',
+  diagnosticSaved: (path: string) => `Diagnostic enregistré : ${path}. Vous le trouverez en mode Bureau.`,
+  diagnosticFailed: (error: string) => `Le diagnostic n'a pas pu être enregistré : ${error}.`,
   stateReview: 'À vérifier',
   stateConflict: 'Deux parties différentes',
   waiting: (count: number) =>
@@ -48,28 +69,23 @@ export const t = {
   checkVersion: 'Vérifier cette version',
   retrievedLine: (device: string | null, when: string) =>
     device ? `Récupéré depuis ${device} · ${when}` : `Récupéré · ${when}`,
-  asideFound: (kind: string, modified: string | null) =>
-    kind === 'first_launch'
-      ? 'Les fichiers créés par votre premier lancement sur cet appareil ont été remplacés.'
-      : `Les fichiers d'une ancienne installation trouvés sur cet appareil${modified ? ` (modifiés le ${modified})` : ''} ont été remplacés.`,
-  asideUntil: (until: string) => `Vous pouvez les reprendre jusqu'au ${until}.`,
-  asideInVersions: 'Ils restent dans les versions : vous pouvez les reprendre.',
+  asideFound: (device: string | null, modified: string | null, until: string | null) =>
+    `${device ? `La partie de ${device}` : 'La partie la plus récente'} a été mise en place. Les fichiers qui étaient déjà ici${modified ? `, modifiés le ${modified},` : ''} ${until ? `sont gardés jusqu'au ${until}` : 'restent dans les versions du serveur'}.`,
   takeAside: 'Reprendre ces fichiers',
   taking: 'Reprise des fichiers…',
   closeToTake: 'Fermez le jeu pour reprendre ces fichiers.',
   forgetAside: 'Ne plus les garder',
-  takeTitle: (kind: string) =>
-    kind === 'first_launch'
-      ? 'Reprendre les fichiers de votre premier lancement ?'
-      : "Reprendre les fichiers trouvés à l'installation ?",
+  takeTitle: 'Reprendre les fichiers qui étaient sur cet appareil ?',
   takeBody:
     "Ils deviendront votre partie sur cet appareil, puis sur vos autres appareils. La partie actuelle reste dans les versions : rien n'est supprimé.",
   takeEndsReview:
     'Ce jeu attend aussi votre choix entre deux parties : reprendre ces fichiers y met fin, les deux parties restent dans les versions.',
-  forgetTitle: (kind: string) =>
-    kind === 'first_launch'
-      ? 'Ne plus garder les fichiers de votre premier lancement ?'
-      : "Ne plus garder les fichiers trouvés à l'installation ?",
+  forgetTitle: 'Ne plus garder les fichiers qui étaient sur cet appareil ?',
+  choiceText: (game: string) =>
+    `Cet appareil a une partie de ${game} qui n'est pas sur le serveur. Laquelle voulez-vous continuer ?`,
+  choiceServer: 'Garder la partie du serveur',
+  choiceHere: 'Garder celle de cet appareil',
+  choosing: 'Mise en place de votre choix…',
   forgetCopy: (size: string | null) =>
     `La copie de ces fichiers que SaveSync garde sur cet appareil${size ? ` (${size})` : ''} sera effacée. Votre partie actuelle n'est pas touchée.`,
   forgetStillThere: 'Ils restent dans les versions du serveur, qui pourra les effacer au fil des nouvelles sauvegardes.',
@@ -109,17 +125,23 @@ export const t = {
   keepOther:
     "Les fichiers de cet appareil sont copiés avant d'être remplacés : « Annuler la restauration » les remet en place. L'autre partie reste dans les versions.",
 
-  launchTitle: 'Option de lancement Steam',
-  launchHelp: 'Pour récupérer la dernière partie juste avant de jouer, même si SaveSync est fermé.',
-  launchAdd: "Ajouter l'option de lancement",
-  launchUpdate: "Mettre à jour l'option de lancement",
-  launchActive: "L'option de lancement SaveSync est en place pour ce jeu.",
-  launchConfirm: 'Les options de lancement de ce jeu deviendront :',
-  launchApply: 'Appliquer',
-  launchDone: 'Option de lancement ajoutée.',
-  launchManual: (line: string) =>
-    `Dans les propriétés du jeu, Général › Options de lancement, saisissez : ${line}`,
-  launchNonSteam: "Pour ce jeu, ajoutez l'option de lancement depuis SaveSync, en mode Bureau.",
+  // Récupération au lancement.
+  launchTitle: 'Récupération au lancement',
+  launchActive: 'Active',
+  launchRefused: 'Retirée dans Steam : SaveSync ne la remet pas sans vous.',
+  launchReinstate: 'Remettre',
+  launchSteamCloud: 'Steam Cloud récupère déjà ce jeu au lancement.',
+  launchSandboxed: 'Indisponible avec Steam installé en Flatpak ou en Snap. Ce jeu reste sauvegardé à sa fermeture.',
+  launchWaiting: "Pas encore active : SaveSync s'en charge.",
+  launchOff: 'Réglage désactivé. Il se change dans SaveSync, en mode Bureau.',
+  launchInfo:
+    'SaveSync ajoute une option de lancement à vos jeux Steam pour récupérer votre dernière partie avant de jouer. Vos options existantes sont gardées. Pour tout retirer : SaveSync, en mode Bureau.',
+  understood: 'Compris',
+  launchToast: (device: string | null, game: string) =>
+    `Récupération de la partie de ${device ?? 'votre autre appareil'} avant de lancer « ${game} »…`,
+  launchFailed: (game: string, device: string | null, reason: string) =>
+    `« ${game} » démarre sans la partie de ${device ?? 'votre autre appareil'} : ${reason}. Rien n'est perdu.`,
+  pendingTitle: (device: string | null) => `Partie de ${device ?? 'votre autre appareil'} en attente`,
 
   toastReview: (name: string) => `Deux parties différentes de « ${name} » : choisissez celle à garder.`,
   toastError: (name: string, message: string | null) =>

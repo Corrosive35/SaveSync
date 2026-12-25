@@ -6,9 +6,11 @@ use std::time::SystemTime;
 
 use savesync_agent::client::{ServerAddress, ServerClient, probe};
 use savesync_agent::detect::{Fetched, LinuxDirs, ManifestFetcher};
+use savesync_agent::engine::ARCHIVE_LABEL;
 use savesync_agent::engine::watch::NoProbe;
 use savesync_agent::sync::{Checker, Syncer, note_installed};
-use savesync_core::api::{ListSnapshotsQuery, PairingRequestList};
+use savesync_core::api::{ListSnapshotsQuery, PairingRequestList, UpdateGameRequest};
+use savesync_core::save_location::{LocationSource, NewSaveLocation, SaveLocationKind, SavePattern};
 use savesync_core::{SnapshotReason, UnixMillis};
 use savesync_server::{Config, RunningServer};
 use tempfile::TempDir;
@@ -88,6 +90,12 @@ impl Fixture {
         );
         write_old(&steam.join("config/loginusers.vdf"), users.as_bytes());
         fs::create_dir_all(steam.join("userdata/12345")).unwrap();
+        write_old(
+            &steam.join("appcache/appinfo.vdf"),
+            &[
+                0x29, 0x44, 0x56, 0x07, 1, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
         let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"504230\"\n\t\"name\"\t\t\"Celeste\"\n\t\"installdir\"\t\t\
                    \"Celeste\"\n\t\"StateFlags\"\t\t\"4\"\n}\n";
         write_old(&steam.join("steamapps/appmanifest_504230.acf"), acf.as_bytes());
@@ -123,6 +131,7 @@ impl Fixture {
                 catch_up: Duration::from_secs(3600),
                 retry: Duration::from_millis(200),
                 check: Duration::from_millis(300),
+                installs: Duration::from_millis(100),
             },
         }
     }
@@ -399,6 +408,130 @@ async fn linked_agent(fixture: &Fixture, server: &RunningServer, name: &str) -> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_place_found_by_another_device_is_confirmed_from_the_game_page() {
+    let pc_fixture = Fixture::new();
+    let deck_fixture = Fixture::new();
+    let server = start_server(&pc_fixture.root.path().join("server"), None).await;
+    let (pc, _) = linked_agent(&pc_fixture, &server, "PC Salon").await;
+    pc.first_run().await.unwrap();
+    assert_eq!(pc.backup_all().await.unwrap().done, 1);
+    pc.finish_first_run().unwrap();
+    let pattern = "<home>/Celeste Extra/*.sav";
+    let request = UpdateGameRequest {
+        add_save_locations: Some(vec![NewSaveLocation {
+            pattern: SavePattern::parse(pattern).unwrap(),
+            kind: SaveLocationKind::Save,
+            source: LocationSource::Manifest,
+            confirmed: true,
+        }]),
+        ..UpdateGameRequest::default()
+    };
+    let key: GameKey = CELESTE.parse().unwrap();
+    let engine = pc.engine().unwrap();
+    engine.client().update_game(&key, &request).await.unwrap();
+
+    let (deck, _) = linked_agent(&deck_fixture, &server, "Steam Deck").await;
+    deck.first_run().await.unwrap();
+    deck.finish_first_run().unwrap();
+    let extra = deck_fixture.home.join("Celeste Extra/1.sav");
+    write_old(&extra, b"extra du Deck");
+    let mut detail = deck.game_detail(CELESTE).await.unwrap();
+    for _ in 0..100 {
+        if !detail.to_confirm.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        deck.scan_now();
+        detail = deck.game_detail(CELESTE).await.unwrap();
+    }
+    assert_eq!(detail.to_confirm.len(), 1, "{:?}", detail.to_confirm);
+    let place = &detail.to_confirm[0];
+    assert_eq!(place.pattern, pattern);
+    assert_eq!(place.device_name.as_deref(), Some("PC Salon"));
+    assert_eq!(
+        PathBuf::from(&place.path),
+        deck_fixture.home.join("Celeste Extra").join("*.sav")
+    );
+    assert!(detail.locations.iter().all(|l| !l.logical.contains("Extra")));
+
+    assert_eq!(
+        deck.confirm_place(CELESTE, "<home>/Autre/*.sav").await.unwrap_err(),
+        text::PLACE_GONE
+    );
+    deck.confirm_place(CELESTE, pattern).await.unwrap();
+    let detail = deck.game_detail(CELESTE).await.unwrap();
+    assert!(detail.to_confirm.is_empty());
+    assert!(detail.locations.iter().any(|l| l.logical.contains("Extra")));
+    assert_eq!(fs::read(&extra).unwrap(), b"extra du Deck");
+}
+
+async fn wait_for_place(agent: &Arc<Agent>) -> bool {
+    for _ in 0..100 {
+        agent.scan_now();
+        if !agent.game_detail(CELESTE).await.unwrap().to_confirm.is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// La dernière partie d'abord, puis le nouvel emplacement, sans attendre la vérification suivante.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_confirmed_after_the_head_moved_is_filled_at_once() {
+    let pc_fixture = Fixture::new();
+    let deck_fixture = Fixture::new();
+    let server = start_server(&pc_fixture.root.path().join("server"), None).await;
+    let (pc, _) = linked_agent(&pc_fixture, &server, "PC Salon").await;
+    pc.first_run().await.unwrap();
+    pc.backup_all().await.unwrap();
+    pc.finish_first_run().unwrap();
+    let pattern = "<home>/Celeste Extra/*.sav";
+    let request = UpdateGameRequest {
+        add_save_locations: Some(vec![NewSaveLocation {
+            pattern: SavePattern::parse(pattern).unwrap(),
+            kind: SaveLocationKind::Save,
+            source: LocationSource::Manifest,
+            confirmed: true,
+        }]),
+        ..UpdateGameRequest::default()
+    };
+    let key: GameKey = CELESTE.parse().unwrap();
+    let engine = pc.engine().unwrap();
+    engine.client().update_game(&key, &request).await.unwrap();
+    let extra = |fixture: &Fixture| fixture.home.join("Celeste Extra/1.sav");
+    write_old(&extra(&pc_fixture), b"extra 1");
+    assert!(wait_for_place(&pc).await);
+    pc.confirm_place(CELESTE, pattern).await.unwrap();
+    pc.backup_game(CELESTE).await.unwrap();
+
+    let (deck, _) = linked_agent(&deck_fixture, &server, "Steam Deck").await;
+    deck.first_run().await.unwrap();
+    deck.backup_all().await.unwrap();
+    deck.finish_first_run().unwrap();
+    assert!(wait_for_place(&deck).await);
+    deck.state().set_auto_retrieve(false).unwrap();
+    write_old(&pc_fixture.save(), b"chapitre 2");
+    write_old(&extra(&pc_fixture), b"extra 2, plus grand");
+    pc.backup_game(CELESTE).await.unwrap();
+    assert!(!extra(&deck_fixture).exists());
+
+    deck.state().set_auto_retrieve(true).unwrap();
+    deck.confirm_place(CELESTE, pattern).await.unwrap();
+    wait_for("nouvel emplacement", || {
+        (fs::read(extra(&deck_fixture)).ok()? == b"extra 2, plus grand").then_some(())
+    })
+    .await;
+    assert_eq!(fs::read(deck_fixture.save()).unwrap(), b"chapitre 2");
+    assert!(
+        versions(&deck)
+            .await
+            .iter()
+            .all(|v| v.reason != SnapshotReason::Conflict)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn another_device_saves_are_retrieved_and_two_games_resolved() {
     let pc_fixture = Fixture::new();
     let deck_fixture = Fixture::new();
@@ -528,6 +661,35 @@ async fn another_device_saves_are_retrieved_and_two_games_resolved() {
             .unwrap_err(),
         text::LABEL_TOO_LONG
     );
+    assert_eq!(
+        pc.update_version(CELESTE, &first, None, Some(ARCHIVE_LABEL.into()))
+            .await
+            .unwrap_err(),
+        text::ARCHIVE_LABEL_FIXED
+    );
+    write_old(&pc_fixture.save(), b"chapitre 4 sous Steam Cloud");
+    let mut game = pc
+        .scan_now()
+        .into_iter()
+        .find(|g| g.key.to_string() == CELESTE)
+        .unwrap();
+    game.steam_cloud = true;
+    let engine = pc.engine().unwrap();
+    engine.backup(&game, SnapshotReason::Auto).await.unwrap();
+    let archive = versions(&pc).await[0].clone();
+    assert_eq!(archive.label.as_deref(), Some(ARCHIVE_LABEL));
+    assert_eq!(
+        pc.update_version(CELESTE, &archive.id.to_string(), None, Some("ma partie".into()))
+            .await
+            .unwrap_err(),
+        text::ARCHIVE_LABEL_FIXED,
+        "le marqueur d'archive ne se renomme pas"
+    );
+    let pinned = pc
+        .update_version(CELESTE, &archive.id.to_string(), Some(true), None)
+        .await
+        .unwrap();
+    assert!(pinned.pinned, "l'épingle reste possible");
     pc.shutdown();
     deck.shutdown();
     server.shutdown().await.unwrap();
@@ -562,6 +724,8 @@ async fn two_different_games_are_announced_once_until_the_choice_is_made() {
     };
     let conflict = |seq: u64| {
         Ok(BackupOutcome::Sent(Box::new(savesync_agent::engine::SentVersion {
+            restarted: false,
+            session: None,
             snapshot: summary(seq),
             needs_review: true,
             blobs_sent: 1,
@@ -594,6 +758,7 @@ async fn two_different_games_are_announced_once_until_the_choice_is_made() {
         snapshot_count: 5,
         needs_review: false,
         keep_last: 20,
+        save_locations: Vec::new(),
     };
     still.forget_resolved_reviews(&[resolved]);
     still.record_backup(&celeste, "Celeste", conflict(6), Origin::Auto);
@@ -643,6 +808,11 @@ pub(crate) struct Leftovers {
 
 /// Le Deck garde les fichiers d'une ancienne installation de Celeste ; Celeste vient d'y être réinstallé.
 pub(crate) async fn deck_with_leftovers() -> Leftovers {
+    leftovers_on_deck(true).await
+}
+
+/// `answered` : la question de la première liaison a eu sa réponse par défaut, puis une vérification a eu lieu.
+async fn leftovers_on_deck(answered: bool) -> Leftovers {
     let pc_fixture = Fixture::new();
     let server = start_server(&pc_fixture.root.path().join("server"), None).await;
     let (pc, _) = linked_agent(&pc_fixture, &server, "PC Salon").await;
@@ -671,6 +841,19 @@ pub(crate) async fn deck_with_leftovers() -> Leftovers {
     .unwrap();
     note_installed(deck.state(), &deck.scan_now()).unwrap();
     fs::write(&manifest, acf).unwrap();
+    if !answered {
+        return Leftovers {
+            _pc_fixture: pc_fixture,
+            deck_fixture,
+            _server: server,
+            deck,
+            events,
+            report: None,
+        };
+    }
+    deck.state()
+        .set_first_link_choice(savesync_agent::state::FirstLinkChoice::Server)
+        .unwrap();
 
     let engine = deck.engine().unwrap();
     let syncer = Syncer::new(&engine, deck_fixture.host(), idle());
@@ -686,6 +869,41 @@ pub(crate) async fn deck_with_leftovers() -> Leftovers {
         events,
         report: Some(report),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_link_question_lists_the_games_and_the_default_answer_sets_them_aside() {
+    let fx = leftovers_on_deck(false).await;
+    let FirstRunView::Question { games, .. } = fx.deck.first_run().await.unwrap() else {
+        panic!("question attendue");
+    };
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].name, "Celeste");
+    assert_eq!(games[0].server_device.as_deref(), Some("PC Salon"));
+    assert!(games[0].here_ms.is_some());
+    let summary = fx.deck.answer_first_link(false).await.unwrap();
+    assert_eq!((summary.done, summary.failed.len()), (1, 0));
+    assert!(
+        fx.events.notes.lock().unwrap().is_empty(),
+        "l'écran de fin résume, pas de notification"
+    );
+    assert!(fx.deck.state().set_aside(&CELESTE.parse().unwrap()).unwrap().is_some());
+    assert!(
+        !matches!(fx.deck.first_run().await.unwrap(), FirstRunView::Question { .. }),
+        "jamais reposée"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeping_the_parts_of_this_device_at_the_first_link_sends_them_over_the_head() {
+    let fx = leftovers_on_deck(false).await;
+    let summary = fx.deck.answer_first_link(true).await.unwrap();
+    assert_eq!(summary.done, 1);
+    let engine = fx.deck.engine().unwrap();
+    let game = engine.client().game(&CELESTE.parse().unwrap()).await.unwrap().unwrap();
+    assert!(!game.needs_review, "parent = tête : pas de conflit");
+    assert_eq!(game.head.unwrap().device_name.as_deref(), Some("Steam Deck"));
+    assert!(fx.deck.state().set_aside(&CELESTE.parse().unwrap()).unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -713,15 +931,15 @@ async fn leftovers_found_at_installation_get_a_card_one_notification_and_can_be_
     assert_eq!(
         *fx.events.notes.lock().unwrap(),
         [
-            "« Celeste » : partie récupérée depuis PC Salon. Les fichiers d'une ancienne installation sont gardés : \
-          vous pouvez les reprendre depuis sa fiche."
+            "Celeste : partie de PC Salon récupérée. Les fichiers qui étaient ici sont gardés : vous pouvez les \
+             reprendre depuis sa fiche."
         ],
         "une seule notification, à la place de « partie récupérée »"
     );
 
     let detail = fx.deck.game_detail(CELESTE).await.unwrap();
     let aside = detail.aside.clone().expect("carte de la fiche");
-    assert_eq!(aside.kind, "leftovers");
+    assert_eq!(aside.from_device.as_deref(), Some("PC Salon"));
     assert!(aside.copy_present && !aside.game_running);
     assert_eq!(aside.copy_size, Some(b"ancienne installation".len() as u64));
     assert_eq!(aside.version_present, Some(true));
@@ -768,4 +986,267 @@ async fn leftovers_no_longer_kept_leave_the_version_alone() {
         "un appareil ne supprime pas de version"
     );
     assert_eq!(fx.deck.forget_aside(CELESTE).await.unwrap_err(), text::ASIDE_NONE);
+}
+
+/// La carte « Choisir » est une réponse : même un jeu sans sonde reçoit la partie du serveur, sans conflit.
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_the_server_part_puts_it_in_place_for_a_game_without_probe() {
+    let pc_fixture = Fixture::new();
+    let server = start_server(&pc_fixture.root.path().join("server"), None).await;
+    let (pc, _) = linked_agent(&pc_fixture, &server, "PC Salon").await;
+    let pc_folder = pc_fixture.root.path().join("Jeux/Saves");
+    write_old(&pc_folder.join("slot1.sav"), b"partie du PC");
+    let key = savesync_agent::custom::add(pc.state(), &pc_fixture.host(), "Petit Jeu Indé", &pc_folder, &[], &[])
+        .unwrap()
+        .game
+        .key;
+    let engine = pc.engine().unwrap();
+    let games = pc.scan_now();
+    let game = games.iter().find(|g| g.key == key).unwrap();
+    assert!(matches!(
+        engine.backup(game, SnapshotReason::Manual).await.unwrap(),
+        BackupOutcome::Sent(_)
+    ));
+
+    let deck_fixture = Fixture::new();
+    let deck_folder = deck_fixture.root.path().join("Jeux/Saves");
+    write_old(&deck_folder.join("slot1.sav"), b"reste d'une ancienne installation");
+    let (deck, _) = linked_agent(&deck_fixture, &server, "Steam Deck").await;
+    let list = deck.engine().unwrap().client().games().await.unwrap().games;
+    savesync_agent::custom::add(
+        deck.state(),
+        &deck_fixture.host(),
+        "Petit Jeu Indé",
+        &deck_folder,
+        &list,
+        &deck.scan_now(),
+    )
+    .unwrap();
+    deck.state()
+        .set_setting("sync.choices", &serde_json::to_string(&[key.to_string()]).unwrap())
+        .unwrap();
+
+    let done = deck.choose_part(&key.to_string(), false).await.unwrap();
+    assert_eq!(done.message, text::CHOICE_SERVER);
+    assert_eq!(fs::read(deck_folder.join("slot1.sav")).unwrap(), b"partie du PC");
+    let set = deck.state().set_aside(&key).unwrap().unwrap();
+    assert!(set.copy.is_some_and(|copy| copy.exists()), "copie gardée ici");
+    let summary = deck.engine().unwrap().client().game(&key).await.unwrap().unwrap();
+    assert!(!summary.needs_review, "aucun conflit");
+}
+
+/// Joué ici : « Celles du serveur » garde les deux parties et le dit.
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_the_server_part_after_playing_here_keeps_both_parts() {
+    let pc_fixture = Fixture::new();
+    let server = start_server(&pc_fixture.root.path().join("server"), None).await;
+    let (pc, _) = linked_agent(&pc_fixture, &server, "PC Salon").await;
+    let pc_folder = pc_fixture.root.path().join("Jeux/Saves");
+    write_old(&pc_folder.join("slot1.sav"), b"partie du PC");
+    let key = savesync_agent::custom::add(pc.state(), &pc_fixture.host(), "Petit Jeu Indé", &pc_folder, &[], &[])
+        .unwrap()
+        .game
+        .key;
+    let engine = pc.engine().unwrap();
+    let games = pc.scan_now();
+    let game = games.iter().find(|g| g.key == key).unwrap();
+    assert!(matches!(
+        engine.backup(game, SnapshotReason::Manual).await.unwrap(),
+        BackupOutcome::Sent(_)
+    ));
+
+    let deck_fixture = Fixture::new();
+    let deck_folder = deck_fixture.root.path().join("Jeux/Saves");
+    write_old(&deck_folder.join("slot1.sav"), b"reste d'une ancienne installation");
+    let (deck, _) = linked_agent(&deck_fixture, &server, "Steam Deck").await;
+    let list = deck.engine().unwrap().client().games().await.unwrap().games;
+    savesync_agent::custom::add(
+        deck.state(),
+        &deck_fixture.host(),
+        "Petit Jeu Indé",
+        &deck_folder,
+        &list,
+        &deck.scan_now(),
+    )
+    .unwrap();
+    deck.state()
+        .set_setting("sync.choices", &serde_json::to_string(&[key.to_string()]).unwrap())
+        .unwrap();
+
+    deck.state().note_played_here(&key).unwrap();
+    let done = deck.choose_part(&key.to_string(), false).await.unwrap();
+    assert_eq!(done.message, text::CHOICE_BOTH_KEPT);
+    assert_eq!(
+        fs::read(deck_folder.join("slot1.sav")).unwrap(),
+        b"reste d'une ancienne installation",
+        "rien d'écrasé"
+    );
+    assert!(deck.state().set_aside(&key).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_options_state_reads_without_blocking() {
+    let fixture = Fixture::new();
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::new(Recorder::default()) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    agent.games(true).await;
+    // Un fil à part : un verrou repris par lui-même ferait échouer le test au lieu de le bloquer.
+    let reader = Arc::clone(&agent);
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || drop(sent.send(reader.launch_options_view())));
+    let view = received
+        .recv_timeout(Duration::from_secs(10))
+        .expect("lecture de l'état de l'option de lancement bloquée");
+    assert!(!view.enabled, "coupé par défaut");
+    assert!(view.offer && !view.sandboxed);
+    assert!(!view.launcher_missing, "rien à installer tant que le réglage est coupé");
+    assert_eq!((view.waiting, view.active), (0, 0));
+}
+
+const LAUNCH_CONFIG: &str = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\
+                             \t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"504230\"\n\t\t\t\t\t{\n\
+                             \t\t\t\t\t\t\"LaunchOptions\"\t\t\"-novid\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+
+/// Steam fermé et ouvert sont simulés : la liste des processus de la machine n'est pas lue.
+async fn launch_agent(fixture: &Fixture) -> (Arc<Agent>, PathBuf) {
+    let config = fixture.steam.join("userdata/12345/config/localconfig.vdf");
+    write_old(&config, LAUNCH_CONFIG.as_bytes());
+    let recorder = Arc::new(Recorder::default()) as Arc<dyn Events>;
+    let agent = Agent::new(fixture.config(), recorder, Handle::current()).unwrap();
+    steam(&agent, false);
+    agent.games(true).await;
+    (agent, config)
+}
+
+fn steam(agent: &Arc<Agent>, open: bool) {
+    let probe: fn() -> bool = if open { || true } else { || false };
+    agent.lock().launch.steam_open = launch_options::SteamOpen(probe);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_the_launch_option_off_gives_steam_back_as_it_was() {
+    let fixture = Fixture::new();
+    let (agent, config) = launch_agent(&fixture).await;
+    let read = || fs::read_to_string(&config).unwrap();
+    agent.set_auto_options(true).await.unwrap();
+    assert!(read().contains("savesync-run"));
+    let view = agent.launch_options_view();
+    assert!(view.enabled && !view.offer && !view.removing && !view.launcher_missing);
+    assert_eq!((view.waiting, view.active), (0, 1));
+
+    steam(&agent, true);
+    agent.set_auto_options(false).await.unwrap();
+    assert!(read().contains("savesync-run"), "Steam est ouvert");
+    let view = agent.launch_options_view();
+    assert!(view.removing && !view.enabled && !view.offer);
+    steam(&agent, false);
+    agent.finish_removal().await;
+    assert_eq!(read(), LAUNCH_CONFIG);
+    assert!(!agent.launch_options_view().removing);
+
+    agent.set_auto_options(true).await.unwrap();
+    steam(&agent, true);
+    let refused = agent.remove_launch_options().await;
+    assert_eq!(refused, Err(text::LAUNCH_STEAM_OPEN.to_owned()));
+    assert!(agent.state().auto_options().unwrap(), "rien n'a changé");
+    steam(&agent, false);
+    assert_eq!(agent.remove_launch_options().await, Ok(1));
+    assert_eq!(read(), LAUNCH_CONFIG);
+    assert_eq!(agent.state().auto_options_choice().unwrap(), Some(false));
+
+    // Désinstallation abandonnée après le retrait, app restée ouverte.
+    agent.state().set_options_paused(true).unwrap();
+    assert!(agent.apply_launch_options().await.is_none());
+    agent.set_auto_options(true).await.unwrap();
+    assert!(read().contains("savesync-run"), "recocher lève la pause");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steam_file_that_cannot_be_changed_is_shown() {
+    let fixture = Fixture::new();
+    let (agent, config) = launch_agent(&fixture).await;
+    let mut bytes = LAUNCH_CONFIG.as_bytes().to_vec();
+    bytes.extend_from_slice(b"// Jos\xc3\n");
+    fs::write(&config, &bytes).unwrap();
+    agent.set_auto_options(true).await.unwrap();
+    assert!(agent.launch_options_view().unreadable);
+    let games = agent.games(false).await;
+    let game = games.iter().find(|g| g.key.to_string() == CELESTE).unwrap();
+    assert_eq!(
+        agent.launch_state(game),
+        savesync_agent::launch_options::LaunchState::Unreadable
+    );
+    assert_eq!(fs::read(&config).unwrap(), bytes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn game_mode_only_confirms_what_was_proposed() {
+    let fixture = Fixture::new();
+    let (agent, config) = launch_agent(&fixture).await;
+    let current = |options: &str| {
+        vec![launch_options::CurrentOption {
+            appid: 504_230,
+            options: options.to_owned(),
+        }]
+    };
+    assert!(agent.deck_decide(current("-novid")).await.unwrap().is_empty(), "coupé");
+    let plan = agent.deck_plan().await;
+    assert!(!plan.enabled && !plan.removing);
+
+    steam(&agent, true);
+    agent.set_auto_options(true).await.unwrap();
+    assert_eq!(fs::read_to_string(&config).unwrap(), LAUNCH_CONFIG);
+    let mut planned = agent.deck_decide(current("-novid")).await.unwrap();
+    assert_eq!(planned.len(), 1);
+    let ours = planned[0].options.clone();
+    assert!(ours.ends_with(" %command% -novid"), "{ours}");
+    let forged = launch_options::PlannedOption {
+        appid: 10,
+        original: "rm -rf ~".into(),
+        options: "rm -rf ~".into(),
+    };
+    planned[0].original = "autre chose".into();
+    planned.push(forged);
+    agent.deck_applied(planned).unwrap();
+    let rows = agent.state().launch_options().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].appid, rows[0].original.as_str()), (504_230, "-novid"));
+
+    agent.set_auto_options(false).await.unwrap();
+    let plan = agent.deck_plan().await;
+    assert!(plan.removing && plan.appids.contains(&504_230));
+    let planned = agent.deck_decide(current(&ours)).await.unwrap();
+    assert_eq!(planned[0].options, "-novid");
+    agent.deck_applied(planned).unwrap();
+    assert!(agent.state().launch_options().unwrap().is_empty());
+    agent.finish_removal().await;
+    assert!(!agent.launch_options_view().removing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_game_prevents_restarting_steam() {
+    let fixture = Fixture::new();
+    let (agent, _) = launch_agent(&fixture).await;
+    agent.state().set_auto_options(true).unwrap();
+    let applied = agent.activate_launch_options_now().await.unwrap();
+    assert_eq!(applied.written, 1, "Steam fermé : rien à fermer ni à relancer");
+
+    let mut config = fixture.config();
+    config.probe = || Box::new(BusyProbe);
+    let busy = Agent::new(config, Arc::new(Recorder::default()), Handle::current()).unwrap();
+    busy.games(true).await;
+    let refused = busy.activate_launch_options_now().await;
+    assert_eq!(refused, Err(text::LAUNCH_GAME_OPEN.to_owned()));
+}
+
+struct BusyProbe;
+
+impl GameProbe for BusyProbe {
+    fn running(&mut self) -> std::io::Result<BTreeSet<u32>> {
+        Ok(BTreeSet::from([504_230]))
+    }
 }

@@ -274,3 +274,129 @@ async fn a_game_started_outside_steam_is_never_written_while_it_runs() {
     assert_eq!(fs::read(saves.join("save.sav")).unwrap(), b"partie du PC");
     stop(server).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_added_by_hand_and_played_here_since_the_link_keeps_both_parts() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let pc = link(&server, "PC Salon").await;
+    let pc_host = host(&root.path().join("pc/home"));
+    let pc_folder = root.path().join("pc/Saves");
+    write_old(&pc_folder.join("slot1.sav"), b"partie du PC");
+    let key = custom::add(&pc.state, &pc_host, "Petit Jeu Indé", &pc_folder, &[], &[])
+        .unwrap()
+        .game
+        .key;
+    let games = scan_device(&pc_host, &pc.state);
+    sent(
+        pc.engine
+            .backup(find(&games, &key.to_string()), SnapshotReason::Manual)
+            .await
+            .unwrap(),
+    );
+
+    let deck = link(&server, "Steam Deck").await;
+    let deck_host = host(&root.path().join("deck/home"));
+    let deck_folder = root.path().join("deck/Saves");
+    let list = deck.engine.client().games().await.unwrap().games;
+    let deck_games = scan_device(&deck_host, &deck.state);
+    fs::create_dir_all(&deck_folder).unwrap();
+    custom::add(
+        &deck.state,
+        &deck_host,
+        "Petit Jeu Indé",
+        &deck_folder,
+        &list,
+        &deck_games,
+    )
+    .unwrap();
+    fs::write(deck_folder.join("slot1.sav"), b"5 h de jeu sur le Deck").unwrap();
+
+    let deck_games = scan_device(&deck_host, &deck.state);
+    let outcome = deck
+        .engine
+        .backup(find(&deck_games, &key.to_string()), SnapshotReason::Auto)
+        .await
+        .unwrap();
+    let played = sent(outcome);
+    assert!(
+        played.needs_review,
+        "partie jouée ici sans sonde de session : envoyée en conflit, pas laissée en examen"
+    );
+    assert_eq!(
+        fs::read(deck_folder.join("slot1.sav")).unwrap(),
+        b"5 h de jeu sur le Deck"
+    );
+    assert_eq!(versions(&deck, &key.to_string()).await.len(), 2);
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_answer_puts_the_part_of_a_game_without_probe_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let pc = link(&server, "PC Salon").await;
+    let pc_host = host(&root.path().join("pc/home"));
+    let pc_folder = root.path().join("pc/Saves");
+    write_old(&pc_folder.join("slot1.sav"), b"partie du PC");
+    let key = custom::add(&pc.state, &pc_host, "Petit Jeu Indé", &pc_folder, &[], &[])
+        .unwrap()
+        .game
+        .key;
+    let games = scan_device(&pc_host, &pc.state);
+    sent(
+        pc.engine
+            .backup(find(&games, &key.to_string()), SnapshotReason::Manual)
+            .await
+            .unwrap(),
+    );
+
+    let deck_folder = root.path().join("deck/Saves");
+    write_old(&deck_folder.join("slot1.sav"), b"reste d'une ancienne installation");
+    let deck = link(&server, "Steam Deck").await;
+    let deck_host = host(&root.path().join("deck/home"));
+    let list = deck.engine.client().games().await.unwrap().games;
+    let deck_games = scan_device(&deck_host, &deck.state);
+    custom::add(
+        &deck.state,
+        &deck_host,
+        "Petit Jeu Indé",
+        &deck_folder,
+        &list,
+        &deck_games,
+    )
+    .unwrap();
+    let deck_games = scan_device(&deck_host, &deck.state);
+    let game = find(&deck_games, &key.to_string());
+    let syncer = Syncer::new(&deck.engine, deck_host.clone(), idle());
+
+    let outcome = syncer
+        .sync_game(game, Some(&summary(&deck, &key).await), BACKGROUND)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SyncOutcome::Held(Hold::Unwatched)), "{outcome:?}");
+    assert!(
+        !deck.state.played_here(&key).unwrap(),
+        "une attente, pas une cause durable"
+    );
+
+    let outcome = syncer
+        .sync_game(game, Some(&summary(&deck, &key).await), SyncMode::Answered)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, SyncOutcome::Retrieved(done) if done.aside.is_some()),
+        "{outcome:?}"
+    );
+    assert_eq!(fs::read(deck_folder.join("slot1.sav")).unwrap(), b"partie du PC");
+    let set = deck.state.set_aside(&key).unwrap().unwrap();
+    assert!(set.copy.is_some_and(|copy| copy.exists()), "copie gardée ici");
+    assert!(!deck.state.played_here(&key).unwrap());
+    let list = versions(&deck, &key.to_string()).await;
+    assert_eq!(list.len(), 2, "partie du PC et mise de côté");
+    assert!(
+        !deck.engine.client().game(&key).await.unwrap().unwrap().needs_review,
+        "aucun conflit"
+    );
+    stop(server).await;
+}

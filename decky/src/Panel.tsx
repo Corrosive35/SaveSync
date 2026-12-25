@@ -14,6 +14,15 @@ import type { Game, Result, Status } from './types';
 const RECENT = 6;
 const STATUS_EVERY = 5_000;
 const GAMES_EVERY = 30_000;
+const LAUNCH_INFO_KEY = 'savesync.launchInfoSeen';
+
+function launchInfoAlreadySeen(): boolean {
+  try {
+    return localStorage.getItem(LAUNCH_INFO_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function GameRow({ game, now, onOpen }: { game: Game; now: number; onOpen: (game: Game) => void }) {
   const open = () => onOpen(game);
@@ -41,6 +50,7 @@ export function Panel() {
   const [working, setWorking] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
+  const [launchInfoSeen, setLaunchInfoSeen] = useState(launchInfoAlreadySeen);
   const alive = useRef(true);
 
   const refresh = async (withGames: boolean) => {
@@ -84,13 +94,20 @@ export function Panel() {
     refresh(true);
   };
 
-  const launchOption = status?.ok ? status.data.launchOption : null;
+  const exportDiagnostic = async () => {
+    setWorking(true);
+    setNote(null);
+    const result = await backend.exportDiagnostic();
+    setWorking(false);
+    setNote(result.ok ? t.diagnosticSaved(result.data.path) : t.diagnosticFailed(result.error));
+  };
+
   const open = (game: Game) => {
     const onChanged = () => refresh(true);
     if (game.state === 'review') {
       showModal(<ReviewSheet gameKey={game.key} appId={game.steamAppId} onChanged={onChanged} />);
     } else {
-      showModal(<GameSheet game={game} launchOption={launchOption} onChanged={onChanged} />);
+      showModal(<GameSheet game={game} onChanged={onChanged} />);
     }
   };
 
@@ -137,6 +154,15 @@ export function Panel() {
     );
   }
 
+  const seeLaunchInfo = () => {
+    try {
+      localStorage.setItem(LAUNCH_INFO_KEY, '1');
+    } catch {
+      // Sans stockage, la ligne reviendra à la prochaine ouverture.
+    }
+    setLaunchInfoSeen(true);
+  };
+
   const now = Date.now();
   const top = banner(status.data, now);
   const ready = !['unlinked', 'setup', 'needs_link'].includes(status.data.health);
@@ -172,6 +198,14 @@ export function Panel() {
             <Note>{note}</Note>
           </PanelSectionRow>
         )}
+        {ready && status.data.launchOptions.active > 0 && !launchInfoSeen && (
+          <PanelSectionRow>
+            <Note>{t.launchInfo}</Note>
+            <ButtonItem layout="below" onClick={seeLaunchInfo}>
+              {t.understood}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
       </PanelSection>
       {split.toCheck.length > 0 && (
         <PanelSection title={t.toCheck}>
@@ -189,6 +223,13 @@ export function Panel() {
           ))}
         </PanelSection>
       )}
+      <PanelSection>
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={working} onClick={exportDiagnostic}>
+            {t.exportDiagnostic}
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
     </>
   );
 }

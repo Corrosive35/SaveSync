@@ -5,31 +5,8 @@ use savesync_core::{LogicalPath, RootToken};
 use super::glob::{Collector, collect_files, component_matches};
 use super::paths::PROTON_USER_DIR;
 
-pub const EXCLUDED_NAMES: &[&str] = &[
-    "temp",
-    "tmp",
-    "cache",
-    "*cache",
-    "*caches",
-    "webcache*",
-    "logs",
-    "log",
-    "crashes",
-    "crashdumps",
-    "crashreports",
-    "crash reports",
-    "crashpad",
-    "minidumps",
-    "dumps",
-    "screenshots",
-    "*.log",
-    "*.dmp",
-    "*.mdmp",
-    "*.tmp",
-    "*.etl",
-    "desktop.ini",
-    "thumbs.db",
-];
+/// En plus des noms `Junk` : la déduction parcourt tout un profil, où ces dossiers ne sont jamais des saves.
+const HEURISTIC_NAMES: &[&str] = &["*cache", "*caches", "screenshots"];
 
 pub const EXCLUDED_PATHS: &[&str] = &[
     "appdata/local/microsoft",
@@ -52,9 +29,11 @@ pub fn excluded(parts: &[&str]) -> bool {
     let Some(name) = parts.last() else {
         return false;
     };
-    if EXCLUDED_NAMES
-        .iter()
-        .any(|pattern| component_matches(pattern, name, true))
+    if super::classes::is_junk_name(name, false)
+        || super::classes::is_junk_name(name, true)
+        || HEURISTIC_NAMES
+            .iter()
+            .any(|pattern| component_matches(pattern, name, true))
     {
         return true;
     }

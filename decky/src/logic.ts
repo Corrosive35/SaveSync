@@ -1,6 +1,6 @@
 import { longDate, relativeTime, size } from './format';
 import { t } from './strings';
-import type { Aside, Game, Status } from './types';
+import type { Aside, Game, LaunchProgress, Status } from './types';
 
 export type Tone = 'ok' | 'busy' | 'warn' | 'offline' | 'off';
 
@@ -34,7 +34,7 @@ export function banner(status: Status, now: number = Date.now()): Banner {
 }
 
 export function needsChoice(game: Game): boolean {
-  return game.state === 'review' || game.state === 'error' || game.waiting;
+  return game.state === 'review' || game.state === 'error' || game.state === 'missing' || game.waiting;
 }
 
 export function rowLine(game: Game, now: number = Date.now()): string {
@@ -47,10 +47,15 @@ export function rowLine(game: Game, now: number = Date.now()): string {
       return game.message ?? t.stateReview;
     case 'queued':
       return t.stateQueued;
+    case 'pending':
+      return t.pendingTitle(game.pendingFrom);
     case 'new':
       return t.stateNew;
+    case 'missing':
+      return t.stateMissing;
     case 'ok':
       if (game.waiting) return t.waitingLine;
+      if (game.message) return game.message;
       return game.lastBackupMs === null ? t.stateNew : relativeTime(game.lastBackupMs, now);
   }
 }
@@ -64,23 +69,6 @@ export function sections(games: Game[], recent: number): { toCheck: Game[]; rece
 
 export function steamAppId(game: Pick<Game, 'key' | 'steamAppId'>): number | null {
   return game.key.startsWith('steam:') && game.steamAppId !== null ? game.steamAppId : null;
-}
-
-const OURS = /"[^"]*"\s+run\s+--\s+%command%/i;
-
-export function hasOption(current: string, option: string): boolean {
-  return current.includes(option);
-}
-
-/** Les options déjà présentes sont gardées : SaveSync se glisse devant la commande du jeu. */
-export function withOption(current: string, option: string): string {
-  const existing = current.trim();
-  if (existing === '') return option;
-  if (hasOption(existing, option)) return existing;
-  const ours = existing.match(OURS);
-  if (ours && /save ?sync/i.test(ours[0])) return existing.replace(OURS, () => option);
-  if (existing.includes('%command%')) return existing.replace('%command%', () => option);
-  return `${option} ${existing}`;
 }
 
 export interface Problem {
@@ -113,10 +101,8 @@ export function worthChecking(status: Status): boolean {
 
 /** Le texte de la carte : la date des fichiers et l'échéance viennent de cet appareil, jamais de l'étiquette. */
 export function asideParagraph(aside: Aside): string {
-  const modified =
-    aside.kind === 'leftovers' && aside.filesModifiedMs !== null ? longDate(aside.filesModifiedMs) : null;
-  const found = t.asideFound(aside.kind, modified);
-  return aside.copyPresent ? `${found} ${t.asideUntil(longDate(aside.untilMs))}` : `${found} ${t.asideInVersions}`;
+  const modified = aside.filesModifiedMs !== null ? longDate(aside.filesModifiedMs) : null;
+  return t.asideFound(aside.fromDevice, modified, aside.copyPresent ? longDate(aside.untilMs) : null);
 }
 
 export function forgetBody(aside: Aside): string {
@@ -127,4 +113,23 @@ export function forgetBody(aside: Aside): string {
         ? t.forgetStillThere
         : t.forgetGone;
   return `${t.forgetCopy(aside.copySize === null ? null : size(aside.copySize))} ${server}`;
+}
+
+export function missingNote(lastSeenMs: number | null, serverNote: string | null): string {
+  const seen = lastSeenMs ? t.missingSeen(longDate(lastSeenMs)) : '';
+  return [`${t.stateMissing}.`, seen, serverNote ?? ''].filter(Boolean).join(' ');
+}
+
+/** Une récupération instantanée ne dit rien : seulement au-delà de 2 s, ou en cas d'échec. */
+export const SHOW_AFTER = 2_000;
+
+export function progressToast(
+  progress: LaunchProgress,
+  now: number,
+): { title: string; body: string; duration?: number } | null {
+  if (progress.phase === 'retrieving' && now - progress.startedMs >= SHOW_AFTER)
+    return { title: t.app, body: t.launchToast(progress.device, progress.name) };
+  if (progress.phase === 'failed' && progress.reason)
+    return { title: t.app, body: t.launchFailed(progress.name, progress.device, progress.reason), duration: 8_000 };
+  return null;
 }

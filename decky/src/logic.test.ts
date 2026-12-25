@@ -4,12 +4,13 @@ import {
   asideParagraph,
   banner,
   forgetBody,
+  missingNote,
   fresh,
   problems,
+  progressToast,
   rowLine,
   sections,
   steamAppId,
-  withOption,
   worthChecking,
 } from './logic';
 import type { Aside, Game, Status } from './types';
@@ -31,7 +32,17 @@ function status(over: Partial<Status> = {}): Status {
     busy: [],
     message: null,
     appVersion: '0.2.0',
-    launchOption: '"/home/deck/Applications/SaveSync.AppImage" run -- %command%',
+    launchOptions: {
+      enabled: true,
+      offer: false,
+      removing: false,
+      removalFailed: false,
+      unreadable: false,
+      sandboxed: false,
+      waiting: 0,
+      active: 3,
+      launcherMissing: false,
+    },
     ...over,
   };
 }
@@ -43,9 +54,11 @@ function game(over: Partial<Game> = {}): Game {
     state: 'ok',
     lastBackupMs: NOW - 3 * MIN,
     message: null,
+    lastSeenMs: null,
     steamAppId: 1145360,
     waiting: false,
     retrieved: null,
+    pendingFrom: null,
     ...over,
   };
 }
@@ -102,6 +115,12 @@ describe('liste des jeux', () => {
     expect(rowLine(game({ state: 'error', message: 'Disque plein.' }), NOW)).toBe('Disque plein.');
     expect(rowLine(game({ waiting: true }), NOW)).toBe('Une version attend');
     expect(rowLine(game({ state: 'new', lastBackupMs: null }), NOW)).toBe('pas encore sauvegardé');
+    const intact = 'Vos versions sont intactes sur le serveur.';
+    expect(rowLine(game({ state: 'missing', message: intact }), NOW)).toBe('Sauvegarde introuvable sur cet appareil');
+    expect(missingNote(Date.UTC(2026, 11, 20, 12), intact)).toMatch(
+      /^Sauvegarde introuvable sur cet appareil\. Trouvée ici pour la dernière fois le .*2026\. Vos versions sont intactes sur le serveur\.$/,
+    );
+    expect(missingNote(null, null)).toBe('Sauvegarde introuvable sur cet appareil.');
   });
 
   it("ne propose l'option de lancement qu'aux jeux Steam", () => {
@@ -110,31 +129,31 @@ describe('liste des jeux', () => {
   });
 });
 
-describe('option de lancement', () => {
-  const option = '"/home/deck/Applications/SaveSync.AppImage" run -- %command%';
+describe('récupération au lancement', () => {
+  const progress = {
+    game: 'steam:1145360',
+    name: 'Hades',
+    device: 'PC du salon',
+    phase: 'retrieving' as const,
+    percent: null,
+    reason: null,
+    startedMs: NOW,
+    updatedMs: NOW,
+  };
 
-  it('garde les options existantes', () => {
-    expect(withOption('', option)).toBe(option);
-    expect(withOption('  ', option)).toBe(option);
-    expect(withOption('PROTON_LOG=1 %command% -novid', option)).toBe(
-      'PROTON_LOG=1 "/home/deck/Applications/SaveSync.AppImage" run -- %command% -novid',
+  it('annonce la récupération puis un échec, jamais la fin', () => {
+    expect(progressToast(progress, NOW + 2_000)?.body).toBe('Récupération de la partie de PC du salon avant de lancer « Hades »…');
+    expect(
+      progressToast({ ...progress, phase: 'failed', reason: 'le serveur est injoignable' }, NOW)?.body,
+    ).toBe(
+      "« Hades » démarre sans la partie de PC du salon : le serveur est injoignable. Rien n'est perdu.",
     );
-    expect(withOption('-novid -fullscreen', option)).toBe(`${option} -novid -fullscreen`);
+    expect(progressToast({ ...progress, phase: 'done' }, NOW + 5_000)).toBeNull();
+    expect(progressToast(progress, NOW + 1_000)).toBeNull();
   });
 
-  it("ne l'ajoute pas deux fois et remplace un ancien chemin", () => {
-    expect(withOption(`gamemoderun ${option}`, option)).toBe(`gamemoderun ${option}`);
-    expect(withOption('gamemoderun "/opt/old/SaveSync" run -- %command% -x', option)).toBe(
-      `gamemoderun ${option} -x`,
-    );
-    expect(withOption('"/usr/bin/autre" run -- %command%', option)).toBe(
-      `"/usr/bin/autre" run -- ${option}`,
-    );
-  });
-
-  it('accepte un chemin avec des caractères spéciaux', () => {
-    const odd = '"/home/deck/$1 & co/SaveSync" run -- %command%';
-    expect(withOption('%command% -x', odd)).toBe(`${odd} -x`);
+  it('montre une partie en attente', () => {
+    expect(rowLine(game({ state: 'pending', pendingFrom: 'PC du salon' }), NOW)).toBe('Partie de PC du salon en attente');
   });
 });
 
@@ -169,9 +188,9 @@ describe('notifications', () => {
   });
 });
 
-describe('carte des fichiers trouvés à l’installation', () => {
+describe('carte des fichiers qui étaient sur cet appareil', () => {
   const aside = (over: Partial<Aside> = {}): Aside => ({
-    kind: 'leftovers',
+    fromDevice: 'PC Bureau',
     filesModifiedMs: new Date(2025, 2, 3, 18, 0).getTime(),
     untilMs: new Date(2027, 11, 9, 10, 0).getTime(),
     versionId: '019ad2a4-6c00-7000-8000-000000000042',
@@ -185,10 +204,10 @@ describe('carte des fichiers trouvés à l’installation', () => {
 
   it('a le même texte que dans l’app', () => {
     expect(asideParagraph(aside())).toBe(
-      "Les fichiers d'une ancienne installation trouvés sur cet appareil (modifiés le 3 mars 2025) ont été remplacés. Vous pouvez les reprendre jusqu'au 9 décembre 2027.",
+      "La partie de PC Bureau a été mise en place. Les fichiers qui étaient déjà ici, modifiés le 3 mars 2025, sont gardés jusqu'au 9 décembre 2027.",
     );
-    expect(asideParagraph(aside({ kind: 'first_launch', copyPresent: false }))).toBe(
-      'Les fichiers créés par votre premier lancement sur cet appareil ont été remplacés. Ils restent dans les versions : vous pouvez les reprendre.',
+    expect(asideParagraph(aside({ fromDevice: null, filesModifiedMs: null, copyPresent: false }))).toBe(
+      'La partie la plus récente a été mise en place. Les fichiers qui étaient déjà ici restent dans les versions du serveur.',
     );
     expect(forgetBody(aside({ versionPresent: false, copySize: null }))).toBe(
       "La copie de ces fichiers que SaveSync garde sur cet appareil sera effacée. Votre partie actuelle n'est pas touchée. Le serveur ne les garde plus : vous ne pourrez plus les reprendre.",

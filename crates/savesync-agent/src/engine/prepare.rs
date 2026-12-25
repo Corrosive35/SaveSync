@@ -65,14 +65,24 @@ pub(crate) fn prepare(
 
     let staging = state.staging_root().join(uuid::Uuid::new_v4().to_string());
     let result = collect(state, game, options, hook, &staging, &on_server);
-    let (entries, sources) = match result {
+    let (mut entries, sources) = match result {
         Ok(found) => found,
         Err(error) => {
             remove_staging(&staging);
             return Err(error);
         }
     };
-    if same_content(&entries, &baseline) {
+    if let Some(head) = &head {
+        game.classes.carry(&mut entries, |_| true, &head.entries);
+    }
+    let unchanged = if reason == SnapshotReason::Manual {
+        same_content(&entries, &baseline)
+    } else if game.classes.same_saves(&entries, &baseline) {
+        game.steam_cloud || !device_local_due(state, game, &entries, &baseline)?
+    } else {
+        false
+    };
+    if unchanged {
         remove_staging(&staging);
         return Ok(Preparation::Unchanged);
     }
@@ -85,6 +95,29 @@ pub(crate) fn prepare(
         entries,
         sources,
     }))
+}
+
+const DEVICE_LOCAL_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Un réglage propre à l'appareil, seul changé, part au plus une fois par jour, et seulement si rien n'attend en file.
+fn device_local_due(
+    state: &LocalState,
+    game: &DetectedGame,
+    entries: &[Entry],
+    baseline: &[Entry],
+) -> Result<bool, EngineError> {
+    if !game.classes.device_local_news(entries, baseline) || !state.queued_for(&game.key)?.is_empty() {
+        return Ok(false);
+    }
+    let key = format!("sync.device_local_sent.{}", game.key);
+    let now = UnixMillis::now();
+    let last = state.setting(&key)?.and_then(|v| v.parse::<i64>().ok());
+    let every = DEVICE_LOCAL_EVERY.as_millis() as i64;
+    if last.is_some_and(|last| (0..every).contains(&(now.0 - last))) {
+        return Ok(false);
+    }
+    state.set_setting(&key, &now.0.to_string())?;
+    Ok(true)
 }
 
 pub(crate) fn collect(
@@ -122,6 +155,7 @@ pub(crate) fn collect(
                 sha256: hash,
                 size: metadata.len(),
                 path: file.path.clone(),
+                logical: Some(file.logical.clone()),
             });
             continue;
         }
@@ -139,6 +173,12 @@ pub(crate) fn collect(
         } else {
             let _ = fs::remove_file(&copied.temp);
         }
+        sources.push(BlobSource {
+            sha256: copied.hash,
+            size: copied.size,
+            path: file.path.clone(),
+            logical: Some(file.logical.clone()),
+        });
         entries.push(Entry {
             path: file.logical.clone(),
             sha256: copied.hash,

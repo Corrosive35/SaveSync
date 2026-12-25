@@ -167,7 +167,15 @@ fn everything_in_the_chosen_folder_is_kept_under_base() {
     let drive = tmp.path().join("C");
     let dirs = WindowsDirs::under_profile(&drive.join("Users/Ana"), &drive, "Ana");
     let folder = dirs.documents.clone();
-    write_files(&folder, &[("slot1.sav", b"1"), ("Profils/Ана/réglages.ini", b"r")]);
+    write_files(
+        &folder,
+        &[
+            ("slot1.sav", b"1"),
+            ("Profils/Ана/réglages.ini", b"r"),
+            ("logs/save.dat", b"l"),
+            ("run.log", b"j"),
+        ],
+    );
     let custom = CustomGame {
         key: GameKey::new_custom(),
         name: "Jeu sans lanceur".into(),
@@ -180,7 +188,15 @@ fn everything_in_the_chosen_folder_is_kept_under_base() {
     let report = scan(&options);
     let game = report.game(&custom.key).unwrap();
     let logical: Vec<String> = game.files.iter().map(|f| f.logical.to_string()).collect();
-    assert_eq!(logical, ["<base>/Profils/Ана/réglages.ini", "<base>/slot1.sav"]);
+    assert_eq!(
+        logical,
+        [
+            "<base>/Profils/Ана/réglages.ini",
+            "<base>/logs/save.dat",
+            "<base>/run.log",
+            "<base>/slot1.sav"
+        ]
+    );
     assert_eq!(game.source, GameSource::Manual);
     assert_eq!(game.confidence, Confidence::Manual);
     assert!(!game.needs_confirmation());

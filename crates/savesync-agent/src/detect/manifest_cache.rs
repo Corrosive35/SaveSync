@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{Manifest, ManifestError, ManifestGame};
 
-pub const CACHE_FORMAT: u32 = 2;
+pub const CACHE_FORMAT: u32 = 3;
 pub const CACHE_FILE: &str = "ludusavi-manifest.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

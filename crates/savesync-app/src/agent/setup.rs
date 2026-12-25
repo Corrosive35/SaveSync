@@ -6,7 +6,7 @@ use savesync_agent::client::{
 };
 use savesync_agent::engine::BackupOutcome;
 use savesync_agent::restore::{NewDeviceOverview, RestoreAllReport, Restorer};
-use savesync_agent::state::ServerLink;
+use savesync_agent::state::{FirstLinkChoice, ServerLink};
 use savesync_core::api::DEFAULT_PORT;
 use savesync_core::ids::DeviceId;
 use savesync_core::pairing::DeviceToken;
@@ -203,6 +203,18 @@ impl Agent {
             }
         };
         let games = self.games(true).await;
+        if self.state.first_link_choice().map_err(|e| e.to_string())?.is_none() {
+            let found = self.first_link_games(&engine, &list.games, &games).await;
+            if !found.is_empty() {
+                return Ok(FirstRunView::Question {
+                    server_name: link.server_name,
+                    games: Self::first_link_view(&found),
+                });
+            }
+            self.state
+                .set_first_link_choice(FirstLinkChoice::Server)
+                .map_err(|e| e.to_string())?;
+        }
         if !list.games.iter().any(|g| g.head.is_some()) {
             let with_saves = games.iter().filter(|g| untracked_reason(g).is_none()).count();
             return Ok(FirstRunView::Backup {
@@ -220,7 +232,15 @@ impl Agent {
         Ok(view)
     }
 
+    /// Fermer la fenêtre sur la question, de n'importe quelle façon, vaut la réponse par défaut.
+    pub fn window_closed(&self) {
+        if self.link().is_some() && matches!(self.state.first_link_choice(), Ok(None)) {
+            let _ = self.state.set_first_link_choice(FirstLinkChoice::Server);
+        }
+    }
+
     pub fn finish_first_run(self: &Arc<Self>) -> Result<(), String> {
+        self.window_closed();
         settings::set(&self.state, settings::FIRST_RUN_DONE, &true)?;
         self.lock().overview = None;
         if self.lock().watch.is_none() {
@@ -279,6 +299,7 @@ impl Agent {
                 })
                 .collect(),
             offline: false,
+            waiting: Vec::new(),
         };
         self.lock().overview = Some(remaining(overview, &report));
         self.refresh_server().await;

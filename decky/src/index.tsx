@@ -2,6 +2,7 @@ import { definePlugin, toaster } from '@decky/api';
 import { staticClasses } from '@decky/ui';
 
 import { backend } from './backend';
+import { syncLaunchOptions, watchLaunches } from './launch';
 import { fresh, problems, worthChecking } from './logic';
 import { Panel } from './Panel';
 import { SaveSyncIcon } from './parts';
@@ -10,6 +11,7 @@ import { t } from './strings';
 const SEEN_KEY = 'savesync.notified';
 const FIRST_CHECK = 30_000;
 const CHECK_EVERY = 60_000;
+const LAUNCH_OPTIONS_EVERY = 10 * 60_000;
 
 function loadSeen(): string[] {
   try {
@@ -58,8 +60,18 @@ function watchProblems(): () => void {
   };
 }
 
+function keepLaunchOptions(): () => void {
+  const first = setTimeout(syncLaunchOptions, FIRST_CHECK);
+  const timer = setInterval(syncLaunchOptions, LAUNCH_OPTIONS_EVERY);
+  return () => {
+    clearTimeout(first);
+    clearInterval(timer);
+  };
+}
+
 export default definePlugin(() => {
-  const stop = watchProblems();
+  const stops = [watchProblems(), keepLaunchOptions(), watchLaunches()];
+  const stop = () => stops.forEach((s) => s());
   return {
     name: 'SaveSync',
     titleView: <div className={staticClasses.Title}>SaveSync</div>,

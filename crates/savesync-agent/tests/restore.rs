@@ -295,7 +295,7 @@ async fn a_windows_save_is_restored_into_a_proton_prefix() {
         )
         .await
         .unwrap();
-    assert_eq!(plan.blockers, [Blocker::PrefixMissing], "jamais lancé : pas de prefix");
+    assert_eq!(plan.blockers, [Blocker::PrefixNeeded], "jamais lancé : pas de prefix");
 
     let compat = tree.prefix(1145360);
     let games = tree.scan(&manifest);

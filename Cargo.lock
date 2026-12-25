@@ -3820,13 +3820,16 @@ dependencies = [
 name = "savesync-agent"
 version = "0.2.0-beta.4"
 dependencies = [
+ "fs4",
  "keyring-core",
  "known-folders",
  "mdns-sd",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "savesync-core",
+ "savesync-run",
  "savesync-server",
  "serde",
  "serde_json",
@@ -3891,6 +3894,13 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "savesync-run"
+version = "0.2.0-beta.4"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

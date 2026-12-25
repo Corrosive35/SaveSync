@@ -263,8 +263,11 @@ async fn the_game_starts_without_any_write_when_the_budget_runs_out() {
         state: Arc::clone(&deck.state),
         connect: Box::new(move || Ok(client)),
         scan: Arc::new(move || scan_tree.scan(&manifest)),
-        budget: Duration::from_secs(2),
-        after_budget: launch::AFTER_LIMIT,
+        limits: launch::Limits {
+            prepare: Duration::from_secs(2),
+            transfer: Duration::from_secs(2),
+            ..launch::Limits::default()
+        },
     };
     let started = std::time::Instant::now();
     let code = launch::run(
@@ -374,5 +377,313 @@ async fn a_persistent_error_is_retried_later_and_sooner_when_something_changes()
         changed.outcomes
     );
     assert_eq!(fs::read(saves.join("0.celeste")).unwrap(), b"chapitre 3");
+    stop(server).await;
+}
+
+#[cfg(unix)]
+fn launcher_for(
+    linked: &Linked,
+    tree: Arc<SteamTree>,
+    limits: savesync_agent::launch::Limits,
+) -> savesync_agent::launch::Launcher {
+    let client = linked.engine.client().clone();
+    let manifest = Arc::new(manifest());
+    let scan_tree = Arc::clone(&tree);
+    savesync_agent::launch::Launcher {
+        host: tree.host(),
+        state: Arc::clone(&linked.state),
+        connect: Box::new(move || Ok(client)),
+        scan: Arc::new(move || scan_tree.scan(&manifest)),
+        limits,
+    }
+}
+
+#[cfg(unix)]
+fn play(save: &std::path::Path, seen: &std::path::Path, write: Option<&str>) -> savesync_agent::launch::LaunchRequest {
+    let mut script = format!("cat '{}' > '{}'", save.display(), seen.display());
+    if let Some(content) = write {
+        script.push_str(&format!("; printf '{content}' > '{}'", save.display()));
+    }
+    savesync_agent::launch::LaunchRequest {
+        game: Some("Celeste".into()),
+        command: vec!["sh".into(), "-c".into(), script.into()],
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_launched_after_another_device_played_continues_its_part_without_conflict() {
+    use savesync_agent::launch;
+
+    let root = tempfile::tempdir().unwrap();
+    let (server, pc, pc_tree, deck, deck_tree) = two_devices(root.path()).await;
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 2");
+    backup(&pc, &pc_tree, SnapshotReason::Auto).await;
+    let head = versions(&deck, CELESTE).await[0].id;
+
+    let save = celeste_saves(&deck_tree).join("0.celeste");
+    let seen = root.path().join("vu-par-le-jeu");
+    let tree = Arc::new(deck_tree);
+    let code = launch::run(
+        launcher_for(&deck, tree, launch::Limits::default()),
+        play(&save, &seen, Some("chapitre 3")),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(fs::read(&seen).unwrap(), b"chapitre 2", "récupérée avant le jeu");
+    let all = versions(&deck, CELESTE).await;
+    assert_eq!(all[0].parent, Some(head), "la partie continue la tête");
+    assert!(all.iter().all(|v| v.reason != SnapshotReason::Conflict));
+    assert!(deck.state.pending_pulls().unwrap().is_empty());
+    assert_eq!(deck.state.launch_session(&CELESTE.parse().unwrap()).unwrap(), None);
+    stop(server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retrieval_that_takes_too_long_writes_nothing_and_waits_for_after_the_game() {
+    use savesync_agent::launch;
+    use savesync_agent::state::SessionKind;
+
+    let root = tempfile::tempdir().unwrap();
+    let (server, pc, pc_tree, deck, deck_tree) = two_devices(root.path()).await;
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 2");
+    backup(&pc, &pc_tree, SnapshotReason::Auto).await;
+    let head = versions(&deck, CELESTE).await[0].id;
+
+    let save = celeste_saves(&deck_tree).join("0.celeste");
+    let seen = root.path().join("vu-par-le-jeu");
+    let tree = Arc::new(deck_tree);
+    let limits = launch::Limits {
+        transfer: Duration::from_millis(1),
+        ..launch::Limits::default()
+    };
+    let code = launch::run(launcher_for(&deck, Arc::clone(&tree), limits), play(&save, &seen, None)).await;
+    assert_eq!(code, 0);
+    assert_eq!(fs::read(&seen).unwrap(), b"chapitre 1", "lancé sans attendre");
+    assert_eq!(fs::read(&save).unwrap(), b"chapitre 1", "rien d'écrit");
+    let key: GameKey = CELESTE.parse().unwrap();
+    let pending = deck.state.pending_pull(&key).unwrap().expect("récupération notée");
+    assert_eq!(pending.snapshot_id, head);
+    assert_eq!(pending.reason, "le téléchargement a pris trop de temps");
+    let session = deck.state.launch_session(&key).unwrap().unwrap();
+    assert_eq!(
+        (session.kind, session.device.as_deref()),
+        (SessionKind::Stale, Some("PC Salon"))
+    );
+
+    let mut checker = Checker::new();
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        matches!(outcome(&report, CELESTE), Some(Ok(SyncOutcome::Retrieved(_)))),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(fs::read(&save).unwrap(), b"chapitre 2", "mise en place après la partie");
+    assert_eq!(deck.state.pending_pull(&key).unwrap(), None);
+    stop(server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_server_lets_the_game_start_at_once() {
+    use savesync_agent::launch;
+    use savesync_agent::state::SessionKind;
+
+    let root = tempfile::tempdir().unwrap();
+    let (server, _pc, _pc_tree, deck, deck_tree) = two_devices(root.path()).await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let link = deck.state.server_link().unwrap().unwrap();
+    let token = savesync_agent::state::TokenStore::file_only(deck.state.dir())
+        .load(&link.device_id)
+        .unwrap()
+        .unwrap();
+    let tree = Arc::new(deck_tree);
+    let mut launcher = launcher_for(&deck, Arc::clone(&tree), launch::Limits::default());
+    launcher.connect = Box::new(move || {
+        savesync_agent::client::ServerClient::new(format!("https://127.0.0.1:{port}"), link.fingerprint)
+            .map(|client| client.with_token(token))
+            .map_err(|e| e.to_string())
+    });
+    let save = celeste_saves(&tree).join("0.celeste");
+    let seen = root.path().join("vu-par-le-jeu");
+    let started = std::time::Instant::now();
+    let code = launch::run(launcher, play(&save, &seen, None)).await;
+    assert_eq!(code, 0);
+    assert!(fs::read(&seen).is_ok());
+    let session = deck.state.launch_session(&CELESTE.parse().unwrap()).unwrap().unwrap();
+    assert_eq!(session.kind, SessionKind::Offline);
+    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_just_written_by_another_program_delays_the_retrieval() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, pc, pc_tree, deck, deck_tree) = two_devices(root.path()).await;
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 2");
+    backup(&pc, &pc_tree, SnapshotReason::Auto).await;
+
+    let save = celeste_saves(&deck_tree).join("0.celeste");
+    let touch = |at: std::time::SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(&save)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    touch(std::time::SystemTime::now() - Duration::from_secs(30));
+    let mut checker = Checker::new();
+    let report = check(&deck, &deck_tree, &mut checker).await;
+    assert!(
+        matches!(
+            outcome(&report, CELESTE),
+            Some(Ok(SyncOutcome::Held(savesync_agent::sync::Hold::RecentWrite)))
+        ),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(fs::read(&save).unwrap(), b"chapitre 1");
+    let key: GameKey = CELESTE.parse().unwrap();
+    assert_eq!(
+        deck.state.pending_pull(&key).unwrap().unwrap().reason,
+        "le jeu vient d'écrire ses sauvegardes"
+    );
+
+    touch(std::time::SystemTime::now() + Duration::from_secs(3600));
+    let mut checker = Checker::new();
+    let report = check(&deck, &deck_tree, &mut checker).await;
+    assert!(
+        matches!(outcome(&report, CELESTE), Some(Ok(SyncOutcome::Retrieved(_)))),
+        "date future : pas de retenue sans fin {:?}",
+        report.outcomes
+    );
+    assert_eq!(fs::read(&save).unwrap(), b"chapitre 2");
+    assert_eq!(deck.state.pending_pull(&key).unwrap(), None);
+    stop(server).await;
+}
+
+/// C n'a rien joué depuis l'ancêtre commun d'un conflit non départagé, que B a continué : il prend la tête. A, dont la
+/// partie est l'un des deux côtés, reste retenu.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_two_versions_behind_an_open_review_still_takes_the_head() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, a, a_tree, b, b_tree) = two_devices(root.path()).await;
+    let c = link(&server, "C").await;
+    let c_tree = SteamTree::new(&c.dir.path().join("home"));
+    c_tree.game(504230, "Celeste");
+    check(&c, &c_tree, &mut Checker::new()).await;
+
+    write_old(&celeste_saves(&a_tree).join("0.celeste"), b"partie de A");
+    backup(&a, &a_tree, SnapshotReason::Auto).await;
+    write_old(&celeste_saves(&b_tree).join("0.celeste"), b"partie de B");
+    backup(&b, &b_tree, SnapshotReason::Auto).await;
+    write_old(&celeste_saves(&b_tree).join("0.celeste"), b"suite de B");
+    backup(&b, &b_tree, SnapshotReason::Auto).await;
+    let key: GameKey = CELESTE.parse().unwrap();
+    assert!(c.engine.client().game(&key).await.unwrap().unwrap().needs_review);
+
+    let report = check(&c, &c_tree, &mut Checker::new()).await;
+    assert!(
+        matches!(outcome(&report, CELESTE), Some(Ok(SyncOutcome::Retrieved(_)))),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&c_tree).join("0.celeste")).unwrap(),
+        b"suite de B"
+    );
+
+    let report = check(&a, &a_tree, &mut Checker::new()).await;
+    assert!(
+        matches!(
+            outcome(&report, CELESTE),
+            Some(Ok(SyncOutcome::Held(savesync_agent::sync::Hold::Review)))
+        ),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&a_tree).join("0.celeste")).unwrap(),
+        b"partie de A"
+    );
+    stop(server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_part_is_forgotten_once_the_base_reaches_the_head() {
+    use savesync_agent::launch;
+
+    let root = tempfile::tempdir().unwrap();
+    let (server, pc, pc_tree, deck, deck_tree) = two_devices(root.path()).await;
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 2");
+    backup(&pc, &pc_tree, SnapshotReason::Auto).await;
+    let save = celeste_saves(&deck_tree).join("0.celeste");
+    let seen = root.path().join("vu-par-le-jeu");
+    let tree = Arc::new(deck_tree);
+    let limits = launch::Limits {
+        transfer: Duration::from_millis(1),
+        ..launch::Limits::default()
+    };
+    launch::run(
+        launcher_for(&deck, Arc::clone(&tree), limits),
+        play(&save, &seen, Some("chapitre 1 bis")),
+    )
+    .await;
+    let key: GameKey = CELESTE.parse().unwrap();
+    assert_eq!(
+        deck.state.pending_pull(&key).unwrap(),
+        None,
+        "partie d'ici envoyée : plus rien en attente"
+    );
+    assert_eq!(deck.state.launch_session(&key).unwrap(), None);
+
+    let mine = deck.state.head(&key).unwrap().unwrap().snapshot_id;
+    let games = tree.scan(&manifest());
+    Syncer::new(&deck.engine, tree.host(), idle())
+        .keep_version(find(&games, CELESTE), mine)
+        .await
+        .unwrap();
+    check(&deck, &tree, &mut Checker::new()).await;
+    assert_eq!(deck.state.pending_pull(&key).unwrap(), None);
+    stop(server).await;
+}
+
+/// Un téléchargement de l'app tient le verrou du jeu sans avancer : le jeu part, avec sa propre raison.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_held_by_another_saving_task_starts_with_its_own_reason() {
+    use savesync_agent::launch;
+
+    let root = tempfile::tempdir().unwrap();
+    let (server, pc, pc_tree, deck, deck_tree) = two_devices(root.path()).await;
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 2");
+    backup(&pc, &pc_tree, SnapshotReason::Auto).await;
+    let key: GameKey = CELESTE.parse().unwrap();
+    let lock = deck.state.try_lock_game(&key).unwrap().unwrap();
+    let save = celeste_saves(&deck_tree).join("0.celeste");
+    let seen = root.path().join("vu-par-le-jeu");
+    let limits = launch::Limits {
+        stall: Duration::from_secs(1),
+        ..launch::Limits::default()
+    };
+    let code = launch::run(
+        launcher_for(&deck, Arc::new(deck_tree), limits),
+        play(&save, &seen, None),
+    )
+    .await;
+    drop(lock);
+    assert_eq!(code, 0);
+    assert_eq!(fs::read(&seen).unwrap(), b"chapitre 1");
+    assert_eq!(
+        deck.state.pending_pull(&key).unwrap().unwrap().reason,
+        "SaveSync s'occupait déjà de ce jeu"
+    );
+    let progress = launch::read_progress(deck.state.dir()).unwrap();
+    assert_eq!(progress.phase, launch::LaunchPhase::Failed);
     stop(server).await;
 }

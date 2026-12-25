@@ -39,6 +39,25 @@ pub struct SteamInstall {
     pub users: Vec<SteamUser>,
     /// Par compte : Steam Cloud coupé dans Steam, pour tout ou pour certains jeux. Vide tant que le scan ne l'a pas lu.
     pub cloud_off: BTreeMap<u32, CloudOff>,
+    /// Comptes dont le réglage Steam Cloud n'a pas pu être lu (`sharedconfig.vdf` absent, tronqué ou illisible).
+    pub cloud_unread: BTreeSet<u32>,
+    /// `CompatToolMapping` de `config.vdf` : outil choisi par appid (`0` : réglage par défaut de Steam Play). `None`
+    /// tant que le scan ne l'a pas lu, ou fichier illisible.
+    pub compat_tools: Option<BTreeMap<u32, String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtonUse {
+    Yes,
+    No,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudSetting {
+    On,
+    Off,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -188,12 +207,39 @@ impl SteamInstall {
             libraries,
             users,
             cloud_off: BTreeMap::new(),
+            cloud_unread: BTreeSet::new(),
+            compat_tools: None,
         }
     }
 
     /// Pas dans `open` : l'empreinte des installations, calculée toutes les deux minutes, n'en a pas besoin.
     pub fn read_cloud_switches(&mut self, errors: &mut Vec<SteamFileError>) {
-        self.cloud_off = cloud_off(&self.root, &self.users, errors);
+        (self.cloud_off, self.cloud_unread) = cloud_off(&self.root, &self.users, errors);
+        self.compat_tools = compat_tools(&self.root, errors);
+    }
+
+    /// `native_linux` : `common/oslist` d'`appinfo.vdf` cite `linux` (`None` : illisible ou absent).
+    pub fn uses_proton(&self, appid: u32, native_linux: Option<bool>) -> ProtonUse {
+        let Some(tools) = &self.compat_tools else {
+            return ProtonUse::Unknown;
+        };
+        // Les autres outils (`steamlinuxruntime_*`, Boxtron, Luxtorpeda…) ne créent pas de prefix Windows.
+        let proton = |tool: &String| tool.to_ascii_lowercase().contains("proton");
+        match tools.get(&appid).filter(|tool| !tool.is_empty()) {
+            Some(tool) if proton(tool) => return ProtonUse::Yes,
+            Some(_) => return ProtonUse::Unknown,
+            None => {}
+        }
+        match tools.get(&0).filter(|tool| !tool.is_empty()) {
+            None => return ProtonUse::No,
+            Some(tool) if !proton(tool) => return ProtonUse::Unknown,
+            Some(_) => {}
+        }
+        match native_linux {
+            Some(false) => ProtonUse::Yes,
+            Some(true) => ProtonUse::No,
+            None => ProtonUse::Unknown,
+        }
     }
 
     pub fn app_manifests(&self, errors: &mut Vec<SteamFileError>) -> Vec<AppManifest> {
@@ -316,7 +362,7 @@ impl SteamInstall {
 
     /// `remotecache.vdf` reste après que Steam Cloud a été coupé : seul le réglage de Steam dit s'il ramène encore les saves.
     pub fn uses_cloud(&self, appid: u32) -> bool {
-        self.users.iter().any(|user| {
+        self.owners(appid).into_iter().any(|user| {
             if self
                 .cloud_off
                 .get(&user.account_id)
@@ -345,6 +391,70 @@ impl SteamInstall {
         })
     }
 
+    /// Un compte qui n'a jamais lancé le jeu n'a aucun réglage pour lui : seuls comptent ceux qui l'ont, sinon le
+    /// compte actif.
+    pub fn owners(&self, appid: u32) -> Vec<&SteamUser> {
+        let owning: Vec<&SteamUser> = self
+            .users
+            .iter()
+            .filter(|user| {
+                super::glob::is_real_dir(
+                    &self
+                        .root
+                        .join("userdata")
+                        .join(user.account_id.to_string())
+                        .join(appid.to_string()),
+                )
+            })
+            .collect();
+        if !owning.is_empty() {
+            return owning;
+        }
+        let recent: Vec<&SteamUser> = self.users.iter().filter(|user| user.most_recent).collect();
+        if recent.is_empty() {
+            self.users.iter().collect()
+        } else {
+            recent
+        }
+    }
+
+    pub fn cloud_setting(&self, appid: u32) -> CloudSetting {
+        let (mut on, mut unknown) = (false, false);
+        for user in self.owners(appid) {
+            let off = self
+                .cloud_off
+                .get(&user.account_id)
+                .is_some_and(|off| off.everywhere || off.apps.contains(&appid));
+            if off {
+                continue;
+            }
+            if self.cloud_unread.contains(&user.account_id) {
+                unknown = true;
+            } else {
+                on = true;
+            }
+        }
+        match (on, unknown) {
+            (true, _) => CloudSetting::On,
+            (false, true) => CloudSetting::Unknown,
+            (false, false) if self.users.is_empty() => CloudSetting::Unknown,
+            (false, false) => CloudSetting::Off,
+        }
+    }
+
+    pub fn has_remote_cache(&self, appid: u32) -> bool {
+        self.owners(appid).into_iter().any(|user| {
+            fs::symlink_metadata(
+                self.root
+                    .join("userdata")
+                    .join(user.account_id.to_string())
+                    .join(appid.to_string())
+                    .join("remotecache.vdf"),
+            )
+            .is_ok()
+        })
+    }
+
     pub fn remote_dirs(&self, appid: u32) -> Vec<PathBuf> {
         self.users
             .iter()
@@ -360,7 +470,7 @@ impl SteamInstall {
     }
 }
 
-pub(crate) fn packaging_of(root: &Path, home: &Path) -> (Packaging, Option<PathBuf>) {
+pub fn packaging_of(root: &Path, home: &Path) -> (Packaging, Option<PathBuf>) {
     let home = real_path(home).unwrap_or_else(|_| home.to_path_buf());
     for (packaging, sandbox) in [
         (
@@ -407,8 +517,13 @@ pub fn libraries(root: &Path, errors: &mut Vec<SteamFileError>) -> Vec<PathBuf> 
 }
 
 /// Illisible ou absent : Steam Cloud est supposé actif, le choix qui n'écrit rien d'office.
-fn cloud_off(root: &Path, users: &[SteamUser], errors: &mut Vec<SteamFileError>) -> BTreeMap<u32, CloudOff> {
+fn cloud_off(
+    root: &Path,
+    users: &[SteamUser],
+    errors: &mut Vec<SteamFileError>,
+) -> (BTreeMap<u32, CloudOff>, BTreeSet<u32>) {
     let mut found = BTreeMap::new();
+    let mut unread = BTreeSet::new();
     for user in users {
         let path = root
             .join("userdata")
@@ -416,7 +531,12 @@ fn cloud_off(root: &Path, users: &[SteamUser], errors: &mut Vec<SteamFileError>)
             .join("7")
             .join("remote")
             .join("sharedconfig.vdf");
+        // Absent : Steam Cloud actif par défaut. Présent mais illisible : peut-être en cours d'écriture.
+        if !path.exists() {
+            continue;
+        }
         let Some(config) = read_text_vdf(&path, errors) else {
+            unread.insert(user.account_id);
             continue;
         };
         let steams: Vec<&Table> = config
@@ -426,6 +546,11 @@ fn cloud_off(root: &Path, users: &[SteamUser], errors: &mut Vec<SteamFileError>)
             .flat_map(|software| tables(software, "Valve"))
             .flat_map(|valve| tables(valve, "Steam"))
             .collect();
+        // Steam écrit toujours cette table : sans elle, le fichier est tronqué, rien n'en est sûr.
+        if steams.is_empty() {
+            unread.insert(user.account_id);
+            continue;
+        }
         let mut apps: BTreeMap<u32, Vec<&Table>> = BTreeMap::new();
         for list in steams.iter().flat_map(|steam| tables(steam, "apps")) {
             for (appid, settings) in list.iter() {
@@ -446,7 +571,41 @@ fn cloud_off(root: &Path, users: &[SteamUser], errors: &mut Vec<SteamFileError>)
             found.insert(user.account_id, off);
         }
     }
-    found
+    (found, unread)
+}
+
+fn compat_tools(root: &Path, errors: &mut Vec<SteamFileError>) -> Option<BTreeMap<u32, String>> {
+    let path = root.join("config").join("config.vdf");
+    if !path.exists() {
+        return Some(BTreeMap::new());
+    }
+    let config = read_text_vdf(&path, errors)?;
+    let steams: Vec<&Table> = config
+        .iter()
+        .filter_map(|(_, store)| store.as_table())
+        .flat_map(|store| tables(store, "Software"))
+        .flat_map(|software| tables(software, "Valve"))
+        .flat_map(|valve| tables(valve, "Steam"))
+        .collect();
+    if steams.is_empty() {
+        return None;
+    }
+    let mut found = BTreeMap::new();
+    for mapping in steams.iter().flat_map(|steam| tables(steam, "CompatToolMapping")) {
+        for (appid, entry) in mapping.iter() {
+            let (Ok(appid), Some(entry)) = (appid.parse::<u32>(), entry.as_table()) else {
+                continue;
+            };
+            let name = entry
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("name"))
+                .and_then(|(_, v)| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default();
+            found.insert(appid, name.to_owned());
+        }
+    }
+    Some(found)
 }
 
 fn tables<'t>(table: &'t Table, key: &'t str) -> impl Iterator<Item = &'t Table> + 't {
@@ -569,6 +728,33 @@ pub(crate) fn downloading_at(install_dir: &Path, appid: u32, now: SystemTime) ->
         (Some(done), Some(total)) if done < total
     );
     pending || state_number(&state, "StateFlags").is_some_and(|flags| flags & 4 == 0 || flags & 1024 != 0)
+}
+
+/// `StateFlags` à 4 exactement (rien d'autre en cours) et tout téléchargé.
+pub fn install_finished(install_dir: &Path, appid: u32) -> bool {
+    let Some((_, Some(state))) = app_state(install_dir, appid) else {
+        return false;
+    };
+    finished_state(&state)
+}
+
+pub fn manifest_finished(manifest: &Path) -> bool {
+    fs::read(manifest)
+        .ok()
+        .and_then(|bytes| vdf::parse_text(&String::from_utf8_lossy(&bytes)).ok())
+        .and_then(|root| root.table("AppState").cloned())
+        .is_some_and(|state| finished_state(&state))
+}
+
+fn finished_state(state: &Table) -> bool {
+    let complete = match (
+        state_number(state, "BytesDownloaded"),
+        state_number(state, "BytesToDownload"),
+    ) {
+        (Some(done), Some(total)) => done == total,
+        _ => true,
+    };
+    state_number(state, "StateFlags") == Some(4) && complete
 }
 
 /// Écrire dans un prefix inachevé empêcherait Proton de l'installer.
@@ -765,6 +951,68 @@ mod tests {
         assert!(install.uses_cloud(620));
         assert!(!install.uses_cloud(367_520));
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn proton_is_known_from_the_compat_tool_mapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        tree.login_user(12_345, "Ana", true);
+        let config = |entries: &str| {
+            let text = format!(
+                "\"InstallConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \"CompatToolMapping\" {{ {entries} }} }} }} }} }}"
+            );
+            write_files(&tree.root, &[("config/config.vdf", text.as_bytes())]);
+            switches(&tree)
+        };
+        assert_eq!(
+            switches(&tree).uses_proton(620, None),
+            ProtonUse::No,
+            "aucun config.vdf"
+        );
+        let install = config("\"620\" { \"name\" \"proton_9\" } \"70\" { \"name\" \"\" }");
+        assert_eq!(
+            install.uses_proton(620, Some(true)),
+            ProtonUse::Yes,
+            "choisi pour ce jeu"
+        );
+        assert_eq!(install.uses_proton(70, Some(false)), ProtonUse::No, "entrée vide");
+        let install = config("\"0\" { \"name\" \"proton_experimental\" }");
+        assert_eq!(
+            install.uses_proton(620, Some(false)),
+            ProtonUse::Yes,
+            "jeu Windows seulement"
+        );
+        assert_eq!(install.uses_proton(620, Some(true)), ProtonUse::No, "jeu natif");
+        assert_eq!(install.uses_proton(620, None), ProtonUse::Unknown, "oslist inconnue");
+        let install = config("\"620\" { \"name\" \"steamlinuxruntime_sniper\" } \"70\" { \"name\" \"GE-Proton9-20\" }");
+        assert_eq!(
+            install.uses_proton(620, Some(true)),
+            ProtonUse::Unknown,
+            "runtime Linux : pas Proton, `run` décide"
+        );
+        assert_eq!(install.uses_proton(70, None), ProtonUse::Yes, "GE-Proton");
+        write_files(&tree.root, &[("config/config.vdf", b"\"InstallConfigStore\" {")]);
+        assert_eq!(switches(&tree).uses_proton(620, None), ProtonUse::Unknown, "tronqué");
+    }
+
+    #[test]
+    fn an_installation_is_finished_only_at_state_four_with_everything_downloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        let dir = tree.game(620, "Portal 2", None);
+        let acf = |flags: &str, done: u64| {
+            let text = format!(
+                "\"AppState\" {{ \"appid\" \"620\" \"installdir\" \"Portal 2\" \"StateFlags\" \"{flags}\" \
+                 \"BytesDownloaded\" \"{done}\" \"BytesToDownload\" \"100\" }}"
+            );
+            write_files(&tree.root, &[("steamapps/appmanifest_620.acf", text.as_bytes())]);
+            install_finished(&dir, 620)
+        };
+        assert!(acf("4", 100));
+        assert!(!acf("4", 40), "téléchargement pas fini");
+        assert!(!acf("1026", 100), "mise à jour en cours");
+        assert!(!acf("6", 100));
     }
 
     #[test]

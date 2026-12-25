@@ -80,22 +80,49 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   démarrage avec l'ordinateur (activé par défaut, l'app démarre alors cachée), « Récupérer automatiquement les
   sauvegardes de vos autres appareils » (activé par défaut), notifications (problèmes seulement par défaut, toutes ou
   aucune ; une récupération réussie n'est annoncée qu'en mode « Toutes ») et thème. « Avancé » : dossier de Steam,
-  option de lancement Steam, clé d'API SteamGridDB (facultative, jaquettes des jeux hors de Steam), dossier des
+  retrait de l'option de lancement Steam, clé d'API SteamGridDB (facultative, jaquettes des jeux hors de Steam), dossier des
   données de l'app, version.
 
 ### Récupérer juste avant de jouer (option de lancement Steam)
 
-Pour qu'un jeu Steam retrouve la dernière partie même si SaveSync était fermé, ajoutez SaveSync à ses options de
-lancement : dans Steam, **Propriétés du jeu › Options de lancement**, collez la ligne affichée dans les réglages de
-SaveSync (« Avancé »), par exemple :
+Fonction en essai, désactivée par défaut : tant que vous ne l'avez pas activée, SaveSync n'écrit rien dans Steam. Avec
+le réglage « Récupérer votre dernière partie au lancement des jeux », chaque jeu Steam retrouve votre dernière partie,
+même juste après son installation ou si SaveSync était fermé. SaveSync ajoute pour cela une option de lancement à vos
+jeux Steam. Vos options existantes sont gardées : `-novid` devient `"…/savesync-run" %command% -novid`. L'option appelle
+un petit lanceur rangé à part de l'app (`~/.local/share/savesync/bin/savesync-run` sous Linux,
+`%LOCALAPPDATA%\SaveSyncLauncher\savesync-run.exe` sous Windows) : si SaveSync est absent, cassé ou désinstallé, le
+lanceur démarre le jeu lui-même.
 
-```
-"/home/deck/Applications/SaveSync.AppImage" run -- %command%
-```
+- Steam fermé, l'option est écrite dans ses réglages ; Steam ouvert, elle attend sa prochaine fermeture (« Activer
+  maintenant » ferme Steam, puis le relance ; refusé si un jeu est en cours). En mode Jeu, le plugin Decky la pose
+  directement.
+- Seuls les jeux installés, qui ne sont pas suivis par Steam Cloud, et les comptes Steam utilisés depuis l'installation
+  de SaveSync sont concernés. Un Steam installé en Flatpak ou en Snap n'est pas modifié.
+- Une option retirée à la main dans Steam n'est jamais remise d'office : la fiche du jeu propose **Remettre**.
+  Une copie de chaque fichier de Steam modifié est gardée à côté (`.savesync-bak`).
+- Couper le réglage remet vos options d'origine, tout de suite si Steam est fermé, sinon quand vous le quitterez ; d'ici
+  là, les jeux démarrent sans récupération. « Avancé › Retirer l'option de lancement de tous les jeux » fait de même,
+  Steam fermé.
+- Une option `savesync run -- %command%` que vous avez collée vous-même (conseillée jusqu'à la version 0.2) reste en
+  place et continue de récupérer vos parties, réglage coupé ou non ; activer le réglage la remplace, le couper la remet.
+  Elle appelle SaveSync directement : sans l'app, le jeu ne démarrerait plus. « Avancé › Retirer… » et la désinstallation
+  sous Windows la retirent, Steam fermé ; Steam ouvert, la désinstallation s'arrête sans rien supprimer. Sous Linux,
+  retirez-la avant de supprimer l'app.
+- Sous Windows, la désinstallation remet aussi vos options d'origine et retire le lanceur. Si Steam est ouvert, elle vous
+  propose de le quitter ; sinon l'option et le lanceur restent, et vos jeux démarrent normalement. Votre réglage est
+  gardé pour une réinstallation. Sous Linux, coupez le réglage avant de supprimer l'app ; sinon le lanceur, laissé en
+  place, démarre les jeux lui-même.
 
-Au lancement, SaveSync récupère la partie si besoin, lance le jeu, attend sa fin puis le sauvegarde. Il n'empêche
-jamais le jeu de démarrer : si le serveur ne répond pas dans les 15 s, le jeu démarre quand même. Ce qui s'est passé
-est noté dans `launch.log`, dans le dossier des données de l'app. Le code de sortie du jeu est rendu à Steam.
+Au lancement, SaveSync récupère la partie la plus récente, lance le jeu, attend sa fin puis le sauvegarde. Il
+n'empêche jamais le jeu de démarrer : serveur injoignable en 5 s, ou téléchargement qui n'avance plus pendant 20 s (ou
+dépasse 3 min), le jeu démarre sans rien écrire. La partie qui n'a pas pu être mise en place l'est après la partie si
+possible (« Partie de … en attente » dans la liste) ; si vous avez joué entre-temps, les deux parties sont gardées et
+vous choisissez laquelle continuer. Ce qui s'est passé est noté dans `launch.log`, dans le dossier des données de
+l'app. Le code de sortie du jeu est rendu à Steam.
+
+Aucune partie n'est mise en place pendant que le jeu ou un de ses programmes tourne, dans les 10 s qui suivent sa
+fermeture, quand un fichier de sauvegarde est utilisé par un autre programme ou vient d'être modifié (moins de 2 min),
+ni pendant une installation ou une mise à jour du jeu par Steam : elle attend, puis se fait dès que possible.
 
 L'interface est en français, utilisable au clavier (flèches, Entrée, Échap) et à la manette (croix ou stick, A, B),
 avec un focus toujours visible, des cibles larges et un thème clair ou sombre selon le système.
@@ -110,8 +137,9 @@ En mode Jeu, un plugin [Decky Loader](https://decky.xyz) ajoute SaveSync au menu
 - pour chaque jeu : **Sauvegarder maintenant**, ses 5 dernières versions avec **Restaurer** (aperçu, puis
   confirmation ; **Annuler la restauration** remet les fichiers d'avant), la version d'un autre appareil qui attend
   d'être vérifiée, et l'écran **Deux parties différentes** pour choisir celle à garder, le tout à la manette ;
-- pour un jeu Steam, **Ajouter l'option de lancement** : le plugin montre la ligne qui sera enregistrée (vos options
-  existantes sont gardées), puis l'applique après votre accord.
+- l'option de lancement Steam est posée par le plugin (vos options existantes sont gardées) ; avant chaque lancement,
+  deux notifications au plus indiquent la récupération de votre dernière partie, ou pourquoi le jeu démarre sans
+  elle.
 
 Le plugin ne fonctionne qu'avec l'application : installez SaveSync et reliez-le à votre serveur une première fois en
 mode Bureau. Si « Démarrer avec l'ordinateur » est activé, le plugin démarre l'application, cachée, au début du mode
@@ -191,6 +219,15 @@ manifeste, SaveSync lit les emplacements Steam Cloud du jeu dans les information
 (`appcache/appinfo.vdf`), sans connexion à Steam. À défaut, pour un jeu Proton, il retient le profil Windows du jeu et
 marque le résultat « à confirmer ».
 
+Vos appareils se partagent les emplacements trouvés, si votre serveur le permet (mettez-le à jour). Un emplacement venu
+d'un autre appareil n'est suivi que si un emplacement déjà connu ici le contient ; sinon il s'affiche « à confirmer »
+sur la fiche du jeu, et ses fichiers ne sont ni envoyés ni mis en place d'office tant que vous ne l'avez pas confirmé
+sur cet appareil. Les dossiers sensibles (clés, mots de passe, démarrage automatique…) sont toujours refusés. Deux
+appareils qui ne suivent pas les mêmes emplacements ne se mettent pas en conflit : chacun laisse intacte la part de
+l'autre. **Mettez à jour tous vos appareils en 0.3 avant de confirmer un emplacement** : une version plus ancienne
+enverrait des saves sans ces fichiers, et ils seraient alors retirés de vos autres appareils (une copie de sécurité y
+est gardée, et l'ancienne version reste sur le serveur).
+
 Chaque fichier reçoit un **chemin portable** (par exemple `<winDocuments>/My Games/Jeu/save.sav`) : une save
 sauvegardée sous Windows pourra être restaurée sur un Steam Deck, et inversement. Dans un jeu lancé avec Proton, les
 dossiers existants sont repris quelle que soit leur casse (`My Games` ou `my games`), comme le fait Wine : jamais de
@@ -234,8 +271,9 @@ projets/
 
 | Crate | Rôle |
 |---|---|
-| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties), `restore` (restauration, copies de sécurité, annulation), `sync` (récupération depuis les autres appareils, deux parties différentes), `launch` (option de lancement Steam), `covers` (jaquettes) |
+| `crates/savesync-agent` | Cœur de l'app : `detect` (jeux et saves), `client` (découverte, appairage, échanges avec le serveur), `state` (données locales), `engine` (sauvegarde et surveillance des parties), `restore` (restauration, copies de sécurité, annulation), `sync` (récupération depuis les autres appareils, deux parties différentes), `launch` (récupération avant le jeu), `launch_options` (option de lancement Steam posée par SaveSync), `covers` (jaquettes) |
 | `crates/savesync-cli` | Commande `savesync` : sauvegarde et restauration depuis un terminal |
+| `crates/savesync-run` | Lancement d'un jeu, et lanceur Windows placé dans les options de lancement Steam : appelle SaveSync, ou lance le jeu lui-même si SaveSync ne l'a pas fait |
 | `crates/savesync-app` | Application Tauri 2 (binaire `SaveSync`) : agent en arrière-plan, icône de notification, commandes appelées par l'interface |
 | `ui/` | Interface en Svelte 5, Vite et TypeScript, construite dans `ui/dist` |
 | `decky/` | Plugin Decky Loader pour le mode Jeu : panneau en React et TypeScript (rollup), partie Python qui relaie vers l'application |
@@ -247,7 +285,14 @@ Debian ou Ubuntu :
 sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
 ```
 
-L'application embarque l'interface à la compilation : construisez `ui/` avant cargo.
+L'application embarque l'interface à la compilation : construisez `ui/` avant cargo. Sous Windows, elle embarque
+aussi le lanceur : construisez-le d'abord.
+
+```bash
+cargo build --release -p savesync-run
+mkdir -p crates/savesync-app/binaries
+cp target/release/savesync-run.exe crates/savesync-app/binaries/savesync-run-x86_64-pc-windows-msvc.exe
+```
 
 ```bash
 (cd ui && npm ci && npm run check && npm test && npm run build)
@@ -295,19 +340,21 @@ cargo run -p savesync-cli -- find
 | Commande | Effet |
 |---|---|
 | `savesync find` | Cherche les serveurs SaveSync du réseau local (5 s au plus) |
-| `savesync link [adresse] [--name nom]` | Relie cet appareil au serveur : un code à 6 chiffres s'affiche, vérifiez qu'il est identique dans l'interface web du serveur, puis autorisez l'appareil. Sans adresse, le serveur est cherché sur le réseau. L'adresse peut être un nom (`tower`, `tower.local`), une IP (`192.168.1.20`, `192.168.1.20:7420`) ou une URL |
+| `savesync link [adresse] [--name nom]` | Relie cet appareil au serveur : un code à 6 chiffres s'affiche, vérifiez qu'il est identique dans l'interface web du serveur, puis autorisez l'appareil. Sans adresse, le serveur est cherché sur le réseau. L'adresse peut être un nom (`tower`, `tower.local`), une IP (`192.168.1.20`, `192.168.1.20:7420`) ou une URL. Pour un jeu qui a ici d'autres fichiers que sur le serveur, la partie du serveur est mise en place (les fichiers d'ici restent récupérables) |
 | `savesync status` | État du serveur, sauvegardes en attente, jeux détectés |
 | `savesync backup --all` ou `savesync backup <jeu>` | Sauvegarde maintenant tous les jeux, ou un seul (nom ou identifiant, par exemple `steam:504230`) |
 | `savesync versions <jeu>` | Versions du jeu gardées sur le serveur |
 | `savesync watch` | Reste au premier plan : chaque jeu Steam est sauvegardé 10 s après sa fermeture, tous les jeux sont vérifiés toutes les 30 min, les sauvegardes en attente partent dès le retour du serveur, et les parties plus récentes de vos autres appareils sont récupérées, jeu fermé (Ctrl+C pour arrêter) |
 | `savesync sync --all` ou `savesync sync <jeu>` | Récupère les parties plus récentes de vos autres appareils et envoie celles de cet appareil ; deux parties différentes sont toutes deux gardées |
-| `savesync run [jeu] -- <commande>` | Récupère le jeu si besoin, lance la commande, attend sa fin, puis sauvegarde. En option de lancement Steam : `savesync run -- %command%` |
+| `savesync run [jeu] -- <commande>` | Récupère le jeu si besoin, lance la commande, attend sa fin, puis sauvegarde. C'est ce qu'appelle l'option de lancement posée par SaveSync |
+| `savesync launch-options --remove-all` | Retire de tous les jeux Steam l'option de lancement posée par SaveSync et remet vos options d'origine (Steam doit être fermé) |
 | `savesync restore <jeu> [--version n°]` | Restaure la dernière version du jeu, ou la version indiquée (numéro affiché par `savesync versions`). Un aperçu indique les fichiers ajoutés et remplacés, puis une confirmation est demandée |
 | `savesync restore --all` | Nouvel appareil : restaure la dernière version de chaque jeu installé ici. Les jeux pas encore installés, ou jamais lancés sur cet appareil, attendent : relancez la commande après leur installation |
 | `savesync undo <jeu>` | Annule la dernière restauration du jeu : ses fichiers d'avant sont remis en place. L'annulation peut elle-même être annulée |
 | `savesync add <dossier> [--name nom]` | Ajoute un jeu à la main : tout ce que contient le dossier est sauvegardé. Sans nom donné, celui du dossier du jeu est proposé (« Petit Jeu » pour `…/Petit Jeu/Saves`). Si un jeu du même nom a été ajouté à la main sur un autre appareil, ce dossier lui est associé et sa dernière version y est restaurée ; `savesync status` liste ces jeux |
 | `savesync remove <jeu>` | Retire un jeu ajouté à la main de cet appareil : ni ses fichiers ni ses versions sur le serveur ne sont supprimés |
 | `savesync unlink` | Délie cet appareil du serveur : il oublie l'adresse du serveur et son accès. Rien n'est supprimé sur le serveur |
+| `savesync diagnose [--game <jeu>]` | Affiche un diagnostic à joindre à une demande d'aide : noms des jeux, de leurs dossiers et des fichiers trouvés, fin des journaux. Jamais le contenu de vos fichiers ni l'accès au serveur |
 
 `restore` accepte `--dry-run` (aperçu seul, rien n'est écrit), `--yes` (sans question) et `--steam-cloud` : un jeu
 suivi par Steam Cloud n'est restauré que sur cette demande explicite, puisque Steam remet lui-même ses sauvegardes en

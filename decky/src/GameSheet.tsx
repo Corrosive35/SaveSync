@@ -13,16 +13,15 @@ import { useEffect, useRef, useState } from 'react';
 
 import { dayAndTime, fileCounts, relativeTime, versionDate } from './format';
 import { backend } from './backend';
-import { asideParagraph, forgetBody, hasOption, rowLine, steamAppId, withOption } from './logic';
+import { asideParagraph, forgetBody, missingNote, rowLine } from './logic';
 import { Note, Thumb } from './parts';
 import { ReviewSheet } from './ReviewSheet';
-import { canSetLaunchOptions, readLaunchOptions, writeLaunchOptions } from './steam';
+import { syncLaunchOptions } from './launch';
 import { t } from './strings';
 import type { ActionDone, Aside, Game, GameDetail, Preview, Version } from './types';
 
 interface Props {
   game: Game;
-  launchOption: string | null;
   onChanged: () => void;
   closeModal?: () => void;
 }
@@ -96,47 +95,35 @@ function showPreview(preview: Preview, onRestore: () => void, onAnyway: () => vo
   }
 }
 
-function LaunchOption({ appId, option }: { appId: number; option: string }) {
-  const [current, setCurrent] = useState<string | null | undefined>(undefined);
-  const supported = canSetLaunchOptions();
-
-  useEffect(() => {
-    if (supported) readLaunchOptions(appId).then(setCurrent);
-  }, [appId, supported]);
-
-  if (!supported || current === null) return <p>{t.launchManual(option)}</p>;
-  if (current === undefined) return null;
-  if (hasOption(current, option)) return <p>✓ {t.launchActive}</p>;
-  const next = withOption(current, option);
-  const confirm = () =>
-    showModal(
-      <ConfirmModal
-        strTitle={t.launchTitle}
-        strDescription={
-          <div>
-            <p>{t.launchConfirm}</p>
-            <Note>
-              <span style={{ fontFamily: 'monospace', fontSize: 13, wordBreak: 'break-all' }}>{next}</span>
-            </Note>
-          </div>
-        }
-        strOKButtonText={t.launchApply}
-        strCancelButtonText={t.cancel}
-        onOK={() => {
-          writeLaunchOptions(appId, next);
-          readLaunchOptions(appId).then(setCurrent);
-        }}
-      />,
-    );
-  return (
-    <div>
-      <p>{t.launchHelp}</p>
-      <DialogButton onClick={confirm}>{/save ?sync/i.test(current) ? t.launchUpdate : t.launchAdd}</DialogButton>
-    </div>
-  );
+function LaunchLine({ detail, onReinstate }: { detail: GameDetail; onReinstate: () => void }) {
+  switch (detail.launch) {
+    case 'active':
+      return <p>✓ {t.launchActive}</p>;
+    case 'refused':
+      return (
+        <div>
+          <p>{t.launchRefused}</p>
+          <DialogButton style={{ width: 'auto', minWidth: 140 }} onClick={onReinstate}>
+            {t.launchReinstate}
+          </DialogButton>
+        </div>
+      );
+    case 'waiting':
+    // Ici, l'option passe par le client Steam, pas par le fichier.
+    case 'unreadable':
+      return <p>{t.launchWaiting}</p>;
+    case 'steamCloud':
+      return <p>{t.launchSteamCloud}</p>;
+    case 'sandboxed':
+      return <p>{t.launchSandboxed}</p>;
+    case 'off':
+      return <p>{t.launchOff}</p>;
+    case 'none':
+      return null;
+  }
 }
 
-export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) {
+export function GameSheet({ game, onChanged, closeModal }: Props) {
   const [detail, setDetail] = useState<GameDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
@@ -144,7 +131,14 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
   const [focus, setFocus] = useState<'undo' | 'backup' | null>(null);
   const undoButton = useRef<HTMLDivElement>(null);
   const backupButton = useRef<HTMLDivElement>(null);
-  const appId = steamAppId(game);
+  const putBackButton = useRef<HTMLDivElement>(null);
+  const exportButton = useRef<HTMLDivElement>(null);
+
+  // Le mode Jeu se pilote à la manette : sans focus de départ, aucun bouton de la fiche n'est atteignable.
+  useEffect(() => {
+    if (!detail || detail.state !== 'missing') return;
+    (putBackButton.current ?? exportButton.current)?.focus();
+  }, [detail]);
 
   useEffect(() => {
     if (focus === 'undo' && done?.undoKey) undoButton.current?.focus();
@@ -165,6 +159,17 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
     load();
   }, []);
 
+  const reinstate = async () => {
+    const result = await backend.reinstateLaunch(game.key);
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    await syncLaunchOptions();
+    onChanged();
+    await load();
+  };
+
   type Outcome = { ok: true; data: ActionDone } | { ok: false; error: string };
   const run = async (label: string, work: () => Promise<Outcome>, after: 'undo' | 'backup' | null = null) => {
     setWorking(label);
@@ -180,10 +185,17 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
     if (result.ok) setFocus(after);
   };
 
-  const takeAside = (aside: Aside) =>
+  const exportDiagnostic = async (): Promise<Outcome> => {
+    const result = await backend.exportDiagnostic(game.key);
+    return result.ok
+      ? { ok: true, data: { message: t.diagnosticSaved(result.data.path), undoKey: null } }
+      : { ok: false, error: t.diagnosticFailed(result.error) };
+  };
+
+  const takeAside = () =>
     showModal(
       <ConfirmModal
-        strTitle={t.takeTitle(aside.kind)}
+        strTitle={t.takeTitle}
         strDescription={detail?.state === 'review' ? `${t.takeBody} ${t.takeEndsReview}` : t.takeBody}
         strOKButtonText={t.takeAside}
         strCancelButtonText={t.cancel}
@@ -194,7 +206,7 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
   const forgetAside = (aside: Aside) =>
     showModal(
       <ConfirmModal
-        strTitle={t.forgetTitle(aside.kind)}
+        strTitle={t.forgetTitle}
         strDescription={forgetBody(aside)}
         strOKButtonText={t.forgetAside}
         strCancelButtonText={t.cancel}
@@ -264,13 +276,84 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
               </DialogButton>
             </>
           )}
-          <DialogButton
-            ref={backupButton}
-            disabled={working !== null}
-            onClick={() => run(t.backingUp, () => backend.backupGame(game.key))}
-          >
-            {working ?? t.backupNow}
-          </DialogButton>
+          {state.state === 'pending' && detail?.message && (
+            <Note>{`${t.pendingTitle(detail.pendingFrom)}. ${detail.message}`}</Note>
+          )}
+          {state.state === 'missing' && (
+            <>
+              <Note tone="warn">{missingNote(detail?.lastSeenMs ?? null, detail?.message ?? null)}</Note>
+              {detail?.versions.length ? (
+                <DialogButton
+                  ref={putBackButton}
+                  disabled={working !== null}
+                  onClick={() => detail && restore(detail.versions.find((v) => v.current) ?? detail.versions[0])}
+                >
+                  {t.putBackServer}
+                </DialogButton>
+              ) : null}
+              <DialogButton
+                ref={exportButton}
+                disabled={working !== null}
+                onClick={() => run(t.exporting, exportDiagnostic)}
+              >
+                {t.exportDiagnostic}
+              </DialogButton>
+              <DialogButton
+                disabled={working !== null}
+                onClick={() => run(t.hiding, () => backend.hideMissing(game.key))}
+              >
+                {t.hideMissing}
+              </DialogButton>
+              <p style={{ margin: 0, opacity: 0.7 }}>{t.hideMissingHelp}</p>
+            </>
+          )}
+          {state.state !== 'missing' && (
+            <DialogButton
+              ref={backupButton}
+              disabled={working !== null}
+              onClick={() => run(t.backingUp, () => backend.backupGame(game.key))}
+            >
+              {working ?? t.backupNow}
+            </DialogButton>
+          )}
+          {detail?.choice && (
+            <>
+              <Note>{t.choiceText(game.name)}</Note>
+              <Focusable flow-children="horizontal" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <DialogButton
+                  style={{ flex: 1, minHeight: 44 }}
+                  disabled={working !== null}
+                  onClick={() => run(t.choosing, () => backend.choosePart(game.key, false))}
+                >
+                  {t.choiceServer}
+                </DialogButton>
+                <DialogButton
+                  style={{ flex: 1, minHeight: 44 }}
+                  disabled={working !== null}
+                  onClick={() => run(t.choosing, () => backend.choosePart(game.key, true))}
+                >
+                  {t.choiceHere}
+                </DialogButton>
+              </Focusable>
+            </>
+          )}
+          {detail?.toConfirm && detail.toConfirm.length > 0 && (
+            <>
+              <Note tone="warn">{t.placesHelp}</Note>
+              {detail.toConfirm.map((place) => (
+                <div key={place.pattern}>
+                  <p style={{ margin: 0, overflowWrap: 'anywhere' }}>{place.path}</p>
+                  <p style={{ margin: '0 0 6px', opacity: 0.7 }}>{t.placeFrom(place.deviceName, place.foundHere)}</p>
+                  <DialogButton
+                    disabled={working !== null}
+                    onClick={() => run(t.confirming, () => backend.confirmPlace(game.key, place.pattern), 'backup')}
+                  >
+                    {t.confirmPlace}
+                  </DialogButton>
+                </div>
+              ))}
+            </>
+          )}
           {detail?.aside && (
             <>
               <Note>
@@ -283,7 +366,7 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
                 ) : (
                   <DialogButton
                     style={{ flex: 1, minHeight: 44 }}
-                    onClick={() => detail.aside && takeAside(detail.aside)}
+                    onClick={takeAside}
                   >
                     {t.takeAside}
                   </DialogButton>
@@ -348,10 +431,10 @@ export function GameSheet({ game, launchOption, onChanged, closeModal }: Props) 
           {detail?.moreVersions && <p style={{ opacity: 0.7 }}>{t.moreInApp}</p>}
         </DialogControlsSection>
 
-        {launchOption && (appId !== null || game.key.startsWith('nonsteam:')) && (
+        {detail && detail.launch !== 'none' && (
           <DialogControlsSection>
             <DialogControlsSectionHeader>{t.launchTitle}</DialogControlsSectionHeader>
-            {appId !== null ? <LaunchOption appId={appId} option={launchOption} /> : <p>{t.launchNonSteam}</p>}
+            <LaunchLine detail={detail} onReinstate={reinstate} />
           </DialogControlsSection>
         )}
       </DialogBody>

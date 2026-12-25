@@ -1,6 +1,5 @@
 use savesync_agent::client::{AddressError, ClientError};
 use savesync_agent::restore::{Blocker, RestoreError};
-use savesync_agent::state::AsideKind;
 
 pub const APP: &str = "SaveSync";
 pub const MENU_OPEN: &str = "Ouvrir SaveSync";
@@ -50,7 +49,7 @@ pub fn kept(put_back: bool, not_written: &[Blocker], steam_cloud: bool) -> Strin
     if any(|b| matches!(b, Blocker::UnusualFiles(_) | Blocker::UnknownLocations)) {
         return KEPT_TO_CHECK.into();
     }
-    if any(|b| matches!(b, Blocker::NotInstalled | Blocker::PrefixMissing)) {
+    if any(|b| matches!(b, Blocker::NotInstalled | Blocker::PrefixNeeded)) {
         return KEPT_ELSEWHERE.into();
     }
     if let Some(blocker) = not_written.first() {
@@ -74,6 +73,8 @@ pub fn kept_label(device: Option<&str>) -> String {
     }
 }
 pub const LABEL_TOO_LONG: &str = "Étiquette trop longue : 80 caractères au plus.";
+pub const ARCHIVE_LABEL_FIXED: &str =
+    "Cette étiquette marque les archives Steam Cloud : elle ne peut être ni donnée ni changée.";
 pub const LABEL_INVALID: &str = "Cette étiquette n'est pas acceptée par le serveur.";
 
 pub const PICK_FOLDER: &str = "Dossier où le jeu range ses sauvegardes";
@@ -120,6 +121,33 @@ pub fn associated_later(game: &str) -> String {
 pub fn removed(game: &str) -> String {
     format!("« {game} » est retiré de cet appareil. Ses fichiers restent ici et ses versions sur le serveur.")
 }
+
+pub const MISSING_HIDDEN: &str =
+    "Alerte masquée. Elle reviendra si les sauvegardes réapparaissent puis disparaissent à nouveau.";
+pub const INCOMPLETE_SCAN: &str = "La recherche des sauvegardes n'a pas pu tout lire sur cet appareil. SaveSync réessaiera \
+     bientôt ; en attendant, rien n'est envoyé ni remplacé.";
+pub const PLACE_TO_CONFIRM: &str = "Emplacement à confirmer, proposé par un autre de vos appareils.";
+pub const PLACE_GONE: &str = "Cet emplacement n'est plus proposé pour ce jeu.";
+pub const PLACE_CONFIRMED: &str = "Emplacement confirmé : ses fichiers seront sauvegardés avec ce jeu.";
+pub const PLACE_RETRIEVED: &str = "Emplacement confirmé : la dernière version y a été mise en place.";
+pub const PLACE_BOTH_KEPT: &str = "Emplacement confirmé. Il contient déjà une autre partie de ce jeu : les deux sont gardées, vous pourrez choisir \
+     laquelle continuer.";
+pub const RULES_CHANGED: &str = "Sauvegardes trouvées à leur ancien emplacement. Si une mise à jour du jeu les a \
+     déplacées, exportez le diagnostic.";
+pub const SD_CARD: &str = "la carte SD";
+pub const INTERNAL_DRIVE: &str = "le disque interne";
+
+pub fn named_drive(name: &str) -> String {
+    format!("le disque « {name} »")
+}
+
+pub fn foreign_prefix(found: &str, installed: &str) -> String {
+    format!(
+        "Des sauvegardes de ce jeu se trouvent sur {found}, mais le jeu est installé sur {installed} et ne les utilise pas."
+    )
+}
+
+pub const MISSING_SERVER_INTACT: &str = "Vos versions sont intactes sur le serveur.";
 
 pub const REASON_NO_SAVES: &str = "Aucune sauvegarde trouvée";
 pub const REASON_COLLISION: &str = "Deux jeux portent ce nom";
@@ -183,26 +211,51 @@ pub fn notify_retrieved(game: &str, device: Option<&str>) -> String {
     }
 }
 
-pub fn notify_aside(game: &str, kind: AsideKind, device: Option<&str>) -> String {
-    match (kind, device) {
-        (AsideKind::Leftovers, Some(device)) => format!(
-            "« {game} » : partie récupérée depuis {device}. Les fichiers d'une ancienne installation sont gardés : \
-             vous pouvez les reprendre depuis sa fiche."
-        ),
-        (AsideKind::Leftovers, None) => format!(
-            "« {game} » : partie la plus récente récupérée. Les fichiers d'une ancienne installation sont gardés : \
-             vous pouvez les reprendre depuis sa fiche."
-        ),
-        (AsideKind::FirstLaunch, Some(device)) => format!(
-            "« {game} » : la partie de {device} vous attend au prochain lancement. Les fichiers de votre premier \
-             lancement sont gardés : vous pouvez les reprendre depuis sa fiche."
-        ),
-        (AsideKind::FirstLaunch, None) => format!(
-            "« {game} » : la partie la plus récente vous attend au prochain lancement. Les fichiers de votre premier \
-             lancement sont gardés : vous pouvez les reprendre depuis sa fiche."
-        ),
+pub fn notify_prefilled(game: &str, device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!("Votre partie de {device} est prête pour « {game} »."),
+        None => format!("Votre partie la plus récente est prête pour « {game} »."),
     }
 }
+
+pub fn notify_restarted(game: &str) -> String {
+    format!(
+        "« {game} » semble avoir recommencé une partie sur cet appareil. Les deux parties sont gardées : choisissez \
+         laquelle continuer."
+    )
+}
+
+pub fn notify_aside(game: &str, device: Option<&str>) -> String {
+    let retrieved = match device {
+        Some(device) => format!("partie de {device} récupérée"),
+        None => "partie la plus récente récupérée".into(),
+    };
+    format!(
+        "{game} : {retrieved}. Les fichiers qui étaient ici sont gardés : vous pouvez les reprendre depuis sa fiche."
+    )
+}
+
+pub const CHOICE_HERE: &str =
+    "La partie de cet appareil est maintenant la partie à jour. Celle du serveur reste dans les versions.";
+pub const CHOICE_SERVER: &str =
+    "La partie du serveur a été mise en place. Les fichiers qui étaient ici sont gardés un an.";
+pub const CHOICE_BOTH_KEPT: &str = "Rien n'a été remplacé : ce jeu a aussi été joué ici, et les deux parties sont \
+     gardées. SaveSync vous demandera laquelle continuer.";
+pub const CHOICE_SERVER_LATER: &str = "C'est noté : la partie du serveur sera mise en place dès que possible, jeu \
+     fermé. Les fichiers de cet appareil seront gardés un an.";
+
+pub const LAUNCH_STEAM_OPEN: &str = "Steam est encore ouvert : quittez-le (menu Steam, puis Quitter) et réessayez. \
+                                     Vos options de lancement n'ont pas changé.";
+pub const LAUNCH_STEAM_SLOW: &str = "Steam met du temps à se fermer. L'option de lancement sera ajoutée dès qu'il \
+                                     sera fermé. S'il reste ouvert, quittez-le vous-même (menu Steam, puis Quitter).";
+pub const LAUNCH_NO_STEAM: &str = "Steam n'a pas été trouvé sur cet appareil. S'il est installé dans un dossier \
+                                   inhabituel, indiquez-le dans les réglages, sous « Avancé ».";
+pub const LAUNCH_GAME_OPEN: &str = "Un jeu est ouvert : quittez-le, puis réessayez. Steam n'a pas été fermé.";
+pub const LAUNCH_NOT_ADDED: &str = "L'option de lancement n'a pas pu être ajoutée à tous vos jeux. SaveSync réessaiera \
+                                    quand vous quitterez Steam. Vos jeux démarrent normalement.";
+pub const LAUNCH_BUSY: &str = "SaveSync modifie déjà vos options de lancement : réessayez dans un instant.";
+pub const LAUNCH_PARTIAL: &str = "Certaines options de lancement n'ont pas pu être retirées. SaveSync réessaiera quand \
+                                  Steam sera fermé. D'ici là, vos jeux démarrent normalement.";
 
 pub const ASIDE_TAKEN: &str =
     "Fichiers repris et remis en place sur cet appareil. Vos autres appareils les récupéreront à leur tour.";
@@ -221,6 +274,45 @@ pub fn aside_forgotten(version_present: bool) -> String {
 
 pub fn notify_retrieve_failed(game: &str, error: &str) -> String {
     format!("« {game} » n'a pas pu être récupéré : {error}")
+}
+
+pub fn notify_missing(game: &str) -> String {
+    format!(
+        "SaveSync ne trouve plus les sauvegardes de {game} sur cet appareil. Vos versions sont intactes sur le serveur."
+    )
+}
+
+pub fn notify_stale(game: &str, device: Option<&str>) -> String {
+    format!(
+        "« {game} » a été joué sans la partie de {}. Les deux parties sont gardées : ouvrez SaveSync pour choisir.",
+        device.unwrap_or("votre autre appareil")
+    )
+}
+
+pub fn notify_launch_retrieving(game: &str, device: Option<&str>) -> String {
+    format!(
+        "Récupération de la partie de {} avant de lancer « {game} »…",
+        device.unwrap_or("votre autre appareil")
+    )
+}
+
+pub fn notify_launch_failed(game: &str, device: Option<&str>, reason: &str) -> String {
+    format!(
+        "« {game} » démarre sans la partie de {} : {reason}. Rien n'est perdu.",
+        device.unwrap_or("votre autre appareil")
+    )
+}
+
+pub fn pending_body(reason: &str) -> String {
+    format!("{} Elle sera mise en place dès que possible.", sentence(reason))
+}
+
+pub fn notify_played_offline(game: &str, device: Option<&str>) -> String {
+    format!(
+        "« {game} » a été joué ici, serveur injoignable, et aussi sur {}. Les deux parties sont gardées : ouvrez \
+         SaveSync pour choisir.",
+        device.unwrap_or("un autre appareil")
+    )
 }
 
 pub fn notify_conflict(game: &str) -> String {
@@ -271,9 +363,7 @@ pub fn blocker(blocker: &Blocker) -> String {
     match blocker {
         Blocker::GameRunning => "Fermez le jeu avant de restaurer.".into(),
         Blocker::NotInstalled => "Ce jeu n'est pas installé sur cet appareil.".into(),
-        Blocker::PrefixMissing => {
-            "Lancez le jeu une première fois sur cet appareil, quittez-le, puis réessayez.".into()
-        }
+        Blocker::PrefixNeeded => "Elle sera mise en place au premier lancement du jeu.".into(),
         Blocker::SteamCloud => "Steam Cloud remet déjà lui-même les sauvegardes de ce jeu en place.".into(),
         Blocker::KeyCollision => {
             "Deux jeux de cet appareil portent ce nom : impossible de savoir lequel restaurer.".into()
@@ -344,6 +434,6 @@ mod tests {
             kept(false, &[Blocker::GameRunning, Blocker::UnknownLocations], false),
             KEPT_TO_CHECK
         );
-        assert_eq!(kept(false, &[Blocker::PrefixMissing], true), KEPT_ELSEWHERE);
+        assert_eq!(kept(false, &[Blocker::PrefixNeeded], true), KEPT_ELSEWHERE);
     }
 }

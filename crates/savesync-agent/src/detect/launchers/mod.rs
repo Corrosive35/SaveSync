@@ -195,6 +195,8 @@ pub(super) fn scan(options: &ScanOptions<'_>, report: &mut ScanReport) {
         libraries: Vec::new(),
         users: Vec::new(),
         cloud_off: BTreeMap::new(),
+        cloud_unread: Default::default(),
+        compat_tools: None,
     };
     for game in found {
         let shared = game.prefix.as_ref().is_some_and(|p| prefixes[p] > 1);
@@ -403,6 +405,7 @@ fn merge(mut members: Vec<DetectedGame>) -> DetectedGame {
         game.steam_appid = game.steam_appid.or(other.steam_appid);
         game.installed |= other.installed;
         game.truncated |= other.truncated;
+        game.incomplete |= other.incomplete;
         game.registry_ignored |= other.registry_ignored;
         if game.install_dir.is_none() {
             game.install_dir = other.install_dir;

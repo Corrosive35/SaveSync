@@ -6,6 +6,7 @@ use savesync_core::api::UpdateGameRequest;
 use super::Engine;
 use crate::client::ClientError;
 use crate::detect::DetectedGame;
+use crate::state::StateError;
 
 const SETTING: &str = "games.aliases/";
 
@@ -33,6 +34,14 @@ impl Engine {
         {
             let _ = self.state.set_head(&game.key, &head);
         }
+    }
+
+    /// Sous toutes les clés du jeu, sinon `remember_aliases` la remettrait.
+    pub(crate) fn forget_head(&self, game: &DetectedGame) -> Result<(), StateError> {
+        for key in std::iter::once(&game.key).chain(&game.aliases) {
+            self.state.forget_head(key)?;
+        }
+        Ok(())
     }
 
     fn aliases_of(&self, key: &GameKey) -> Vec<GameKey> {

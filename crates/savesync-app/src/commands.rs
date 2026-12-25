@@ -9,6 +9,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::agent::Agent;
+use crate::agent::launch_options::LaunchOptionsView;
 use crate::settings::{self, NotifyMode, Theme};
 use crate::status::StatusView;
 use crate::view::{
@@ -29,6 +30,8 @@ pub struct SettingsView {
     pub autostart: bool,
     pub notifications: NotifyMode,
     pub auto_retrieve: bool,
+    pub prefill: bool,
+    pub prefill_available: bool,
     pub theme: Theme,
     pub steam_dir: Option<String>,
     pub steam_found: Vec<String>,
@@ -36,7 +39,7 @@ pub struct SettingsView {
     pub app_version: String,
     pub attribution: String,
     pub manifest_used: bool,
-    pub launch_option: Option<String>,
+    pub launch_options: LaunchOptionsView,
 }
 
 /// L'AppImage est montée ailleurs à chaque lancement : seul son propre chemin reste valable.
@@ -45,11 +48,6 @@ pub fn executable() -> Option<PathBuf> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
-}
-
-pub fn launch_option() -> Option<String> {
-    let exe = executable()?;
-    Some(format!("\"{}\" {} -- %command%", exe.display(), crate::RUN_ARG))
 }
 
 pub fn window_theme(theme: Theme) -> Option<tauri::Theme> {
@@ -101,6 +99,16 @@ pub fn finish_first_run(agent: Agents<'_>) -> Res<()> {
 }
 
 #[tauri::command]
+pub async fn answer_first_link(agent: Agents<'_>, keep_here: bool) -> Res<BatchSummary> {
+    agent.answer_first_link(keep_here).await
+}
+
+#[tauri::command]
+pub async fn choose_part(agent: Agents<'_>, key: String, keep_here: bool) -> Res<ActionDone> {
+    agent.choose_part(&key, keep_here).await
+}
+
+#[tauri::command]
 pub async fn backup_all(agent: Agents<'_>) -> Res<BatchSummary> {
     agent.backup_all().await
 }
@@ -149,6 +157,16 @@ pub async fn remove_game(agent: Agents<'_>, key: String) -> Res<ActionDone> {
 #[tauri::command]
 pub async fn take_aside(agent: Agents<'_>, key: String) -> Res<ActionDone> {
     agent.take_aside(&key).await
+}
+
+#[tauri::command]
+pub async fn hide_missing(agent: Agents<'_>, key: String) -> Res<ActionDone> {
+    agent.hide_missing(&key).await
+}
+
+#[tauri::command]
+pub async fn confirm_place(agent: Agents<'_>, key: String, pattern: String) -> Res<ActionDone> {
+    agent.confirm_place(&key, &pattern).await
 }
 
 #[tauri::command]
@@ -214,6 +232,42 @@ pub async fn open_save_folder(app: AppHandle, agent: Agents<'_>, key: String) ->
 }
 
 #[tauri::command]
+pub async fn open_foreign_folder(app: AppHandle, agent: Agents<'_>, key: String) -> Res<()> {
+    let folder = agent.foreign_folder(&key).await?;
+    open(&app, folder)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticSaved {
+    pub folder: String,
+    pub file_name: String,
+}
+
+#[tauri::command]
+pub async fn export_diagnostic(agent: Agents<'_>, key: Option<String>) -> Res<DiagnosticSaved> {
+    let game = key.as_deref().map(crate::agent::games::parse_key).transpose()?;
+    let path = agent.export_diagnostic(game).await?;
+    Ok(DiagnosticSaved {
+        folder: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        file_name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    })
+}
+
+#[tauri::command]
+pub async fn game_diagnostic(agent: Agents<'_>, key: String) -> Res<String> {
+    Ok(agent.diagnostic(Some(crate::agent::games::parse_key(&key)?)).await)
+}
+
+#[tauri::command]
+pub fn open_diagnostic_folder(app: AppHandle, agent: Agents<'_>) -> Res<()> {
+    open(&app, agent.diagnostic_dir())
+}
+
+#[tauri::command]
 pub fn open_data_folder(app: AppHandle, agent: Agents<'_>) -> Res<()> {
     open(&app, agent.data_dir().to_path_buf())
 }
@@ -238,6 +292,8 @@ pub fn get_settings(app: AppHandle, agent: Agents<'_>) -> SettingsView {
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         notifications: settings::get(state, settings::NOTIFICATIONS),
         auto_retrieve: state.auto_retrieve().unwrap_or(true),
+        prefill: state.prefill().unwrap_or(false),
+        prefill_available: cfg!(target_os = "linux"),
         theme: settings::get(state, settings::THEME),
         steam_dir: agent.steam_override().map(|p| p.display().to_string()),
         steam_found: agent.steam_roots().iter().map(|p| p.display().to_string()).collect(),
@@ -245,7 +301,7 @@ pub fn get_settings(app: AppHandle, agent: Agents<'_>) -> SettingsView {
         app_version: env!("CARGO_PKG_VERSION").into(),
         attribution: MANIFEST_ATTRIBUTION.into(),
         manifest_used: agent.manifest_used(),
-        launch_option: launch_option(),
+        launch_options: agent.launch_options_view(),
     }
 }
 
@@ -268,6 +324,35 @@ pub fn set_auto_retrieve(agent: Agents<'_>, enabled: bool) -> Res<()> {
         .state()
         .set_auto_retrieve(enabled)
         .map_err(|e| format!("Réglage impossible : {e}"))
+}
+
+#[tauri::command]
+pub fn set_prefill(agent: Agents<'_>, enabled: bool) -> Res<()> {
+    agent
+        .state()
+        .set_prefill(enabled)
+        .map_err(|e| format!("Réglage impossible : {e}"))
+}
+
+#[tauri::command]
+pub async fn set_auto_options(agent: Agents<'_>, enabled: bool) -> Res<()> {
+    agent.set_auto_options(enabled).await
+}
+
+#[tauri::command]
+pub async fn remove_launch_options(agent: Agents<'_>) -> Res<usize> {
+    agent.remove_launch_options().await
+}
+
+#[tauri::command]
+pub async fn reinstate_launch_option(agent: Agents<'_>, key: String) -> Res<()> {
+    let key = key.parse().map_err(|_| crate::text::UNKNOWN_GAME.to_owned())?;
+    agent.reinstate_launch_option(&key).await
+}
+
+#[tauri::command]
+pub async fn activate_launch_options(agent: Agents<'_>) -> Res<()> {
+    agent.activate_launch_options_now().await.map(drop)
 }
 
 #[tauri::command]

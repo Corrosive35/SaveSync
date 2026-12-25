@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use savesync_core::LogicalPath;
@@ -38,6 +37,7 @@ fn version(state: &LocalState, game: &str, name: &str) -> PreparedVersion {
             sha256: Sha256::digest(b"slot 0"),
             size: 6,
             path: PathBuf::from("/home/deck/Celeste/0.celeste"),
+            logical: None,
         }],
     }
 }
@@ -225,151 +225,144 @@ fn keys(names: &[&str]) -> BTreeSet<GameKey> {
     names.iter().map(|n| n.parse().unwrap()).collect()
 }
 
-fn eligible(names: &[&str], installing: bool) -> BTreeMap<GameKey, bool> {
-    names.iter().map(|n| (n.parse().unwrap(), installing)).collect()
+fn head(entries: Vec<Entry>) -> KnownHead {
+    KnownHead {
+        snapshot_id: SnapshotId::generate(),
+        seq: 1,
+        entries,
+        updated_at_ms: UnixMillis(1),
+    }
 }
 
 #[test]
-fn the_installed_list_and_games_to_examine_are_noted_together() {
+fn games_that_appear_are_those_missing_from_the_previous_list() {
     let dir = tempfile::tempdir().unwrap();
     let state = LocalState::open(dir.path()).unwrap();
-    let crimson: GameKey = "steam:3321460".parse().unwrap();
-    let hades: GameKey = "steam:1145360".parse().unwrap();
     let both = ["steam:3321460", "steam:1145360"];
     assert!(
-        state
-            .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], false), UnixMillis(100))
-            .unwrap()
-            .is_empty(),
-        "premier scan : rien n'apparaît"
+        state.note_installed(&keys(&both[..1])).unwrap().is_empty(),
+        "première liste : rien n'est « apparu »"
     );
-    assert_eq!(
-        state.examination(&crimson).unwrap(),
-        None,
-        "jeu présent au premier scan"
-    );
+    assert_eq!(state.note_installed(&keys(&both)).unwrap(), keys(&both[1..]));
+    assert!(state.note_installed(&keys(&both)).unwrap().is_empty());
+    assert_eq!(state.installed_games().unwrap(), Some(keys(&both)));
+}
 
-    state
-        .set_head(
-            &hades,
-            &KnownHead {
-                snapshot_id: SnapshotId::generate(),
-                seq: 1,
-                entries: Vec::new(),
-                updated_at_ms: UnixMillis(1),
-            },
+#[test]
+fn a_game_played_without_base_is_noted_until_a_base_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    state.set_server_link(&link(ServerId::generate())).unwrap();
+    let game: GameKey = "steam:940230".parse().unwrap();
+    let known: GameKey = "steam:1145360".parse().unwrap();
+    state.set_head(&known, &head(vec![])).unwrap();
+    state.note_played_here(&game).unwrap();
+    state.note_played_here(&known).unwrap();
+    assert!(state.played_here(&game).unwrap());
+    assert!(!state.played_here(&known).unwrap(), "une base existe : rien à noter");
+    state.set_head(&game, &head(vec![])).unwrap();
+    assert!(!state.played_here(&game).unwrap(), "la base efface le signal");
+
+    let other: GameKey = "steam:3321460".parse().unwrap();
+    state.note_played_here(&other).unwrap();
+    state.set_server_link(&link(ServerId::generate())).unwrap();
+    assert!(!state.played_here(&other).unwrap(), "un autre serveur repart de zéro");
+}
+
+#[test]
+fn the_first_link_question_holds_for_a_day_or_until_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(dir.path()).unwrap();
+    let day = i64::try_from(FIRST_LINK_WAIT.as_millis()).unwrap();
+    assert!(
+        !state.first_link_pending(UnixMillis(10)).unwrap(),
+        "pas de serveur relié"
+    );
+    let server = ServerId::generate();
+    let first = ServerLink {
+        linked_at_ms: UnixMillis(1_000),
+        ..link(server)
+    };
+    state.set_server_link(&first).unwrap();
+    assert!(state.first_link_pending(UnixMillis(1_000 + day - 1)).unwrap());
+    assert!(
+        !state.first_link_pending(UnixMillis(1_000 + day)).unwrap(),
+        "sans réponse, la règle par défaut au bout de 24 h"
+    );
+    state.set_first_link_choice(FirstLinkChoice::Server).unwrap();
+    assert!(!state.first_link_pending(UnixMillis(1_001)).unwrap());
+    assert_eq!(state.first_link_choice().unwrap(), Some(FirstLinkChoice::Server));
+
+    state.set_server_link(&first).unwrap();
+    assert_eq!(
+        state.first_link_choice().unwrap(),
+        Some(FirstLinkChoice::Server),
+        "même serveur : jamais reposée"
+    );
+    state.set_server_link(&link(ServerId::generate())).unwrap();
+    assert_eq!(
+        state.first_link_choice().unwrap(),
+        None,
+        "autre serveur : posée de nouveau"
+    );
+    state.set_first_link_choice(FirstLinkChoice::Device).unwrap();
+    state.forget_server().unwrap();
+    assert_eq!(state.first_link_choice().unwrap(), None);
+}
+
+#[test]
+fn examinations_of_a_previous_version_become_a_question_per_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let crimson: GameKey = "steam:3321460".parse().unwrap();
+    let hades: GameKey = "steam:1145360".parse().unwrap();
+    let celeste: GameKey = "steam:504230".parse().unwrap();
+    {
+        let state = LocalState::open(dir.path()).unwrap();
+        state.set_head(&hades, &head(vec![])).unwrap();
+        let conn = state.conn();
+        for (game, sessions) in [(&crimson, 2), (&hades, 2), (&celeste, 1)] {
+            conn.execute(
+                "INSERT INTO examinations (game, data) VALUES (?1, ?2)",
+                params![game.to_string(), format!(r#"{{"t0_ms":1,"sessions":{sessions}}}"#)],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('sync.installed_at', '{}')",
+            [],
         )
         .unwrap();
-    let appeared = state
-        .note_installed_at(&keys(&both), &eligible(&both, false), UnixMillis(200))
-        .unwrap();
-    assert_eq!(appeared, keys(&both[1..]));
-    assert_eq!(state.examination(&hades).unwrap(), None, "version déjà connue ici");
-
-    state
-        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(300))
-        .unwrap();
-    let appeared = state
-        .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], false), UnixMillis(400))
-        .unwrap();
-    assert_eq!(appeared, keys(&both[..1]));
-    let exam = state.examination(&crimson).unwrap().unwrap();
-    assert_eq!(exam.t0_ms, 300, "T0 : date de la liste où il manquait");
-    assert_eq!(exam.appeared_ms, Some(400), "date du scan où il est apparu");
-    assert!(!exam.installing);
-    state
-        .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], true), UnixMillis(500))
-        .unwrap();
-    assert!(state.examination(&crimson).unwrap().unwrap().installing);
-    let session = Session {
-        start_ms: 510,
-        end_ms: 520,
-        duration_ms: 10,
-        complete: true,
-    };
-    let another = Session {
-        start_ms: 60_000,
-        end_ms: 70_000,
-        duration_ms: 10_000,
-        complete: true,
-    };
-    assert!(state.record_session(&crimson, session).unwrap());
-    assert!(state.record_session(&crimson, another).unwrap());
-    let exam = state.examination(&crimson).unwrap().unwrap();
-    assert_eq!((exam.sessions, exam.session), (2, Some(session)));
-    assert!(!state.record_session(&hades, session).unwrap(), "rien à examiner");
-
-    state
-        .note_installed_at(&keys(&both[..1]), &eligible(&[], false), UnixMillis(600))
-        .unwrap();
+    }
+    let state = LocalState::open(dir.path()).unwrap();
     assert_eq!(
-        state.examination(&crimson).unwrap(),
-        None,
-        "plus examinable (ajouté à la main…)"
+        state.choices_pending().unwrap(),
+        keys(&["steam:3321460"]),
+        "un jeu qui a déjà une base n'a rien à choisir ; une seule partie : pas un refus, la table décide"
     );
-    state
-        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(700))
+    let rows: i64 = state
+        .conn()
+        .query_row("SELECT COUNT(*) FROM examinations", [], |row| row.get(0))
         .unwrap();
-    state
-        .note_installed_at(&keys(&both[..1]), &eligible(&both[..1], false), UnixMillis(800))
-        .unwrap();
-    state
-        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(900))
-        .unwrap();
+    assert_eq!(rows, 0, "table vidée mais gardée pour une version précédente");
+    assert_eq!(state.setting("sync.installed_at").unwrap(), None);
+    drop(state);
+    let state = LocalState::open(dir.path()).unwrap();
     assert_eq!(
-        state.examination(&crimson).unwrap(),
-        None,
-        "désinstallé : plus rien à examiner"
+        state.choices_pending().unwrap(),
+        keys(&["steam:3321460"]),
+        "relu sans perte"
     );
-}
-
-/// L'option de lancement et l'app notent la liste au même moment : l'apparition est vue une fois, l'examen reste.
-#[test]
-fn two_processes_noting_at_once_never_lose_the_game_to_examine() {
-    let dir = tempfile::tempdir().unwrap();
-    let first = LocalState::open(dir.path()).unwrap();
-    first
-        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(100))
-        .unwrap();
-    let game = ["steam:3321460"];
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let handles: Vec<_> = (0..2)
-        .map(|i| {
-            let (path, barrier) = (dir.path().to_path_buf(), std::sync::Arc::clone(&barrier));
-            std::thread::spawn(move || {
-                let state = LocalState::open(&path).unwrap();
-                barrier.wait();
-                state
-                    .note_installed_at(&keys(&game), &eligible(&game, false), UnixMillis(200 + i))
-                    .unwrap()
-                    .len()
-            })
-        })
-        .collect();
-    let seen: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
-    assert_eq!(seen, 1, "une seule apparition");
-    let exam = first.examination(&game[0].parse().unwrap()).unwrap().unwrap();
-    assert_eq!(exam.t0_ms, 100);
+    state.choice_answered(&crimson).unwrap();
+    assert!(state.choices_pending().unwrap().is_empty());
 }
 
 #[test]
-fn a_set_aside_closes_the_examination_and_goes_with_the_server() {
+fn a_set_aside_goes_with_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let state = LocalState::open(dir.path()).unwrap();
     let server = ServerId::generate();
     state.set_server_link(&link(server)).unwrap();
     let game: GameKey = "steam:3321460".parse().unwrap();
-    state
-        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(1))
-        .unwrap();
-    state
-        .note_installed_at(
-            &keys(&["steam:3321460"]),
-            &eligible(&["steam:3321460"], false),
-            UnixMillis(2),
-        )
-        .unwrap();
-    assert!(state.examination(&game).unwrap().is_some());
     let copy = dir.path().join("kept/steam_3321460/copie");
     std::fs::create_dir_all(&copy).unwrap();
     let aside = SetAside {
@@ -380,10 +373,10 @@ fn a_set_aside_closes_the_examination_and_goes_with_the_server() {
         files_modified_ms: Some(3),
         until_ms: 4,
         at_ms: 5,
+        from_device: Some("PC Bureau".into()),
     };
     state.record_set_aside(&game, &aside).unwrap();
     assert_eq!(state.set_aside(&game).unwrap(), Some(aside.clone()));
-    assert_eq!(state.examination(&game).unwrap(), None);
     let gone: GameKey = "steam:1145360".parse().unwrap();
     let without_copy = SetAside {
         copy: Some(dir.path().join("absente")),
@@ -406,55 +399,12 @@ fn a_set_aside_closes_the_examination_and_goes_with_the_server() {
 }
 
 #[test]
-fn the_same_session_seen_by_the_launch_option_and_the_app_counts_once() {
+fn the_prefill_stays_off_until_it_is_switched_on() {
     let dir = tempfile::tempdir().unwrap();
     let state = LocalState::open(dir.path()).unwrap();
-    let game: GameKey = "steam:940230".parse().unwrap();
-    state
-        .note_installed_at(&keys(&[]), &eligible(&[], false), UnixMillis(1))
-        .unwrap();
-    state
-        .note_installed_at(
-            &keys(&["steam:940230"]),
-            &eligible(&["steam:940230"], false),
-            UnixMillis(2),
-        )
-        .unwrap();
-    let by_run = Session {
-        start_ms: 10_000,
-        end_ms: 190_000,
-        duration_ms: 180_000,
-        complete: true,
-    };
-    let by_app = Session {
-        start_ms: 8_000,
-        end_ms: 192_000,
-        duration_ms: 184_000,
-        complete: false,
-    };
-    state.record_session(&game, by_run).unwrap();
-    state.record_session(&game, by_app).unwrap();
-    let exam = state.examination(&game).unwrap().unwrap();
-    assert_eq!(exam.sessions, 1, "à 2 s près, une seule partie");
-    assert_eq!(
-        exam.session,
-        Some(Session {
-            start_ms: 8_000,
-            end_ms: 192_000,
-            duration_ms: 184_000,
-            complete: true,
-        })
-    );
-    let later = Session {
-        start_ms: 300_000,
-        end_ms: 400_000,
-        duration_ms: 100_000,
-        complete: true,
-    };
-    state.record_session(&game, later).unwrap();
-    assert_eq!(
-        state.examination(&game).unwrap().unwrap().sessions,
-        2,
-        "une autre partie"
-    );
+    assert!(!state.prefill().unwrap(), "en essai : désactivé par défaut");
+    state.set_prefill(true).unwrap();
+    assert!(state.prefill().unwrap());
+    state.set_prefill(false).unwrap();
+    assert!(!state.prefill().unwrap());
 }

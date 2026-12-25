@@ -37,6 +37,12 @@ pub(crate) fn fake_game(key: &str, files: &[(&str, &Path)]) -> DetectedGame {
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        classes: Default::default(),
+        foreign_prefixes: Vec::new(),
+        cloud: Default::default(),
+        pending_prefix: None,
+        shared: Default::default(),
+        incomplete: false,
         aliases: Vec::new(),
     }
 }
@@ -107,6 +113,12 @@ fn offline_backup_stays_queued_without_duplicates() {
         .build()
         .unwrap();
 
+    assert_eq!(
+        runtime.block_on(engine.backup(&game, SnapshotReason::Auto)).unwrap(),
+        BackupOutcome::Skipped(SkipReason::Examining),
+        "sans base ni serveur, sans partie jouée : la vérification décidera"
+    );
+    state.note_played_here(&game.key).unwrap();
     let outcome = runtime.block_on(engine.backup(&game, SnapshotReason::Auto)).unwrap();
     assert!(matches!(outcome, BackupOutcome::Queued { .. }), "{outcome:?}");
     let queued = state.queued().unwrap();

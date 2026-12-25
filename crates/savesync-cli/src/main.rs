@@ -15,17 +15,20 @@ use savesync_agent::client::{
 use savesync_agent::custom;
 use savesync_agent::detect::install_fingerprint;
 use savesync_agent::detect::{
-    DetectedGame, GameSource, Host, MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, scan,
+    DetectedGame, GameSource, Host, MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestCache, ScanOptions,
+    scan_remembering,
 };
+use savesync_agent::diagnose;
 use savesync_agent::engine::watch::{self, SyncSetup, Watch, WatchConfig, WatchEvent};
 use savesync_agent::engine::{BackupOutcome, Engine, SkipReason};
 use savesync_agent::launch::{self, LaunchRequest, Launcher};
+use savesync_agent::launch_options::{self, Removal, RemoveError};
 use savesync_agent::registry::{self, RegistryAccess};
 use savesync_agent::restore::{
     self, Blocker, FileAction, LocalSaves, NewDeviceOverview, OverviewStatus, RestoreError, RestoreOptions,
     RestorePlan, Restorer, SafetyCause, VersionChoice,
 };
-use savesync_agent::state::{LocalState, ServerLink, TokenLocation, TokenStore, default_data_dir};
+use savesync_agent::state::{FirstLinkChoice, LocalState, ServerLink, TokenLocation, TokenStore, default_data_dir};
 use savesync_agent::sync::live::LiveConfig;
 use savesync_agent::sync::{SyncMode, SyncOutcome, Syncer};
 use savesync_core::api::{ErrorCode, ListSnapshotsQuery};
@@ -45,8 +48,9 @@ Utilisation :
                                        de vos autres appareils (Ctrl+C pour arrêter)
   savesync sync --all | <jeu>          Récupère les versions plus récentes de vos autres appareils et envoie
                                        celles de cet appareil
-  savesync run [jeu] -- <commande>     Récupère le jeu si besoin, le lance, puis le sauvegarde à sa fermeture.
-                                       Option de lancement Steam : savesync run -- %command%
+  savesync run [jeu] -- <commande>     Récupère le jeu si besoin, le lance, puis le sauvegarde à sa fermeture
+  savesync launch-options --remove-all Retire de tous les jeux Steam l'option de lancement posée par SaveSync
+                                       (Steam doit être fermé)
   savesync restore <jeu> [--version n°] [--dry-run] [--yes]
                                        Restaure la dernière version d'un jeu, ou la version indiquée
   savesync restore --all [--dry-run] [--yes]
@@ -56,6 +60,8 @@ Utilisation :
                                        Même nom qu'un jeu ajouté sur un autre appareil : ce dossier lui est associé
   savesync remove <jeu>                Retire un jeu ajouté à la main (rien n'est supprimé, ni ici ni sur le serveur)
   savesync unlink                      Délie cet appareil du serveur (rien n'est supprimé sur le serveur)
+  savesync diagnose [--game <jeu>]     Affiche un diagnostic à joindre à une demande d'aide : noms des jeux et de
+                                       leurs dossiers, jamais vos fichiers ni l'accès au serveur
 
 Options :
   --steam <dossier>                    Dossier de Steam, s'il n'est pas trouvé tout seul
@@ -115,6 +121,10 @@ enum Command {
         game: String,
     },
     Unlink,
+    RemoveLaunchOptions,
+    Diagnose {
+        game: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -161,13 +171,16 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut steam = Vec::new();
     let mut positional = Vec::new();
     let mut name = None;
+    let mut game = None;
     let mut all = false;
     let mut version = None;
     let mut flags = RestoreFlags::default();
+    let mut remove_all = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--steam" => steam.push(PathBuf::from(args.next().ok_or("--steam : dossier attendu")?)),
             "--name" => name = Some(args.next().ok_or("--name : nom attendu")?),
+            "--game" => game = Some(args.next().ok_or("--game : jeu attendu")?),
             "--all" => all = true,
             "--version" => {
                 let text = args.next().ok_or("--version : numéro de version attendu")?;
@@ -181,6 +194,7 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--dry-run" => flags.dry_run = true,
             "--yes" | "-y" => flags.yes = true,
             "--steam-cloud" => flags.steam_cloud = true,
+            "--remove-all" => remove_all = true,
             "-h" | "--help" | "help" => return Err(String::new()),
             other if other.starts_with("--") => return Err(format!("option inconnue : {other}")),
             _ => positional.push(arg),
@@ -203,7 +217,14 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             )),
         }
     };
+    if verb != "launch-options" && remove_all {
+        return Err(format!("{verb} : --remove-all ne sert qu'à launch-options"));
+    }
+    if verb != "diagnose" && game.is_some() {
+        return Err(format!("{verb} : --game ne sert qu'à diagnose"));
+    }
     let command = match verb.as_str() {
+        "diagnose" if rest.is_empty() => Command::Diagnose { game },
         "find" if rest.is_empty() => Command::Find,
         "link" if rest.len() <= 1 => Command::Link {
             address: rest.into_iter().next(),
@@ -250,7 +271,9 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             game: one(&rest, "jeu")?,
         },
         "unlink" if rest.is_empty() => Command::Unlink,
-        "find" | "link" | "status" | "backup" | "watch" | "sync" | "run" | "restore" | "unlink" => {
+        "launch-options" if remove_all && rest.is_empty() => Command::RemoveLaunchOptions,
+        "launch-options" => return Err("launch-options : --remove-all attendu".into()),
+        "find" | "link" | "status" | "backup" | "watch" | "sync" | "run" | "restore" | "unlink" | "diagnose" => {
             return Err(format!("{verb} : arguments en trop"));
         }
         other => return Err(format!("commande inconnue : {other}")),
@@ -305,6 +328,8 @@ async fn main() -> ExitCode {
             Command::Add { folder, name } => app.add(folder, name).await,
             Command::Remove { game } => app.remove(&game).await,
             Command::Unlink => app.unlink().await,
+            Command::RemoveLaunchOptions => app.remove_launch_options(),
+            Command::Diagnose { game } => app.diagnose(game).await,
         },
         Err(error) => Err(error),
     };
@@ -475,6 +500,8 @@ impl App {
             device_name: identity.name.clone(),
             linked_at_ms: UnixMillis::now(),
         })?;
+        // Sans écran pour poser la question : la réponse par défaut.
+        self.state.set_first_link_choice(FirstLinkChoice::Server)?;
         println!();
         println!("Cet appareil est relié à « {} ».", found.info.name);
         if location == TokenLocation::File {
@@ -589,7 +616,7 @@ impl App {
             if game.steam_cloud {
                 notes.push("Steam Cloud : gardé en archive".into());
             }
-            if game.needs_confirmation() && !game.key_collision {
+            if (game.needs_confirmation() || !game.shared.to_confirm.is_empty()) && !game.key_collision {
                 notes.push("emplacement à confirmer".into());
             }
             println!("  {:<36} {}", game.name, notes.join(" · "));
@@ -954,8 +981,7 @@ impl App {
                 let manifest = ManifestCache::new(host.cache_dir()).load().ok().flatten();
                 scan_with(&host, &state, &steam, manifest.as_ref(), access.clone())
             }),
-            budget: launch::DECISION_LIMIT,
-            after_budget: launch::AFTER_LIMIT,
+            limits: launch::Limits::default(),
         };
         launch::run(launcher, LaunchRequest { game, command }).await
     }
@@ -1135,6 +1161,35 @@ impl App {
         Ok(ExitCode::SUCCESS)
     }
 
+    fn remove_launch_options(&self) -> CliResult {
+        let log = launch::Log::named(self.state.dir(), "launch-options.log");
+        let roots = launch_options::steam_roots(&self.host, self.steam.first().cloned());
+        let context = launch_options::Context {
+            state: &self.state,
+            home: self.host.home(),
+            launcher: launch_options::launcher_path(&self.host),
+            steam_open: &launch_options::steam_running,
+            log: &log,
+        };
+        match launch_options::remove_everywhere(&context, &self.host, &roots, Removal::SwitchedOff)? {
+            Ok(count) => {
+                println!("Option de lancement retirée de {count} jeu(x). Vos options d'origine sont remises.");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(RemoveError::SteamOpen) => Err(Fail(
+                "Steam est ouvert : quittez-le, puis relancez la commande. Rien n'a été modifié.".into(),
+            )),
+            Err(RemoveError::Busy) => Err(Fail(
+                "SaveSync modifie déjà vos options de lancement : réessayez dans un instant.".into(),
+            )),
+            Err(RemoveError::Partial { removed, failed }) => Err(Fail(format!(
+                "Option de lancement retirée de {removed} jeu(x), mais encore présente ailleurs ({failed} échec(s)). \
+                 Vos jeux démarrent normalement. Détail : {}",
+                log.path().display()
+            ))),
+        }
+    }
+
     async fn unlink(&self) -> CliResult {
         let Some(link) = self.state.server_link()? else {
             println!("Cet appareil n'est relié à aucun serveur.");
@@ -1187,6 +1242,45 @@ impl App {
             }
             Err(_) => None,
         }
+    }
+
+    async fn diagnose(&self, game: Option<String>) -> CliResult {
+        let (server_version, server_games) = match self.linked() {
+            Ok((_, client)) => (
+                client.info().await.ok().map(|info| info.server_version),
+                client.games().await.map(|list| list.games).unwrap_or_default(),
+            ),
+            Err(_) => (None, Vec::new()),
+        };
+        let game = match game {
+            Some(query) => {
+                let (games, _) = self.scan().await?;
+                Some(pick_game(&games, &query)?.key.clone())
+            }
+            None => None,
+        };
+        let context = diagnose::Context {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            server_version,
+            server_games,
+            game,
+        };
+        let manifest = self.manifest().await;
+        let (host, steam, state) = (self.host.clone(), self.steam.clone(), Arc::clone(&self.state));
+        let access = registry::scan_access(&self.state);
+        let text = tokio::task::spawn_blocking(move || {
+            let mut options = ScanOptions::new(host);
+            options.manifest = manifest.as_ref();
+            options.custom_games = custom::list(&state).unwrap_or_default();
+            options.registry = access;
+            if !steam.is_empty() {
+                options.steam_roots = Some(steam);
+            }
+            diagnose::diagnose(options, &state, &context)
+        })
+        .await?;
+        print!("{text}");
+        Ok(ExitCode::SUCCESS)
     }
 
     async fn scan(&self) -> Result<(Vec<DetectedGame>, bool), Fail> {
@@ -1367,7 +1461,7 @@ fn print_overview(overview: &NewDeviceOverview) {
                         ));
                     }
                 }
-                OverviewStatus::Waiting(blocker @ Blocker::PrefixMissing) => notes.push(blocker.to_string()),
+                OverviewStatus::Waiting(blocker @ Blocker::PrefixNeeded) => notes.push(blocker.to_string()),
                 OverviewStatus::Blocked(blockers) => {
                     notes.extend(blockers.iter().map(Blocker::to_string));
                 }
@@ -1383,7 +1477,7 @@ fn print_overview(overview: &NewDeviceOverview) {
         &|s| matches!(s, OverviewStatus::Waiting(Blocker::NotInstalled)),
     );
     section(
-        "À lancer une première fois sur cet appareil",
+        "Mis en place au premier lancement du jeu",
         &|s| matches!(s, OverviewStatus::Waiting(blocker) if *blocker != Blocker::NotInstalled),
     );
     section("Suivis par Steam Cloud (exclus)", &|s| {
@@ -1442,7 +1536,7 @@ fn scan_with(
     if !steam.is_empty() {
         options.steam_roots = Some(steam.to_vec());
     }
-    scan(&options).games
+    scan_remembering(options, state).games
 }
 
 fn pick_game<'a>(games: &'a [DetectedGame], query: &str) -> Result<&'a DetectedGame, Fail> {

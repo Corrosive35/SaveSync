@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use savesync_core::api::{GameSummary, ListSnapshotsQuery, SnapshotSummary};
 use savesync_core::logical_path::{CaseCollision, WindowsIssue};
+use savesync_core::save_location::{PROGRAM_EXTENSIONS, normalize_component};
 use savesync_core::snapshot::{Entry, SnapshotManifest};
 use savesync_core::{GameKey, LogicalPath, Sha256, SnapshotId, SnapshotReason, UnixMillis};
 use thiserror::Error;
@@ -70,14 +72,17 @@ pub struct UnusualFile {
     pub reason: UnusualReason,
 }
 
-/// Programmes et raccourcis : une version venue d'un autre appareil ne doit jamais en déposer d'office.
-pub const PROGRAM_EXTENSIONS: [&str; 21] = [
-    "exe", "dll", "com", "bat", "cmd", "ps1", "vbs", "js", "lnk", "scr", "msi", "so", "sh", "desktop", "asi", "pyd",
-    "jar", "dylib", "cpl", "ocx", "asar",
-];
+/// Extensions de scripts que des jeux donnent à leurs saves ou à leurs parties enregistrées.
+const SCRIPT_OR_SAVE: [&str; 3] = ["rpy", "run", "wsf"];
 
+/// Une version venue d'un autre appareil ne doit jamais déposer d'office un programme, un script ou un raccourci.
+/// `x.exe::$DATA` désigne le contenu de `x.exe` sous Windows.
 pub fn is_program_name(name: &str) -> bool {
-    let name = name.trim_end_matches(['.', ' ']).to_lowercase();
+    name.split(':').any(names_a_program)
+}
+
+fn names_a_program(name: &str) -> bool {
+    let name = normalize_component(name);
     let mut parts = name.split('.').skip(1).peekable();
     let mut last = None;
     while let Some(part) = parts.next() {
@@ -138,7 +143,7 @@ pub enum Blocker {
     GameRunning,
     RunningUnknown(String),
     NotInstalled,
-    PrefixMissing,
+    PrefixNeeded,
     SteamCloud,
     KeyCollision,
     Unresolvable(LogicalPath),
@@ -155,7 +160,7 @@ pub enum Blocker {
 
 impl Blocker {
     pub fn is_waiting(&self) -> bool {
-        matches!(self, Self::NotInstalled | Self::PrefixMissing)
+        matches!(self, Self::NotInstalled | Self::PrefixNeeded)
     }
 }
 
@@ -165,10 +170,7 @@ impl fmt::Display for Blocker {
             Self::GameRunning => f.write_str("le jeu est ouvert : fermez-le, puis relancez la restauration"),
             Self::RunningUnknown(error) => write!(f, "impossible de vérifier que le jeu est fermé ({error})"),
             Self::NotInstalled => f.write_str("le jeu n'est pas installé sur cet appareil"),
-            Self::PrefixMissing => f.write_str(
-                "le jeu n'a encore jamais été lancé sur cet appareil : lancez-le une fois, quittez-le, puis relancez \
-                 la restauration",
-            ),
+            Self::PrefixNeeded => f.write_str("elle sera mise en place au premier lancement du jeu"),
             Self::SteamCloud => f.write_str("Steam Cloud suit déjà ce jeu et remet lui-même ses sauvegardes en place"),
             Self::KeyCollision => {
                 f.write_str("deux jeux de cet appareil portent ce nom : choisissez d'abord celui à suivre")
@@ -534,10 +536,6 @@ impl<'a> Restorer<'a> {
         self.engine.client()
     }
 
-    pub(crate) fn host(&self) -> &Host {
-        &self.host
-    }
-
     pub fn running(&self, game: &DetectedGame) -> Result<bool, String> {
         let mut probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(appid) = game.steam_appid
@@ -617,7 +615,43 @@ impl<'a> Restorer<'a> {
             entries,
             head_entries,
         };
-        self.build(game.clone(), target, options, None).await
+        let game = self.current(game, summary).into_owned();
+        self.build(game, target, options, None).await
+    }
+
+    /// Emplacements arrivés avec cette liste, inconnus du scan.
+    pub(crate) fn current<'g>(&self, game: &'g DetectedGame, summary: &GameSummary) -> Cow<'g, DetectedGame> {
+        let mut learned = game.clone();
+        if !learned.learn(&summary.save_locations, &self.host) {
+            return Cow::Borrowed(game);
+        }
+        let unfollowed = learned.classes.unfollowed();
+        let _ = self
+            .state()
+            .update_shared(&game.key, |shared| shared.unfollowed = unfollowed);
+        Cow::Owned(learned)
+    }
+
+    /// Récupération de la tête déjà connue, pour les seuls fichiers absents de `base`.
+    pub(crate) async fn plan_join(
+        &self,
+        game: &DetectedGame,
+        summary: &GameSummary,
+        base: Vec<Entry>,
+    ) -> Result<RestorePlan, RestoreError> {
+        let head = summary.head.clone().ok_or(RestoreError::NotOnServer)?;
+        let entries = self.version_entries(&head).await?;
+        let target = Target {
+            version: head.clone(),
+            server_head: Some(head),
+            entries: entries.clone(),
+            head_entries: Some(entries),
+        };
+        let options = RestoreOptions {
+            retrieval: true,
+            ..RestoreOptions::default()
+        };
+        self.build(game.clone(), target, options, Some(base)).await
     }
 
     /// Récupération de la tête comme si `base` était la dernière version connue ici, sans la noter.
@@ -825,12 +859,22 @@ impl<'a> Restorer<'a> {
             }
             BackupOutcome::Skipped(SkipReason::KeyCollision) => Err(RestoreError::Blocked(vec![Blocker::KeyCollision])),
             BackupOutcome::Skipped(SkipReason::Busy | SkipReason::Examining) => Err(RestoreError::Busy),
+            BackupOutcome::Skipped(SkipReason::IncompleteScan) => Err(RestoreError::NotSavedFirst(
+                "la recherche des sauvegardes n'a pas pu tout lire".into(),
+            )),
         }
     }
 
     async fn write_version(&self, plan: &RestorePlan, blobs: &Path) -> Result<SafetyCopy, RestoreError> {
         // Mise de côté : la copie garde tous les fichiers trouvés, même ceux identiques à la version mise en place.
-        let keep_all = plan.aside.is_some();
+        // Trop grosse pour l'espace libre, elle n'est pas faite : la version envoyée au serveur suffit, et la mise en
+        // place garde la copie de sécurité ordinaire.
+        let found_size: u64 = plan.base.iter().flatten().map(|e| e.size).sum();
+        let aside = plan
+            .aside
+            .as_ref()
+            .filter(|_| fits_kept(self.state().dir(), found_size));
+        let keep_all = aside.is_some();
         let touched: Vec<Touched> = plan
             .files
             .iter()
@@ -852,7 +896,7 @@ impl<'a> Restorer<'a> {
                 new_sha256: None,
             }))
             .collect();
-        let cause = match &plan.aside {
+        let cause = match aside {
             Some(aside) => SafetyCause::SetAside {
                 version_id: plan.version.id,
                 version_seq: plan.version.seq,
@@ -1159,4 +1203,11 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(task)
         .await
         .map_err(|e| RestoreError::Task(e.to_string()))?
+}
+
+/// Part de l'espace libre que la copie d'une mise de côté peut prendre.
+const KEPT_SHARE: u64 = 10;
+
+fn fits_kept(dir: &Path, size: u64) -> bool {
+    fs4::available_space(dir).is_ok_and(|free| size <= free / KEPT_SHARE)
 }

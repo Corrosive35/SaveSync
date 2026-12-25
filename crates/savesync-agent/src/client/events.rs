@@ -41,7 +41,7 @@ impl EventStream {
                     }
                 }
                 Ok(None) => return None,
-                Err(error) => return Some(Err(transport_error(&error))),
+                Err(error) => return Some(Err(transport_error(error))),
             }
         }
     }

@@ -56,17 +56,21 @@
         {version.deviceName ?? t.removedDevice} · {plural(version.fileCount, 'fichier', 'fichiers')} · {size(version.totalSize)}
       </p>
     </div>
-    <div class="stack tight">
-      <label for="version-label">{t.labelField}</label>
-      <input
-        id="version-label"
-        type="text"
-        maxlength="80"
-        placeholder={t.labelPlaceholder}
-        bind:value={label}
-        autocomplete="off"
-      />
-    </div>
+    {#if version.archive}
+      <p class="muted small">{t.archiveLabelFixed}</p>
+    {:else}
+      <div class="stack tight">
+        <label for="version-label">{t.labelField}</label>
+        <input
+          id="version-label"
+          type="text"
+          maxlength="80"
+          placeholder={t.labelPlaceholder}
+          bind:value={label}
+          autocomplete="off"
+        />
+      </div>
+    {/if}
     <label class="pin">
       <input type="checkbox" bind:checked={pinned} />
       <span class="stack tight">

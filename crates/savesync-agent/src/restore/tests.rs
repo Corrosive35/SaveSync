@@ -12,8 +12,9 @@ use super::files;
 use super::plan::{self, PlanInput};
 use super::safety::{self, Header, SafetyCause, Touched};
 use super::*;
+use crate::detect::manifest::FileRule;
 use crate::detect::{
-    Confidence, DetectedGame, EnvKind, GameSource, Host, LinuxDirs, SaveFile, SaveLocation, WindowsDirs,
+    Confidence, DetectedGame, EnvKind, FileClasses, GameSource, Host, LinuxDirs, SaveFile, SaveLocation, WindowsDirs,
 };
 use crate::state::LocalState;
 
@@ -131,6 +132,12 @@ fn game(files: &[(&str, &Path)]) -> DetectedGame {
         truncated: false,
         key_collision: false,
         suggested_key: None,
+        classes: Default::default(),
+        foreign_prefixes: Vec::new(),
+        cloud: Default::default(),
+        pending_prefix: None,
+        shared: Default::default(),
+        incomplete: false,
         aliases: Vec::new(),
     }
 }
@@ -277,7 +284,7 @@ fn what_blocks_a_restore() {
     let no_prefix = fx.plan(game(&[]), fx.linux(), windows_save);
     assert_eq!(
         no_prefix.blockers,
-        [Blocker::PrefixMissing],
+        [Blocker::PrefixNeeded],
         "un seul blocage pour tout le jeu"
     );
     assert!(no_prefix.is_waiting());
@@ -723,6 +730,14 @@ fn programs_and_shortcuts_are_recognised() {
         "panneau.cpl",
         "ancien.OCX",
         "app.asar",
+        "x.exe::$DATA",
+        "x.exe:flux",
+        "partie.sav:x.exe",
+        "x.exe. ::$DATA",
+        "ｘ.ｅｘｅ",
+        "reglages.reg",
+        "mod.py",
+        "jeu.x86_64",
     ] {
         assert!(is_program_name(name), "{name}");
     }
@@ -734,9 +749,98 @@ fn programs_and_shortcuts_are_recognised() {
         "desktop",
         "notes.shtml",
         "game.sys",
+        "partie 12:30.sav",
     ] {
         assert!(!is_program_name(name), "{name}");
     }
+}
+
+#[test]
+fn a_hidden_program_is_reported_before_a_restore() {
+    let fx = Fixture::new();
+    let mut celeste = game(&[]);
+    celeste.save_locations = vec![SaveLocation::dir(fx.home().join("Celeste/Saves"))];
+    let entries = vec![entry("<home>/Celeste/Saves/x.exe::$DATA", b"MZ")];
+    let manual = fx.plan(celeste.clone(), fx.linux(), entries.clone());
+    assert_eq!(manual.unusual.len(), 1);
+    assert_eq!(manual.unusual[0].reason, UnusualReason::Program);
+    let unattended = RestoreOptions {
+        retrieval: true,
+        ..RestoreOptions::default()
+    };
+    let plan = fx.plan_with(celeste, fx.linux(), entries, Ok(false), unattended);
+    assert_eq!(plan.blockers, [Blocker::UnusualFiles(1)]);
+}
+
+#[test]
+fn a_script_extension_named_by_the_rule_of_the_game_is_a_save() {
+    let fx = Fixture::new();
+    let unattended = RestoreOptions {
+        retrieval: true,
+        ..RestoreOptions::default()
+    };
+    let replay = vec![entry("<home>/Celeste/replay/th_01.rpy", b"partie enregistree")];
+    let with_rule = |path: &str| {
+        let mut game = game(&[]);
+        let rule = FileRule {
+            path: path.into(),
+            tags: vec!["save".into()],
+            when: Vec::new(),
+        };
+        game.save_locations = vec![SaveLocation::dir(fx.home().join("Celeste"))];
+        game.classes = FileClasses::from_rules(&[rule], None, None);
+        game
+    };
+    let plan = |path: &str, entries: &[Entry]| {
+        let entries = entries.to_vec();
+        fx.plan_with(with_rule(path), fx.linux(), entries, Ok(false), unattended)
+    };
+    assert!(plan("<home>/Celeste/replay/*.rpy", &replay).is_ready());
+    let folder = plan("<home>/Celeste/replay", &replay);
+    assert_eq!(
+        folder.blockers,
+        [Blocker::UnusualFiles(1)],
+        "un dossier ne dit rien des scripts"
+    );
+    let program = [entry("<home>/Celeste/mods/x.exe", b"MZ")];
+    let program = plan("<home>/Celeste/mods/*.exe", &program);
+    assert_eq!(
+        program.blockers,
+        [Blocker::UnusualFiles(1)],
+        "un programme reste signalé"
+    );
+
+    // Déjà là et identique : rien n'est écrit, le reste de la partie peut arriver.
+    let script = fx.home().join("Celeste/Saves/mod.py");
+    write(&script, b"print()");
+    let entries = [
+        entry("<home>/Celeste/Saves/mod.py", b"print()"),
+        entry("<home>/Celeste/Saves/1.sav", b"partie"),
+    ];
+    assert!(plan("<home>/Celeste/Saves", &entries).is_ready());
+    write(&script, b"autre script");
+    assert!(!plan("<home>/Celeste/Saves", &entries).is_ready());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_short_name_that_leads_elsewhere_is_reported() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.home().join("Celeste/Autre dossier")).unwrap();
+    std::os::unix::fs::symlink(
+        fx.home().join("Celeste/Autre dossier"),
+        fx.home().join("Celeste/AUTRED~1"),
+    )
+    .unwrap();
+    let mut celeste = game(&[]);
+    celeste.save_locations = vec![SaveLocation::dir(fx.home().join("Celeste"))];
+    let entries = vec![
+        entry("<home>/Celeste/AUTRED~1/1.sav", b"a"),
+        entry("<home>/Celeste/partie~1.sav", b"b"),
+    ];
+    let plan = fx.plan(celeste, fx.linux(), entries);
+    let unusual: Vec<&str> = plan.unusual.iter().map(|u| u.path.file_name()).collect();
+    assert_eq!(unusual, ["1.sav"], "un vrai nom de fichier avec « ~1 » reste permis");
 }
 
 #[test]
@@ -855,8 +959,11 @@ fn a_shared_root_without_a_named_folder_is_no_save_folder_without_a_preview() {
     ] {
         let plan = fx.plan_with(game.clone(), fx.linux(), entries.clone(), Ok(false), options);
         let unusual: Vec<(&str, UnusualReason)> = plan.unusual.iter().map(|u| (u.path.as_str(), u.reason)).collect();
-        let expected: Vec<(&str, UnusualReason)> =
-            suspicious.iter().map(|p| (*p, UnusualReason::OutsideSaves)).collect();
+        let expected = [
+            (suspicious[0], UnusualReason::OutsideSaves),
+            (suspicious[1], UnusualReason::OutsideSaves),
+            (suspicious[2], UnusualReason::Program),
+        ];
         assert_eq!(unusual, expected, "{options:?}");
         assert_eq!(plan.blockers, [Blocker::UnusualFiles(3)], "{options:?}");
     }
@@ -1040,4 +1147,98 @@ fn a_clock_ahead_never_purges_a_set_aside_copy_before_the_server_time() {
     fx.state.note_server_time(UnixMillis(now.0 + 366 * DAY_MS)).unwrap();
     assert_eq!(safety::purge_at(&fx.state, SAFETY_RETENTION, two_years), 1);
     assert!(!kept.exists());
+}
+
+#[test]
+fn a_retrieval_never_writes_nor_removes_logs_and_device_settings() {
+    let fx = Fixture::new();
+    let save = fx.home().join("Jeu/0.sav");
+    let log = fx.home().join("Jeu/Player.log");
+    let settings = fx.home().join("Jeu/GameUserSettings.ini");
+    write(&save, b"partie 1");
+    write(&log, b"journal d'ici");
+    write(&settings, b"1080p");
+    let mut detected = game(&[
+        ("<home>/Jeu/0.sav", &save),
+        ("<home>/Jeu/GameUserSettings.ini", &settings),
+    ]);
+    detected.save_locations = vec![SaveLocation::dir(fx.home().join("Jeu"))];
+    let input = PlanInput {
+        game: detected,
+        host: fx.linux(),
+        version: summary(3),
+        server_head: Some(summary(3)),
+        entries: vec![
+            entry("<home>/Jeu/0.sav", b"partie 2"),
+            entry("<home>/Jeu/Player.log", b"journal d'ailleurs"),
+        ],
+        head_entries: None,
+        known_head: Some(vec![
+            entry("<home>/Jeu/0.sav", b"partie 1"),
+            entry("<home>/Jeu/Player.log", b"journal d'ici"),
+            entry("<home>/Jeu/GameUserSettings.ini", b"1080p"),
+        ]),
+        running: Ok(false),
+        options: RestoreOptions {
+            retrieval: true,
+            ..RestoreOptions::default()
+        },
+        registry: RegistryAccess::system(),
+    };
+    let plan = plan::build(&fx.state, input).unwrap();
+    assert!(plan.is_ready(), "{:?}", plan.blockers);
+    let written: Vec<&str> = plan
+        .files
+        .iter()
+        .filter(|f| f.action != FileAction::Same)
+        .map(|f| f.entry.path.file_name())
+        .collect();
+    assert_eq!(written, ["0.sav"]);
+    assert!(plan.removals.is_empty(), "{:?}", plan.removals);
+    assert!(plan.ignored.is_empty());
+}
+
+#[test]
+fn a_manual_restore_writes_device_settings_only_where_missing() {
+    let fx = Fixture::new();
+    let settings = fx.home().join("Jeu/Saved/Config/GameUserSettings.ini");
+    write(&settings, b"reglages d'ici");
+    let detected = game(&[("<home>/Jeu/Saved/Config/GameUserSettings.ini", &settings)]);
+    let plan = fx.plan(
+        detected,
+        fx.linux(),
+        vec![
+            entry("<home>/Jeu/Saved/Config/Engine.ini", b"moteur"),
+            entry("<home>/Jeu/Saved/Config/GameUserSettings.ini", b"reglages d'ailleurs"),
+            entry("<home>/Jeu/Saved/Logs/Jeu.log", b"journal"),
+            entry("<home>/Jeu/Saved/SaveGames/0.sav", b"partie"),
+        ],
+    );
+    assert!(plan.is_ready(), "{:?}", plan.blockers);
+    let actions: Vec<(&str, FileAction, bool)> = plan
+        .files
+        .iter()
+        .map(|f| (f.entry.path.file_name(), f.action, f.target.is_some()))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("Engine.ini", FileAction::Add, true),
+            ("GameUserSettings.ini", FileAction::Same, true),
+            ("Jeu.log", FileAction::Same, false),
+            ("0.sav", FileAction::Add, true),
+        ]
+    );
+}
+
+#[test]
+fn the_copy_of_a_set_aside_takes_at_most_a_tenth_of_the_free_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = fs4::available_space(dir.path()).unwrap();
+    assert!(super::fits_kept(dir.path(), free / 10));
+    assert!(!super::fits_kept(dir.path(), free / 10 + 1));
+    assert!(
+        !super::fits_kept(&dir.path().join("absent"), 0),
+        "espace illisible : pas de copie"
+    );
 }

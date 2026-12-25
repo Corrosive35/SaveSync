@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -6,10 +6,14 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use savesync_core::{GameKey, SnapshotId, UnixMillis};
 use serde::{Deserialize, Serialize};
 
-use super::{INSTALLED_AT_KEY, INSTALLED_KEY, LocalState, SERVER_TIME_KEY, StateError, to_json};
+use super::{INSTALLED_KEY, LocalState, SERVER_TIME_KEY, StateError, to_json};
 
-/// Écart maximal entre la dernière fois que le jeu a été vu fermé et le début (ou la fin) de la partie.
-pub const SEEN_GAP: Duration = Duration::from_secs(10);
+const FIRST_LINK_CHOICE_KEY: &str = "sync.first_link_choice";
+const CHOICES_KEY: &str = "sync.choices";
+
+fn played_key(game: &GameKey) -> String {
+    format!("sync.played_here.{game}")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,57 +22,24 @@ pub enum AsideKind {
     FirstLaunch,
 }
 
-/// Partie vue par cette instance : `complete` seulement si le jeu a été vu fermé juste avant et juste après.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Session {
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub duration_ms: i64,
-    pub complete: bool,
+/// Réponse à la question de la première liaison, pour les jeux qui ont ici une partie que le serveur n'a pas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstLinkChoice {
+    Server,
+    Device,
 }
 
-impl Session {
-    /// L'option de lancement et l'app voient la même partie : à `SEEN_GAP` près, c'est une seule partie.
-    fn overlaps(&self, other: &Session) -> bool {
-        let gap = i64::try_from(SEEN_GAP.as_millis()).unwrap_or(i64::MAX);
-        self.start_ms <= other.end_ms.saturating_add(gap) && other.start_ms <= self.end_ms.saturating_add(gap)
-    }
-
-    fn merge(&mut self, other: &Session) {
-        let start = self.start_ms.min(other.start_ms);
-        let end = self.end_ms.max(other.end_ms);
-        self.duration_ms = self.duration_ms.max(other.duration_ms).max(end.saturating_sub(start));
-        self.start_ms = start;
-        self.end_ms = end;
-        self.complete |= other.complete;
+impl FirstLinkChoice {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Device => "device",
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeenFiles {
-    pub at_ms: i64,
-    pub paths: Vec<String>,
-}
-
-/// Jeu apparu parmi les jeux installés sans version connue ici : ses fichiers ne partent pas seuls.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Examination {
-    pub t0_ms: i64,
-    /// Date du scan où le jeu est apparu : l'attente d'un téléchargement se compte d'elle, pas de T0.
-    #[serde(default)]
-    pub appeared_ms: Option<i64>,
-    #[serde(default)]
-    pub installing: bool,
-    #[serde(default)]
-    pub sessions: u32,
-    #[serde(default)]
-    pub session: Option<Session>,
-    #[serde(default)]
-    pub seen: Option<SeenFiles>,
-    /// Mise de côté envoyée, pas encore mise en place : sa reprise garde son type.
-    #[serde(default)]
-    pub pending: Option<(SnapshotId, AsideKind)>,
-}
+/// Sans réponse dans l'app (liaison par Decky, agent seul), la règle par défaut s'applique passé ce délai.
+pub const FIRST_LINK_WAIT: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetAside {
@@ -80,159 +51,91 @@ pub struct SetAside {
     pub files_modified_ms: Option<i64>,
     pub until_ms: i64,
     pub at_ms: i64,
+    /// Appareil dont la partie a été mise en place à la place de ces fichiers.
+    #[serde(default)]
+    pub from_device: Option<String>,
 }
 
 impl LocalState {
-    /// Une seule transaction : un arrêt brutal ne sépare jamais la liste notée des jeux à examiner.
-    pub fn note_installed_at(
-        &self,
-        installed: &BTreeSet<GameKey>,
-        eligible: &BTreeMap<GameKey, bool>,
-        at: UnixMillis,
-    ) -> Result<BTreeSet<GameKey>, StateError> {
+    /// Jeux apparus depuis la liste notée précédente ; aucun à la toute première.
+    pub fn note_installed(&self, installed: &BTreeSet<GameKey>) -> Result<BTreeSet<GameKey>, StateError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let setting = |key: &str| -> Result<Option<String>, StateError> {
-            Ok(tx
-                .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| row.get(0))
-                .optional()?)
-        };
-        let before: Option<BTreeSet<GameKey>> = match setting(INSTALLED_KEY)? {
+        let before: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key = ?1", [INSTALLED_KEY], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let appeared = match before {
             Some(text) => {
                 let keys: Vec<String> = serde_json::from_str(&text).map_err(|e| StateError::Corrupt(e.to_string()))?;
-                Some(keys.iter().filter_map(|k| k.parse().ok()).collect())
+                let before: BTreeSet<GameKey> = keys.iter().filter_map(|k| k.parse().ok()).collect();
+                installed.difference(&before).cloned().collect()
             }
-            None => None,
+            None => BTreeSet::new(),
         };
-        let t0: Option<i64> = setting(INSTALLED_AT_KEY)?.and_then(|text| text.parse().ok());
-        let appeared: BTreeSet<GameKey> = before
-            .map(|before| installed.difference(&before).cloned().collect())
-            .unwrap_or_default();
         let keys: Vec<String> = installed.iter().map(ToString::to_string).collect();
-        let upsert = "INSERT INTO settings (key, value) VALUES (?1, ?2) \
-                      ON CONFLICT (key) DO UPDATE SET value = excluded.value";
-        tx.execute(upsert, params![INSTALLED_KEY, to_json(&keys)?])?;
-        tx.execute(upsert, params![INSTALLED_AT_KEY, at.0.to_string()])?;
-
-        let rows: Vec<(String, String)> = {
-            let mut statement = tx.prepare("SELECT game, data FROM examinations")?;
-            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<Result<_, _>>()?
-        };
-        for (game, data) in rows {
-            let key: Option<GameKey> = game.parse().ok();
-            if key
-                .as_ref()
-                .is_none_or(|k| !eligible.contains_key(k) || appeared.contains(k))
-            {
-                tx.execute("DELETE FROM examinations WHERE game = ?1", [&game])?;
-            } else if key.as_ref().is_some_and(|k| eligible.get(k) == Some(&true)) {
-                let mut exam: Examination =
-                    serde_json::from_str(&data).map_err(|e| StateError::Corrupt(e.to_string()))?;
-                if !exam.installing {
-                    exam.installing = true;
-                    tx.execute(
-                        "UPDATE examinations SET data = ?1 WHERE game = ?2",
-                        params![to_json(&exam)?, game],
-                    )?;
-                }
-            }
-        }
-        if let Some(t0) = t0 {
-            for key in appeared.iter().filter(|k| eligible.contains_key(*k)) {
-                let known: bool = tx
-                    .query_row("SELECT 1 FROM heads WHERE game = ?1", [key.to_string()], |_| Ok(true))
-                    .optional()?
-                    .is_some();
-                if known {
-                    continue;
-                }
-                let exam = Examination {
-                    t0_ms: t0,
-                    appeared_ms: Some(at.0),
-                    installing: eligible.get(key) == Some(&true),
-                    sessions: 0,
-                    session: None,
-                    seen: None,
-                    pending: None,
-                };
-                tx.execute(
-                    "INSERT INTO examinations (game, data) VALUES (?1, ?2) \
-                     ON CONFLICT (game) DO UPDATE SET data = excluded.data",
-                    params![key.to_string(), to_json(&exam)?],
-                )?;
-            }
-        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![INSTALLED_KEY, to_json(&keys)?],
+        )?;
         tx.commit()?;
         Ok(appeared)
     }
 
-    pub fn examination(&self, game: &GameKey) -> Result<Option<Examination>, StateError> {
-        let data: Option<String> = self
-            .conn()
-            .query_row(
-                "SELECT data FROM examinations WHERE game = ?1",
-                [game.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        data.map(|d| serde_json::from_str(&d).map_err(|e| StateError::Corrupt(e.to_string())))
-            .transpose()
-    }
-
-    pub fn examinations(&self) -> Result<Vec<GameKey>, StateError> {
-        let conn = self.conn();
-        let mut statement = conn.prepare("SELECT game FROM examinations ORDER BY game")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut keys = Vec::new();
-        for row in rows {
-            if let Ok(key) = row?.parse() {
-                keys.push(key);
-            }
+    /// Seul signal d'une progression faite ici sans version connue : une partie jouée alors que rien n'avait été
+    /// récupéré.
+    pub fn note_played_here(&self, game: &GameKey) -> Result<(), StateError> {
+        if self.head(game)?.is_some() {
+            return Ok(());
         }
-        Ok(keys)
+        self.set_setting(&played_key(game), "1")
     }
 
-    pub fn update_examination(
-        &self,
-        game: &GameKey,
-        change: impl FnOnce(&mut Examination),
-    ) -> Result<bool, StateError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let data: Option<String> = tx
-            .query_row(
-                "SELECT data FROM examinations WHERE game = ?1",
-                [game.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(data) = data else {
-            return Ok(false);
-        };
-        let mut exam: Examination = serde_json::from_str(&data).map_err(|e| StateError::Corrupt(e.to_string()))?;
-        change(&mut exam);
-        tx.execute(
-            "UPDATE examinations SET data = ?1 WHERE game = ?2",
-            params![to_json(&exam)?, game.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(true)
+    pub fn played_here(&self, game: &GameKey) -> Result<bool, StateError> {
+        Ok(self.setting(&played_key(game))?.as_deref() == Some("1"))
     }
 
-    pub fn record_session(&self, game: &GameKey, session: Session) -> Result<bool, StateError> {
-        self.update_examination(game, |exam| match &mut exam.session {
-            Some(known) if exam.sessions == 1 && known.overlaps(&session) => known.merge(&session),
-            known => {
-                exam.sessions = exam.sessions.saturating_add(1);
-                known.get_or_insert(session);
-            }
+    pub fn first_link_choice(&self) -> Result<Option<FirstLinkChoice>, StateError> {
+        Ok(match self.setting(FIRST_LINK_CHOICE_KEY)?.as_deref() {
+            Some("server") => Some(FirstLinkChoice::Server),
+            Some("device") => Some(FirstLinkChoice::Device),
+            _ => None,
         })
     }
 
-    pub fn forget_examination(&self, game: &GameKey) -> Result<(), StateError> {
-        self.conn()
-            .execute("DELETE FROM examinations WHERE game = ?1", [game.to_string()])?;
+    pub fn set_first_link_choice(&self, choice: FirstLinkChoice) -> Result<(), StateError> {
+        self.set_setting(FIRST_LINK_CHOICE_KEY, choice.as_str())
+    }
+
+    /// Rien n'est mis de côté avant la réponse, ou avant `FIRST_LINK_WAIT` sans interface.
+    pub fn first_link_pending(&self, now: UnixMillis) -> Result<bool, StateError> {
+        if self.first_link_choice()?.is_some() {
+            return Ok(false);
+        }
+        let wait = i64::try_from(FIRST_LINK_WAIT.as_millis()).unwrap_or(i64::MAX);
+        Ok(self
+            .server_link()?
+            .is_some_and(|link| now.0 < link.linked_at_ms.0.saturating_add(wait)))
+    }
+
+    /// Jeux dont un examen d'une version précédente n'était pas fini : la question est posée jeu par jeu.
+    pub fn choices_pending(&self) -> Result<BTreeSet<GameKey>, StateError> {
+        Ok(self
+            .setting(CHOICES_KEY)?
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|k| k.parse().ok())
+            .collect())
+    }
+
+    pub fn choice_answered(&self, game: &GameKey) -> Result<(), StateError> {
+        let mut pending = self.choices_pending()?;
+        if pending.remove(game) {
+            let keys: Vec<String> = pending.iter().map(ToString::to_string).collect();
+            self.set_setting(CHOICES_KEY, &to_json(&keys)?)?;
+        }
         Ok(())
     }
 
@@ -247,16 +150,11 @@ impl LocalState {
             .transpose()
     }
 
-    /// Une fois la mise en place finie : l'examen est clos dans la même transaction.
     pub fn record_set_aside(&self, game: &GameKey, aside: &SetAside) -> Result<(), StateError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute(
+        self.conn().execute(
             "INSERT INTO asides (game, data) VALUES (?1, ?2) ON CONFLICT (game) DO UPDATE SET data = excluded.data",
             params![game.to_string(), to_json(aside)?],
         )?;
-        tx.execute("DELETE FROM examinations WHERE game = ?1", [game.to_string()])?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -307,5 +205,62 @@ pub(super) fn keep_copies(tx: &rusqlite::Transaction<'_>) -> Result<(), StateErr
         }
     }
     tx.execute("DELETE FROM settings WHERE key = ?1", [SERVER_TIME_KEY])?;
+    Ok(())
+}
+
+/// Un autre serveur, ou plus de serveur : la question de la première liaison sera reposée.
+pub(super) fn forget_first_link(tx: &rusqlite::Transaction<'_>) -> Result<(), StateError> {
+    tx.execute(
+        "DELETE FROM settings WHERE key = ?1 OR key LIKE 'sync.played\\_here.%' ESCAPE '\\' \
+         OR key LIKE 'sync.fresh.%' OR key LIKE 'launch.session.%'",
+        [FIRST_LINK_CHOICE_KEY],
+    )?;
+    Ok(())
+}
+
+/// Les examens d'une version précédente sont lus une dernière fois : un jeu sans version connue ici devient une
+/// question, jamais une mise de côté d'office. La table reste, vide, pour qu'une version précédente la relise.
+const REFUSED_SESSIONS: u64 = 2;
+
+pub(super) fn migrate_examinations(conn: &rusqlite::Connection) -> Result<(), StateError> {
+    let rows: Vec<(String, String)> = {
+        let mut statement = conn
+            .prepare("SELECT game, data FROM examinations WHERE game NOT IN (SELECT game FROM heads) ORDER BY game")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    // Un refus effaçait l'examen : seuls restent ceux que la version précédente aurait refusés au passage suivant,
+    // joués ici plusieurs fois. Les autres repassent par la table.
+    let games: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, data)| {
+            serde_json::from_str::<serde_json::Value>(data)
+                .ok()
+                .and_then(|exam| exam.get("sessions")?.as_u64())
+                .is_some_and(|sessions| sessions >= REFUSED_SESSIONS)
+        })
+        .map(|(game, _)| game)
+        .collect();
+    if games.is_empty() {
+        conn.execute("DELETE FROM examinations", [])?;
+        return Ok(());
+    }
+    let before: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", [CHOICES_KEY], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let mut keys: BTreeSet<String> = before
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    keys.extend(games);
+    let keys: Vec<String> = keys.into_iter().collect();
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![CHOICES_KEY, to_json(&keys)?],
+    )?;
+    conn.execute("DELETE FROM examinations", [])?;
     Ok(())
 }

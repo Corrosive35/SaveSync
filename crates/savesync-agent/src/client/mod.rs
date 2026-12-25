@@ -49,7 +49,7 @@ pub async fn probe(address: &ServerAddress) -> Result<Probe, ClientError> {
         .get(format!("{base_url}{}", routes::INFO))
         .send()
         .await
-        .map_err(|e| transport_error(&e))?;
+        .map_err(transport_error)?;
     let response = check(response).await?;
     let info: ServerInfo = read_json(response).await?;
     let fingerprint = tls::lock(&observed)
@@ -72,6 +72,7 @@ pub struct ServerClient {
     fingerprint: CertFingerprint,
     token: Option<DeviceToken>,
     observed: SharedObserved,
+    received: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for ServerClient {
@@ -105,7 +106,18 @@ impl ServerClient {
             fingerprint,
             token: None,
             observed,
+            received: Arc::default(),
         })
+    }
+
+    /// Octets reçus par ce client et ses copies : un transfert qui n'avance plus se voit sans attendre sa fin.
+    pub fn received(&self) -> u64 {
+        self.received.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count(&self, bytes: usize) {
+        self.received
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn from_probe(probe: &Probe) -> Result<Self, ClientError> {
@@ -156,7 +168,7 @@ impl ServerClient {
                         seen,
                     });
                 }
-                Err(transport_error(&error))
+                Err(transport_error(error))
             }
         }
     }
@@ -299,7 +311,8 @@ impl ServerClient {
             .await?;
         let mut hasher = Sha256Hasher::new();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| transport_error(&e))? {
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            self.count(chunk.len());
             hasher.update(&chunk);
             bytes.extend_from_slice(&chunk);
         }
@@ -320,11 +333,12 @@ impl ServerClient {
             loop {
                 match response.chunk().await {
                     Ok(Some(chunk)) => {
+                        self.count(chunk.len());
                         hasher.update(&chunk);
                         file.write_all(&chunk).await.map_err(ClientError::io(context.clone()))?;
                     }
                     Ok(None) => break,
-                    Err(error) => return Err(transport_error(&error)),
+                    Err(error) => return Err(transport_error(error)),
                 }
             }
             file.sync_all().await.map_err(ClientError::io(context.clone()))?;
@@ -385,13 +399,15 @@ async fn check(response: Response) -> Result<Response, ClientError> {
 }
 
 async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, ClientError> {
-    let bytes = response.bytes().await.map_err(|e| transport_error(&e))?;
+    let bytes = response.bytes().await.map_err(transport_error)?;
     serde_json::from_slice(&bytes).map_err(|e| ClientError::Protocol(e.to_string()))
 }
 
-fn transport_error(error: &reqwest::Error) -> ClientError {
+/// L'adresse du serveur n'a rien à faire dans les journaux ni dans un diagnostic qu'on envoie.
+fn transport_error(error: reqwest::Error) -> ClientError {
+    let error = error.without_url();
     let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
+    let mut source = std::error::Error::source(&error);
     while let Some(inner) = source {
         text.push_str(" : ");
         text.push_str(&inner.to_string());

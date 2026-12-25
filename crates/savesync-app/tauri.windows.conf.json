@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/savesync-run"],
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh"
+      }
+    }
+  }
+}

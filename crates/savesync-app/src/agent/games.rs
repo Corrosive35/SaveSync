@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use savesync_agent::client::ClientError;
 use savesync_agent::detect::DetectedGame;
-use savesync_agent::engine::{BackupOutcome, SkipReason};
+use savesync_agent::detect::shared::confirm;
+use savesync_agent::engine::{ARCHIVE_LABEL, BackupOutcome, SkipReason, is_archive_version};
 use savesync_agent::restore::{self, Blocker, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
-use savesync_agent::sync::{Syncer, aside};
+use savesync_agent::sync::{SyncMode, SyncOutcome, Syncer, aside};
 use savesync_core::api::{ErrorCode, GameSummary, ListSnapshotsQuery, UpdateSnapshotRequest};
 use savesync_core::{GameKey, SnapshotId, SnapshotReason, UnixMillis};
 
@@ -14,13 +15,13 @@ use super::{Agent, Origin, SERVER_FRESH};
 use crate::text;
 use crate::view::{
     self, ActionDone, AsideView, DashboardView, GameDetailView, GameFacts, LastRestoreView, PreviewView, ReviewView,
-    VersionView, aside_view, preview_view, retrieved_view, review_view, row_state, server_game, untracked_reason,
-    version_view,
+    VersionView, aside_view, last_seen, preview_view, retrieved_view, review_view, row_state, server_game,
+    tracked_here, untracked_reason, version_view,
 };
 
 pub const VERSIONS_PAGE: u32 = 30;
 
-fn parse_key(key: &str) -> Result<GameKey, String> {
+pub(crate) fn parse_key(key: &str) -> Result<GameKey, String> {
     key.parse().map_err(|_| text::UNKNOWN_GAME.to_owned())
 }
 
@@ -43,6 +44,28 @@ impl Agent {
             .iter()
             .filter_map(|g| Some((g.key.clone(), self.state.last_retrieval(&g.key).ok()??)))
             .collect();
+        let presence = self.state.presences().unwrap_or_default();
+        let (server, manual) = {
+            let inner = self.lock();
+            let server = inner.server.clone().map(|(games, _)| games).unwrap_or_default();
+            (server, inner.manual_waiting.keys().cloned().collect::<BTreeSet<_>>())
+        };
+        // Une attente dont la version n'est plus la tête est dépassée ; celle qui demande un geste est expliquée ailleurs.
+        let pending = self
+            .state
+            .pending_pulls()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !manual.contains(&p.game))
+            .filter_map(|p| {
+                let head = server
+                    .iter()
+                    .find(|s| s.key == p.game)
+                    .and_then(|s| s.head.as_ref())
+                    .filter(|h| h.id == p.snapshot_id)?;
+                Some((p.game, (head.device_name.clone(), p.reason)))
+            })
+            .collect();
         let inner = self.lock();
         let mut busy: BTreeSet<GameKey> = inner.busy.keys().cloned().collect();
         for game in games {
@@ -56,6 +79,8 @@ impl Agent {
             queued,
             local_heads,
             retrievals,
+            presence,
+            pending,
         }
     }
 
@@ -153,12 +178,19 @@ impl Agent {
             });
         let (locations, more_locations) = view::locations(&game);
         let (launcher, added_by_hand, other_keys, steam_cloud_locations) = view::launcher_facts(&game);
-        let manual = self.manual_waiting(&key);
+        let places = view::places_to_confirm(&game, &self.host, &versions);
+        // Sans fichier suivi ici, c'est la confirmation d'un emplacement qui est attendue, pas une vérification.
+        let manual = self
+            .manual_waiting(&key)
+            .filter(|_| places.is_empty() || !game.files.is_empty());
         Ok(GameDetailView {
             key: key.to_string(),
             name: game.name.clone(),
             state,
             message,
+            last_seen_ms: (state == view::RowState::Missing)
+                .then(|| last_seen(&game, &facts))
+                .flatten(),
             last_backup_ms,
             version_count: summary.as_ref().map(|s| s.snapshot_count),
             size: head.map_or_else(|| game.total_size(), |h| h.total_size),
@@ -167,10 +199,15 @@ impl Agent {
             reachable,
             steam_cloud: game.steam_cloud,
             needs_confirmation: game.needs_confirmation(),
-            untracked: untracked_reason(&game).map(str::to_owned),
+            to_confirm: places,
+            untracked: (!tracked_here(&game, &facts))
+                .then(|| untracked_reason(&game).map(str::to_owned))
+                .flatten(),
             last_restore,
             retrieved: retrieved_view(&key, summary.as_ref(), &facts),
             aside: self.aside(&game).await,
+            choice: self.state.choices_pending().is_ok_and(|keys| keys.contains(&key))
+                && self.state.head(&key).ok().flatten().is_none(),
             manual_waiting: manual
                 .and_then(|(id, _)| versions.iter().find(|v| v.id == id))
                 .map(|v| version_view(v, head_id.as_ref())),
@@ -178,10 +215,13 @@ impl Agent {
             locations,
             more_locations,
             folder: view::save_folder(&game).map(|p| p.display().to_string()),
+            foreign_location: game.foreign_prefixes.first().map(|p| p.display().to_string()),
             launcher,
             added_by_hand,
             other_keys,
             steam_cloud_locations,
+            launch: self.launch_state(&game),
+            pending_from: facts.pending.get(&key).and_then(|p| p.0.clone()),
         })
     }
 
@@ -216,6 +256,13 @@ impl Agent {
         Ok(folder)
     }
 
+    pub async fn foreign_folder(&self, key: &str) -> Result<PathBuf, String> {
+        let game = self.detected(&parse_key(key)?).await?;
+        let found = game.foreign_prefixes.first().ok_or(text::NO_FOLDER)?;
+        let folder = found.join(savesync_agent::detect::paths::PROTON_USER_DIR);
+        Ok(if folder.is_dir() { folder } else { found.clone() })
+    }
+
     pub async fn backup_game(&self, key: &str) -> Result<ActionDone, String> {
         let key = parse_key(key)?;
         let engine = self.engine()?;
@@ -242,6 +289,7 @@ impl Agent {
             Ok(BackupOutcome::Skipped(SkipReason::Busy | SkipReason::Examining)) => {
                 Err("Une sauvegarde ou une restauration de ce jeu est déjà en cours.".into())
             }
+            Ok(BackupOutcome::Skipped(SkipReason::IncompleteScan)) => Err(text::INCOMPLETE_SCAN.into()),
             Err(error) => Err(text::sentence(error)),
         };
         self.record_backup(&key, &game.name, result, Origin::Manual);
@@ -386,6 +434,14 @@ impl Agent {
         if label.as_ref().is_some_and(|l| l.chars().count() > text::LABEL_MAX) {
             return Err(text::LABEL_TOO_LONG.into());
         }
+        // L'étiquette sert de marqueur d'archive Steam Cloud : la changer ferait passer une archive pour une partie
+        // ordinaire, ou l'inverse.
+        if let Some(label) = &label {
+            let current = engine.client().snapshot(&key, &version).await.ok();
+            if label == ARCHIVE_LABEL || current.is_some_and(|d| is_archive_version(&d.snapshot)) {
+                return Err(text::ARCHIVE_LABEL_FIXED.into());
+            }
+        }
         let unpinning = pinned == Some(false);
         let update = UpdateSnapshotRequest { pinned, label };
         let summary = engine
@@ -433,7 +489,15 @@ impl Agent {
                 .unwrap_or(false),
             Err(_) => false,
         };
-        aside_view(&found, copy_size, present, running, now)
+        // Les mises de côté d'une version précédente n'avaient pas noté l'appareil.
+        let device = found.from_device.clone().or_else(|| {
+            self.state
+                .last_retrieval(&game.key)
+                .ok()
+                .flatten()
+                .and_then(|r| r.device_name)
+        });
+        aside_view(&found, device, copy_size, present, running, now)
     }
 
     pub async fn take_aside(&self, key: &str) -> Result<ActionDone, String> {
@@ -470,6 +534,87 @@ impl Agent {
                 .restored
                 .and_then(|done| done.safety_copy)
                 .map(|_| key.to_string()),
+        })
+    }
+
+    pub async fn hide_missing(&self, key: &str) -> Result<ActionDone, String> {
+        let key = parse_key(key)?;
+        self.state
+            .hide_missing(&key)
+            .map_err(|e| text::sentence(&e.to_string()))?;
+        self.events.games_changed();
+        Ok(ActionDone {
+            message: text::MISSING_HIDDEN.into(),
+            undo_key: None,
+        })
+    }
+
+    pub async fn confirm_place(&self, key: &str, pattern: &str) -> Result<ActionDone, String> {
+        let key = parse_key(key)?;
+        let game = self.detected_now(&key).await?;
+        let confirmed = confirm(&self.state, &game, pattern).map_err(|e| text::sentence(&e.to_string()))?;
+        if !confirmed {
+            return Err(text::PLACE_GONE.into());
+        }
+        let mut game = self.detected_now(&key).await?;
+        let (mut placed, mut both_kept) = (false, false);
+        let mut undo_key = None;
+        if let Ok(engine) = self.engine() {
+            engine.publish_locations(&game).await;
+            // Si la tête avait bougé, le premier passage la met en place et le second compare le nouvel emplacement.
+            for _ in 0..2 {
+                let Ok(Some(summary)) = engine.client().game(&key).await else {
+                    break;
+                };
+                let _ = self.state.update_shared(&key, |shared| shared.recheck = false);
+                self.set_busy(&game, true);
+                let syncer = Syncer::new(&engine, self.host.clone(), (self.probe)());
+                let mode = SyncMode::Background {
+                    running: false,
+                    reinstalled: false,
+                };
+                let outcome = syncer.sync_game(&game, Some(&summary), mode).await;
+                self.set_busy(&game, false);
+                match &outcome {
+                    Ok(SyncOutcome::Retrieved(done)) => {
+                        placed = true;
+                        if done.report.safety_copy.is_some() {
+                            undo_key = Some(key.to_string());
+                        }
+                    }
+                    Ok(SyncOutcome::BothChanged) => both_kept = true,
+                    Ok(SyncOutcome::Sent(backup)) => {
+                        both_kept |= matches!(backup, BackupOutcome::Sent(sent) if sent.needs_review);
+                        self.record_backup(&key, &game.name, Ok(backup.clone()), Origin::Manual);
+                    }
+                    Ok(SyncOutcome::UpToDate | SyncOutcome::Adopted) => {}
+                    _ => placed = false,
+                }
+                if outcome.map_or(true, |o| o.retry()) {
+                    let _ = self.state.update_shared(&key, |shared| shared.recheck = true);
+                    break;
+                }
+                if !self.state.shared_of(&key).is_ok_and(|shared| shared.recheck) {
+                    break;
+                }
+                let Ok(again) = self.detected_now(&key).await else {
+                    break;
+                };
+                game = again;
+            }
+            self.refresh_server().await;
+        }
+        self.events.games_changed();
+        let message = if both_kept {
+            text::PLACE_BOTH_KEPT
+        } else if placed {
+            text::PLACE_RETRIEVED
+        } else {
+            text::PLACE_CONFIRMED
+        };
+        Ok(ActionDone {
+            message: message.into(),
+            undo_key,
         })
     }
 

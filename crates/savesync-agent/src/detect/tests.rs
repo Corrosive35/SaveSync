@@ -549,3 +549,246 @@ fn only_a_name_proper_to_one_game_makes_a_shared_root_a_save_folder() {
         assert!(shared(env, rule), "{rule} : écarté sans aperçu");
     }
 }
+
+/// Écrit à la main : jamais d'extrait du vrai manifeste.
+const FOLDERS: &str = r#"---
+Skyrim Special Edition:
+  files:
+    <winDocuments>/My Games/Skyrim Special Edition/Saves:
+      when:
+        - os: windows
+  installDir:
+    Skyrim Special Edition: {}
+  steam:
+    id: 489830
+Jeu Fictif:
+  files:
+    <winDocuments>/Jeu Fictif:
+      when:
+        - os: windows
+  installDir:
+    Win64: {}
+    Binaries: {}
+Mon Jeu:
+  files:
+    <winLocalAppData>/MonJeu/Saved/SaveGames:
+      when:
+        - os: windows
+  installDir:
+    MonJeu: {}
+  launch:
+    <base>/Binaries/Win64/MonJeu-Win64-Shipping.exe:
+      - when:
+          - os: windows
+Jeu Base:
+  files:
+    <base>/Saved:
+      when:
+        - os: windows
+  installDir:
+    JeuBase: {}
+  launch:
+    <base>/JeuBase/Binaries/Win64/JeuBase-Win64-Shipping.exe:
+      - when:
+          - os: windows
+Sans Règle:
+  registry:
+    HKEY_CURRENT_USER/Software/SansRegle:
+      tags:
+        - save
+  installDir:
+    SansRegle: {}
+"#;
+
+fn folders() -> Manifest {
+    Manifest::from_yaml(FOLDERS.as_bytes()).unwrap().manifest
+}
+
+/// Chemins de Linux : `/jeux` n'est pas un chemin absolu sous Windows.
+#[cfg(unix)]
+#[test]
+fn a_shortcut_named_freely_is_found_by_its_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = SteamTree::linux(tmp.path());
+    let manifest = mini();
+    tree.login_user(12_345, "Ana", true);
+    tree.shortcut(
+        12_345,
+        3_000_000_021,
+        "Mon jeu de montagne",
+        "/jeux/Celeste/Celeste.exe",
+    );
+    tree.shortcut(
+        12_345,
+        3_000_000_022,
+        "Lancé par Heroic",
+        "/home/deck/Games/Heroic/Celeste/Celeste.exe",
+    );
+    tree.shortcut(12_345, 3_000_000_023, "Hollow Knight", "/jeux/Celeste/hk.exe");
+    tree.shortcut(12_345, 3_000_000_024, "Rien de connu", "/jeux/Inconnu/jeu.exe");
+    let report = scan(&linux_options(&tree, Some(&manifest)));
+    let titles = |text: &str| game(&report, text).manifest_titles.clone();
+    assert_eq!(
+        titles("nonsteam:mon-jeu-de-montagne"),
+        ["Celeste"],
+        "dossier d'installation"
+    );
+    assert!(titles("nonsteam:lance-par-heroic").is_empty(), "dossier d'un lanceur");
+    assert_eq!(
+        titles("nonsteam:hollow-knight"),
+        ["Hollow Knight"],
+        "le nom passe d'abord"
+    );
+    assert!(titles("nonsteam:rien-de-connu").is_empty());
+    assert!(!game(&report, "nonsteam:rien-de-connu").incomplete);
+    let without = scan(&linux_options(&tree, None));
+    assert!(game(&without, "nonsteam:rien-de-connu").incomplete, "sans manifeste");
+}
+
+/// Un jeu Unreal ajouté par son exe de `Binaries/Win64` : ni « Win64 » ni « Binaries » ne désignent un jeu, et une
+/// correspondance douteuse ne coupe pas l'heuristique qui trouve déjà ses saves.
+#[cfg(unix)]
+#[test]
+fn generic_folders_never_designate_a_game() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = SteamTree::linux(tmp.path());
+    let manifest = folders();
+    tree.login_user(12_345, "Ana", true);
+    tree.shortcut(
+        12_345,
+        3_000_000_031,
+        "Mon jeu UE",
+        "/jeux/Autre/Binaries/Win64/Autre-Win64-Shipping.exe",
+    );
+    tree.prefix(
+        3_000_000_031,
+        &[(&format!("{U}/AppData/Local/MonJeu/Saved/SaveGames/slot.sav"), b"s")],
+    );
+    tree.shortcut(
+        12_345,
+        3_000_000_032,
+        "Unreal du manifeste",
+        "/jeux/MonJeu/Binaries/Win64/MonJeu-Win64-Shipping.exe",
+    );
+    tree.shortcut(12_345, 3_000_000_033, "Autre programme", "/jeux/MonJeu/outil.exe");
+    tree.shortcut(12_345, 3_000_000_034, "Registre seul", "/jeux/SansRegle/jeu.exe");
+    tree.shortcut(
+        12_345,
+        3_000_000_035,
+        "Nom libre",
+        "/jeux/JeuBase/Binaries/Win64/JeuBase-Win64-Shipping.exe",
+    );
+    tree.prefix(
+        3_000_000_035,
+        &[(&format!("{U}/AppData/Local/JeuBase/Saved/SaveGames/partie.sav"), b"p")],
+    );
+    let report = scan(&linux_options(&tree, Some(&manifest)));
+
+    let unreal = game(&report, "nonsteam:mon-jeu-ue");
+    assert!(unreal.manifest_titles.is_empty(), "{:?}", unreal.manifest_titles);
+    assert_eq!(logical(unreal), ["<winLocalAppData>/MonJeu/Saved/SaveGames/slot.sav"]);
+    assert_eq!(unreal.confidence, Confidence::Heuristic, "toujours à confirmer");
+    assert_eq!(
+        game(&report, "nonsteam:unreal-du-manifeste").manifest_titles,
+        ["Mon Jeu"],
+        "deux niveaux génériques remontés, programme de lancement reconnu"
+    );
+    assert!(
+        game(&report, "nonsteam:autre-programme").manifest_titles.is_empty(),
+        "un autre programme du dossier"
+    );
+    assert!(
+        game(&report, "nonsteam:registre-seul").manifest_titles.is_empty(),
+        "sans règle de fichiers"
+    );
+    let based = game(&report, "nonsteam:nom-libre");
+    assert!(
+        based.manifest_titles.is_empty(),
+        "dossier remonté, règles <base> : elles viseraient Binaries/Win64"
+    );
+    assert_eq!(
+        logical(based),
+        ["<winLocalAppData>/JeuBase/Saved/SaveGames/partie.sav"],
+        "l'heuristique trouve toujours la partie"
+    );
+}
+
+/// Deux raccourcis vers le même dossier suivraient les mêmes fichiers : aucun des deux n'est rattaché, quel que soit
+/// l'ordre de `shortcuts.vdf`.
+#[cfg(unix)]
+#[test]
+fn two_shortcuts_to_the_same_folder_are_both_left_alone() {
+    for order in [[0, 1], [1, 0]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        let manifest = mini();
+        tree.login_user(12_345, "Ana", true);
+        let shortcuts = [
+            (3_000_000_051, "Mon jeu A", "/jeux/Celeste/Celeste.exe"),
+            (3_000_000_052, "Mon jeu B", "/jeux/Celeste/Celeste.exe"),
+        ];
+        for index in order {
+            let (appid, name, exe) = shortcuts[index];
+            tree.shortcut(12_345, appid, name, exe);
+        }
+        let report = scan(&linux_options(&tree, Some(&manifest)));
+        for key in ["nonsteam:mon-jeu-a", "nonsteam:mon-jeu-b"] {
+            assert!(game(&report, key).manifest_titles.is_empty(), "{key}, ordre {order:?}");
+        }
+    }
+}
+
+/// Un nom de fichier illisible : ne rien trouver ne prouve plus qu'il n'y a rien.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_name_makes_the_scan_incomplete() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = SteamTree::linux(tmp.path());
+    let manifest = mini();
+    tree.login_user(12_345, "Ana", true);
+    tree.game(504_230, "Celeste", None);
+    let saves = tree.home.join(".local/share/Celeste/Saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    std::fs::write(saves.join(std::ffi::OsStr::from_bytes(b"slot\xff.celeste")), b"x").unwrap();
+    let report = scan(&linux_options(&tree, Some(&manifest)));
+    assert!(game(&report, "steam:504230").incomplete);
+}
+
+/// SKSE ajouté à Steam depuis le dossier de Skyrim : il ne suit pas les saves de Skyrim sous une seconde clé.
+#[test]
+fn a_mod_launcher_never_follows_the_files_of_its_steam_game() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest = folders();
+    let win = SteamTree::windows(&tmp.path().join("pc"));
+    win.login_user(12_345, "Ana", true);
+    let skyrim = win.game(489_830, "Skyrim Special Edition", None);
+    let dirs = win.windows_dirs();
+    write_files(
+        &dirs.documents,
+        &[("My Games/Skyrim Special Edition/Saves/Save1.ess", b"s")],
+    );
+    let loader = |dir: &Path| dir.join("skse64_loader.exe").to_string_lossy().into_owned();
+    win.shortcut(12_345, 3_000_000_041, "SKSE", &loader(&skyrim));
+    let copy = tmp.path().join("Mods/Skyrim Special Edition");
+    std::fs::create_dir_all(&copy).unwrap();
+    win.shortcut(12_345, 3_000_000_042, "SKSE copie", &loader(&copy));
+    let mut options = ScanOptions::new(Host::Windows(dirs)).with_manifest(&manifest);
+    options.steam_roots = Some(vec![win.root.clone()]);
+    let report = scan(&options);
+
+    assert_eq!(
+        logical(game(&report, "steam:489830")),
+        ["<winDocuments>/My Games/Skyrim Special Edition/Saves/Save1.ess"]
+    );
+    for key in ["nonsteam:skse", "nonsteam:skse-copie"] {
+        let shortcut = game(&report, key);
+        assert!(
+            shortcut.manifest_titles.is_empty(),
+            "{key} : {:?}",
+            shortcut.manifest_titles
+        );
+        assert!(shortcut.files.is_empty(), "{key}");
+    }
+}

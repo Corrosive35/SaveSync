@@ -28,9 +28,36 @@ pub(crate) fn literal_name(pattern: &str) -> Option<String> {
     parse_pattern(pattern).into_iter().map(single_char).collect()
 }
 
+pub(crate) fn has_literal(pattern: &str) -> bool {
+    parse_pattern(pattern)
+        .into_iter()
+        .any(|token| single_char(token).is_some())
+}
+
 /// Les caractères fixes en tête du motif, avant le premier joker.
 pub(crate) fn literal_prefix(pattern: &str) -> String {
     parse_pattern(pattern).into_iter().map_while(single_char).collect()
+}
+
+/// Le même motif avec `*` et `?` pour seuls jokers ; `None` s'il lui faut une classe (`[0-9]`).
+pub(crate) fn without_classes(pattern: &str) -> Option<String> {
+    parse_pattern(pattern)
+        .into_iter()
+        .map(|token| match token {
+            PatternToken::AnyMany => Some('*'),
+            PatternToken::AnyOne => Some('?'),
+            other => single_char(other).map(plain_char),
+        })
+        .collect()
+}
+
+/// Un caractère qu'un motif partagé n'accepte pas tel quel.
+pub(crate) fn plain_char(ch: char) -> char {
+    if matches!(ch, '*' | '?' | '[' | '{' | ':') {
+        '?'
+    } else {
+        ch
+    }
 }
 
 fn single_char(token: PatternToken) -> Option<char> {
@@ -152,6 +179,126 @@ fn matches_tokens(pattern: &[PatternToken], name: &[char]) -> bool {
         }
     }
     pattern[p..].iter().all(|t| *t == PatternToken::AnyMany)
+}
+
+/// Tout nom accepté par `narrow` l'est par `wide`. Prudent : un joker de `narrow` n'est couvert que par un joker au
+/// moins aussi large au même endroit.
+pub(crate) fn component_covers(wide: &str, narrow: &str) -> bool {
+    let wide = parse_pattern(&wide.to_lowercase());
+    let narrow = parse_pattern(&narrow.to_lowercase());
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(0, 0)];
+    while let Some((w, n)) = stack.pop() {
+        if !seen.insert((w, n)) {
+            continue;
+        }
+        if n == narrow.len() && wide[w..].iter().all(|t| *t == PatternToken::AnyMany) {
+            return true;
+        }
+        if wide.get(w) == Some(&PatternToken::AnyMany) {
+            stack.push((w + 1, n));
+            if n < narrow.len() {
+                stack.push((w, n + 1));
+            }
+            continue;
+        }
+        let (Some(wide), Some(narrow)) = (wide.get(w), narrow.get(n)) else {
+            continue;
+        };
+        let covered = match (wide, narrow) {
+            (PatternToken::AnyOne, other) => *other != PatternToken::AnyMany,
+            (PatternToken::Class { negated, items }, PatternToken::Literal(ch)) => {
+                items.iter().any(|(low, high)| low <= ch && ch <= high) != *negated
+            }
+            (wide, narrow) => wide == narrow,
+        };
+        if covered {
+            stack.push((w + 1, n + 1));
+        }
+    }
+    false
+}
+
+/// Une règle de dossier couvre tout ce qu'il contient.
+pub(crate) fn pattern_covers(wide: &[String], narrow: &[String]) -> bool {
+    // `row[n]` : ce qui reste de `wide` couvre `narrow[n..]`.
+    let mut row = vec![true; narrow.len() + 1];
+    for part in wide.iter().rev() {
+        let mut next = vec![false; narrow.len() + 1];
+        for n in (0..=narrow.len()).rev() {
+            next[n] = if part == "**" {
+                row[n] || n < narrow.len() && next[n + 1]
+            } else {
+                n < narrow.len() && narrow[n] != "**" && component_covers(part, &narrow[n]) && row[n + 1]
+            };
+        }
+        row = next;
+    }
+    row[0]
+}
+
+/// Avancée d'un chemin dans un motif, sans retour en arrière : un motif à nombreux `**` ne coûte pas plus cher.
+#[derive(Debug, Clone)]
+pub(crate) struct Progress<'p> {
+    pattern: &'p [String],
+    whole_dir: bool,
+    states: Vec<usize>,
+}
+
+impl<'p> Progress<'p> {
+    /// `whole_dir` : ce que contient un dossier désigné par le motif en fait partie.
+    pub fn new(pattern: &'p [String], whole_dir: bool) -> Self {
+        let mut start = Self {
+            pattern,
+            whole_dir,
+            states: Vec::new(),
+        };
+        start.reach(0);
+        start
+    }
+
+    fn reach(&mut self, mut state: usize) {
+        while !self.states.contains(&state) {
+            self.states.push(state);
+            if self.pattern.get(state).is_some_and(|part| part == "**") {
+                state += 1;
+            }
+        }
+    }
+
+    pub fn step(&self, name: &str, case_insensitive: bool) -> Self {
+        let mut next = Self {
+            states: Vec::new(),
+            ..self.clone()
+        };
+        for &state in &self.states {
+            match self.pattern.get(state) {
+                None if self.whole_dir => next.reach(state),
+                None => {}
+                Some(part) if part == "**" => next.reach(state),
+                Some(part) if component_matches(part, name, case_insensitive) => next.reach(state + 1),
+                Some(_) => {}
+            }
+        }
+        next
+    }
+
+    pub fn alive(&self) -> bool {
+        !self.states.is_empty()
+    }
+
+    pub fn done(&self) -> bool {
+        self.states.contains(&self.pattern.len())
+    }
+}
+
+pub(crate) fn matches_path(pattern: &[String], whole_dir: bool, parts: &[&str]) -> bool {
+    parts
+        .iter()
+        .fold(Progress::new(pattern, whole_dir), |progress, part| {
+            progress.step(part, true)
+        })
+        .done()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +507,44 @@ fn walk(
     }
 }
 
+/// Fichiers désignés par le motif sous `root`, en un seul parcours et sans suivre aucun lien.
+pub(crate) fn collect_matching(
+    root: &Path,
+    progress: &Progress<'_>,
+    case_insensitive: bool,
+    keep: &dyn Fn(&str, bool) -> bool,
+    collector: &mut Collector,
+) {
+    fn visit(
+        dir: &Path,
+        progress: &Progress<'_>,
+        case_insensitive: bool,
+        depth: usize,
+        keep: &dyn Fn(&str, bool) -> bool,
+        collector: &mut Collector,
+    ) {
+        if depth > MAX_WALK_DEPTH {
+            return;
+        }
+        for entry in read_dir(dir, collector) {
+            let next = progress.step(&entry.name, case_insensitive);
+            let is_dir = entry.meta.is_dir();
+            if !next.alive() || entry.meta.file_type().is_symlink() || !keep(&entry.name, is_dir) {
+                continue;
+            }
+            if is_dir {
+                visit(&entry.path, &next, case_insensitive, depth + 1, keep, collector);
+            } else if entry.meta.is_file() && next.done() {
+                collector.push(entry.path, &entry.meta);
+            }
+            if collector.full() {
+                return;
+            }
+        }
+    }
+    visit(root, progress, case_insensitive, 0, keep, collector);
+}
+
 pub(crate) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
@@ -389,6 +574,41 @@ mod tests {
         assert!(component_matches("Save*", "SAVEGAME", true));
         assert!(component_matches("Пример", "пример", true));
         assert!(has_wildcards("a*") && has_wildcards("[x]") && !has_wildcards("plain"));
+    }
+
+    #[test]
+    fn coverage_is_never_guessed() {
+        let c = |wide: &str, narrow: &str| component_covers(wide, narrow);
+        assert!(c("*", "a*") && c("*.sav", "slot*.sav") && c("*.sav", "slot?.sav") && c("Slot?.sav", "slot1.SAV"));
+        assert!(c("[0-9]*", "7days") && !c("[0-9]*", "?days"));
+        assert!(!c("slot?.sav", "slot*.sav") && !c("*.sav", "*") && !c("slot1.sav", "slot?.sav"));
+        assert!(!c(&escape("a*b"), "a*b"), "un vrai `*` ne couvre pas un joker");
+
+        let p = |wide: &str, narrow: &str| pattern_covers(&comps(wide), &comps(narrow));
+        assert!(p("Jeu/saves", "Jeu/saves/**/*.sav") && p("Jeu/**/*.sav", "Jeu/a/b/*.sav"));
+        assert!(p("Jeu/**/*.sav", "Jeu/**/*.sav") && p("*/remote", "123/remote/x"));
+        assert!(!p("Jeu/saves/*.sav", "Jeu/saves/**") && !p("Jeu/*/x.sav", "Jeu/**/x.sav"));
+        assert!(!p("Jeu/saves", "Jeu") && !p("Jeu/saves", "Autre/saves/x"));
+    }
+
+    #[test]
+    fn many_recursive_parts_stay_cheap() {
+        let pattern = comps(&format!("Jeu/{}fin.sav", "**/".repeat(60)));
+        let path: Vec<&str> = std::iter::once("Jeu").chain(std::iter::repeat_n("a", 60)).collect();
+        assert!(!matches_path(&pattern, false, &path));
+        assert!(matches_path(&pattern, false, &[&path[..], &["fin.sav"]].concat()));
+        assert!(pattern_covers(&pattern, &pattern));
+    }
+
+    #[test]
+    fn wildcards_in_a_real_name_are_ordinary_characters() {
+        let m = |pattern: &str, path: &str| {
+            let pattern = comps(pattern);
+            matches_path(&pattern, true, &path.split('/').collect::<Vec<_>>())
+        };
+        assert!(m("Jeu/*.sav", "Jeu/a*b.sav") && m("Jeu/**", "Jeu/**/x[1].sav"));
+        assert!(!m("Jeu/ab.sav", "Jeu/a*.sav") && !m("Jeu/x", "Jeu/?"));
+        assert!(m("Jeu/saves", "Jeu/saves/a/b") && !m("Jeu/saves", "Jeu"));
     }
 
     fn write(root: &Path, rel: &str) {

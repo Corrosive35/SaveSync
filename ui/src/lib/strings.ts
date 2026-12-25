@@ -1,4 +1,4 @@
-import { plural } from './format';
+import { longDate, plural } from './format';
 
 export const t = {
   app: 'SaveSync',
@@ -45,6 +45,27 @@ export const t = {
   lookingForGamesHint: 'La première fois, cela peut prendre une minute.',
   backupAll: 'Tout sauvegarder',
   restoreAll: 'Tout restaurer',
+  firstLinkTitle: (count: number, game: string) =>
+    count === 1 ? `Cet appareil a déjà une partie de ${game}` : `Cet appareil a déjà des parties de ${count} jeux`,
+  firstLinkText: (count: number) =>
+    count === 1
+      ? "Votre serveur a aussi une partie de ce jeu, venue d'un autre appareil. Laquelle voulez-vous continuer ?"
+      : 'Votre serveur a aussi des parties de ces jeux, venues de vos autres appareils. Lesquelles voulez-vous continuer ?',
+  keepServer: (count: number) =>
+    count === 1 ? 'Celle du serveur (recommandé)' : 'Celles du serveur (recommandé)',
+  keepServerHelp: 'Les parties de cet appareil restent récupérables pendant un an, jeu par jeu.',
+  keepHere: (count: number) => (count === 1 ? 'Celle de cet appareil' : 'Celles de cet appareil'),
+  keepHereHelp: 'Elles deviennent la partie à jour sur tous vos appareils. Celles du serveur restent dans les versions.',
+  seeGames: (count: number) => `Voir les ${count} jeux`,
+  firstLinkLine: (here: string | null, server: string, device: string | null) =>
+    `ici : ${here ?? 'date inconnue'} · serveur : ${server}${device ? `, ${device}` : ''}`,
+  firstLinkServerDone: (count: number) =>
+    `${count === 1 ? '1 jeu a repris' : `${count} jeux ont repris`} la partie du serveur. Les fichiers de cet appareil sont gardés un an : vous pouvez les reprendre depuis la fiche de chaque jeu.`,
+  firstLinkNoted: "C'est noté : la partie du serveur sera mise en place dès que possible.",
+  firstLinkWaiting: (names: string, count: number) =>
+    `En attente : ${names}. ${count === 1 ? 'Ce jeu est ouvert' : 'Ces jeux sont ouverts'}, ou SaveSync ne peut pas vérifier qu’${count === 1 ? 'il est fermé' : 'ils sont fermés'} : la partie du serveur sera mise en place dès que possible.`,
+  firstLinkHereDone: (count: number) =>
+    `${count === 1 ? 'La partie de cet appareil est' : `Les parties de cet appareil sont`} maintenant à jour sur tous vos appareils.`,
   chooseGames: 'Choisir les jeux',
   later: 'Plus tard',
   noGamesYet: "Aucun jeu avec des sauvegardes trouvé pour l'instant",
@@ -92,6 +113,21 @@ export const t = {
 
   stateBusy: 'en cours…',
   stateReview: 'À vérifier',
+  stateMissing: 'Sauvegarde introuvable sur cet appareil',
+  stateMissingShort: 'Introuvable',
+  foundAt: 'Emplacement trouvé',
+  openThisFolder: 'Ouvrir ce dossier',
+  exportDiagnostic: 'Exporter le diagnostic',
+  exportDiagnosticHelp:
+    "Un fichier texte qui aide à comprendre un problème de sauvegarde. Il contient les noms de vos jeux et de leurs dossiers, jamais vos fichiers ni l'accès au serveur.",
+  diagnosticSaved: (name: string) => `Diagnostic enregistré dans Documents : ${name}.`,
+  openTheFolder: 'Ouvrir le dossier',
+  copyDiagnostic: 'Copier le diagnostic',
+  diagnosticCopied: 'Diagnostic copié dans le presse-papiers.',
+  diagnosticFailed: (error: string) => `Le diagnostic n'a pas pu être enregistré : ${error.replace(/\.$/, '')}.`,
+  putBackServer: 'Remettre la partie du serveur',
+  hideMissing: 'Masquer cette alerte',
+  hideMissingHelp: 'Elle reviendra si les sauvegardes réapparaissent puis disparaissent à nouveau.',
   stateQueued: 'en attente',
   stateNew: 'pas encore sauvegardé',
   stateError: 'À vérifier',
@@ -114,7 +150,18 @@ export const t = {
   compare: 'Comparer les deux parties',
   steamCloudNote:
     'Steam Cloud suit aussi ce jeu : SaveSync en garde une copie, sans la remettre en place automatiquement.',
-  confirmNote: 'Emplacement trouvé par déduction : vérifiez-le dans « Avancé ».',
+  placesTitle: 'Emplacements à confirmer',
+  placesHelp:
+    'Confirmez seulement si vous reconnaissez le dossier de ce jeu : ses fichiers seront ensuite sauvegardés et récupérés avec lui. Dans le doute, ne faites rien. Avant de confirmer, mettez SaveSync à jour sur tous vos appareils.',
+  placeFrom: (device: string | null, foundHere: boolean) => {
+    if (!foundHere)
+      return `Proposé par ${device ?? 'un autre de vos appareils'}. Rien n'y est lu ni envoyé avant votre confirmation.`;
+    return device
+      ? `Proposé par ${device}. SaveSync pense aussi que ce jeu y range ses sauvegardes sur cet appareil.`
+      : 'Trouvé sur cet appareil : SaveSync pense que ce jeu y range ses sauvegardes et les sauvegarde déjà. Confirmé, il servira aussi à vos autres appareils.';
+  },
+  confirmPlace: 'Confirmer cet emplacement',
+  confirmNote: 'SaveSync a deviné où ce jeu range ses sauvegardes : vérifiez le dossier dans « Avancé ».',
   lastRestore: (when: string, seq: number | null) =>
     seq === null ? `Fichiers d'avant remis en place ${when}` : `Version n° ${seq} restaurée ${when}`,
   retrievedFrom: (device: string | null, when: string) =>
@@ -123,27 +170,21 @@ export const t = {
     device ? `Récupéré depuis ${device} · ${when}` : `Récupéré · ${when}`,
   undo: 'Annuler',
   undoRestore: 'Annuler la restauration',
-  asideFound: (kind: string, modified: string | null) =>
-    kind === 'first_launch'
-      ? 'Les fichiers créés par votre premier lancement sur cet appareil ont été remplacés.'
-      : `Les fichiers d'une ancienne installation trouvés sur cet appareil${modified ? ` (modifiés le ${modified})` : ''} ont été remplacés.`,
-  asideUntil: (until: string) => `Vous pouvez les reprendre jusqu'au ${until}.`,
-  asideInVersions: 'Ils restent dans les versions : vous pouvez les reprendre.',
+  asideFound: (device: string | null, modified: string | null, until: string | null) =>
+    `${device ? `La partie de ${device}` : 'La partie la plus récente'} a été mise en place. Les fichiers qui étaient déjà ici${modified ? `, modifiés le ${modified},` : ''} ${until ? `sont gardés jusqu'au ${until}` : 'restent dans les versions du serveur'}.`,
   takeAside: 'Reprendre ces fichiers',
   closeToTake: 'Fermez le jeu pour reprendre ces fichiers.',
   forgetAside: 'Ne plus les garder',
-  takeTitle: (kind: string) =>
-    kind === 'first_launch'
-      ? 'Reprendre les fichiers de votre premier lancement ?'
-      : "Reprendre les fichiers trouvés à l'installation ?",
+  takeTitle: 'Reprendre les fichiers qui étaient sur cet appareil ?',
   takeBody:
     "Ils deviendront votre partie sur cet appareil, puis sur vos autres appareils. La partie actuelle reste dans les versions : rien n'est supprimé.",
   takeEndsReview:
     'Ce jeu attend aussi votre choix entre deux parties : reprendre ces fichiers y met fin, les deux parties restent dans les versions.',
-  forgetTitle: (kind: string) =>
-    kind === 'first_launch'
-      ? 'Ne plus garder les fichiers de votre premier lancement ?'
-      : "Ne plus garder les fichiers trouvés à l'installation ?",
+  forgetTitle: 'Ne plus garder les fichiers qui étaient sur cet appareil ?',
+  choiceText: (game: string) =>
+    `Cet appareil a une partie de ${game} qui n'est pas sur le serveur. Laquelle voulez-vous continuer ?`,
+  choiceServer: 'Garder la partie du serveur',
+  choiceHere: 'Garder celle de cet appareil',
   forgetCopy: (size: string | null) =>
     `La copie de ces fichiers que SaveSync garde sur cet appareil${size ? ` (${size})` : ''} sera effacée. Votre partie actuelle n'est pas touchée.`,
   forgetStillThere: 'Ils restent dans les versions du serveur, qui pourra les effacer au fil des nouvelles sauvegardes.',
@@ -152,6 +193,9 @@ export const t = {
   interrupted: "Une restauration a été interrompue. Vos fichiers d'avant sont gardés sur cet appareil.",
   putBack: "Remettre les fichiers d'avant",
   advanced: 'Avancé',
+  prefill: "Mettre votre partie en place dès l'installation d'un jeu (en essai)",
+  prefillHelp:
+    "Pour les jeux Windows, sous Linux et sur Steam Deck. La partie de vos autres appareils est prête dès la fin de l'installation, sans lancer le jeu une première fois. Désactivé par défaut.",
   openFolder: 'Ouvrir le dossier des sauvegardes',
   locations: 'Emplacements des fichiers',
   moreLocations: (count: number) => `… et ${plural(count, 'autre fichier', 'autres fichiers')}`,
@@ -190,6 +234,7 @@ export const t = {
   versionOptionsLabel: (when: string) => `Étiqueter ou épingler la version ${when}`,
   versionTitle: (when: string) => `Version ${when}`,
   labelField: 'Étiquette',
+  archiveLabelFixed: 'Archive Steam Cloud : son étiquette ne peut pas être changée. Vous pouvez l’épingler.',
   labelPlaceholder: 'Par exemple : avant le boss final',
   pinField: 'Épingler cette version',
   pinHelp: "Une version épinglée n'est jamais supprimée automatiquement.",
@@ -248,11 +293,49 @@ export const t = {
   autoRetrieve: 'Récupérer automatiquement les sauvegardes de vos autres appareils',
   autoRetrieveHelp:
     'Quand un autre appareil a sauvegardé une partie plus récente, elle est mise en place ici, jeu fermé. Vos fichiers sont toujours copiés avant.',
-  launchOption: 'Option de lancement Steam',
-  launchOptionHelp:
-    'Pour récupérer la dernière partie juste avant de jouer, même si SaveSync est fermé : dans Steam, Propriétés du jeu › Options de lancement, collez :',
-  copy: 'Copier',
-  copied: 'Copié',
+  // Récupération au lancement.
+  autoOptions: 'Récupérer votre dernière partie au lancement des jeux (en essai)',
+  autoOptionsHelp:
+    'Une fois activé, SaveSync ajoute une option de lancement à vos jeux Steam. Vos options existantes sont gardées ; désactivez ce réglage pour les retrouver telles quelles.',
+  autoOptionsOff:
+    "Réglage désactivé. Vos options de lancement d'origine seront remises quand vous quitterez Steam (menu Steam, puis Quitter). Vos jeux restent sauvegardés à leur fermeture.",
+  autoOptionsRemovalFailed:
+    "Certaines options de lancement n'ont pas pu être retirées. SaveSync réessaiera, Steam fermé. D'ici là, vos jeux démarrent normalement.",
+  autoOptionsUnreadable:
+    "SaveSync ne peut pas modifier la configuration de Steam sans risquer de l'abîmer : l'option de lancement n'est pas ajoutée partout. Vos jeux restent sauvegardés à leur fermeture.",
+  autoOptionsWaiting: 'Sera activé quand vous quitterez Steam.',
+  autoOptionsNow: 'Activer maintenant',
+  autoOptionsNowHelp: '« Activer maintenant » ferme Steam, puis le relance : quittez d\'abord votre jeu.',
+  autoOptionsSandboxed:
+    'Indisponible avec Steam installé en Flatpak ou en Snap. Vos jeux restent sauvegardés à leur fermeture.',
+  autoOptionsLauncherMissing:
+    "SaveSync n'a pas pu préparer la récupération au lancement. Vos jeux restent sauvegardés à leur fermeture. Redémarrez SaveSync ; si ce message revient, réinstallez-le.",
+  removeOptions: "Retirer l'option de lancement de tous les jeux",
+  removeOptionsTitle: "Retirer l'option de lancement de tous les jeux ?",
+  removeOptionsBody:
+    "Quittez d'abord Steam (menu Steam, puis Quitter). Vos options d'origine sont remises, et SaveSync n'en ajoutera plus. Vos jeux restent sauvegardés à leur fermeture.",
+  removeOptionsConfirm: 'Retirer',
+  removedOptions: (count: number) =>
+    count === 0
+      ? "Aucune option de lancement n'a été retirée."
+      : `Option de lancement retirée de ${plural(count, 'jeu', 'jeux')}. Vos options d'origine sont remises.`,
+  launchActive: 'Récupération au lancement : active',
+  launchRefused: 'Récupération au lancement : retirée dans Steam',
+  launchReinstate: 'Remettre',
+  launchWaiting: 'Récupération au lancement : sera activée quand vous quitterez Steam.',
+  launchUnreadable:
+    'Récupération au lancement : la configuration de Steam ne peut pas être modifiée sans risque. Ce jeu reste sauvegardé à sa fermeture.',
+  launchSteamCloud: 'Steam Cloud récupère déjà ce jeu au lancement.',
+  launchSandboxed:
+    'Récupération au lancement : indisponible avec Steam installé en Flatpak ou en Snap. Ce jeu reste sauvegardé à sa fermeture.',
+  launchOff: 'Récupération au lancement : réglage désactivé.',
+  launchOffer:
+    'En essai, si vous jouez sur plusieurs appareils : SaveSync peut récupérer votre dernière partie juste avant chaque lancement. Il ajoutera une option de lancement à vos jeux Steam ; vos options existantes seront gardées. Vous pourrez revenir en arrière dans les réglages.',
+  launchTry: 'Essayer',
+  launchNotNow: 'Non merci',
+  launchTried:
+    "C'est activé. Si Steam est ouvert, quittez-le (menu Steam, puis Quitter) : l'option de lancement sera ajoutée à ce moment-là.",
+  pendingTitle: (device: string | null) => `Partie de ${device ?? 'votre autre appareil'} en attente`,
   theme: 'Thème',
   themeSystem: 'Système',
   themeLight: 'Clair',
@@ -269,4 +352,10 @@ export const t = {
 
 export function serverLine(server: string | null): string {
   return server ? `Serveur ${server}` : '';
+}
+
+/** « Trouvée ici pour la dernière fois le … » suivi du rappel que le serveur garde les versions. */
+export function missingLine(lastSeenMs: number | null, serverNote: string | null): string {
+  const seen = lastSeenMs ? `Trouvée ici pour la dernière fois le ${longDate(lastSeenMs)}.` : '';
+  return [seen, serverNote ?? ''].filter(Boolean).join(' ');
 }

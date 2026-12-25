@@ -18,9 +18,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use savesync_agent::client::ServerClient;
-use savesync_agent::detect::{Host, ManifestCache, ScanOptions, scan};
+use savesync_agent::detect::{Host, ManifestCache, ScanOptions, scan_remembering};
 use savesync_agent::engine::watch::{self, WatchConfig};
 use savesync_agent::launch::{self, LaunchRequest, Launcher};
+use savesync_agent::launch_options;
 use savesync_agent::state::{LocalState, TokenStore, default_data_dir};
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
@@ -33,6 +34,7 @@ use crate::view::{PairingResult, ProgressView};
 /// Passé par le lancement avec la session : l'app démarre rangée dans la zone de notification.
 const HIDDEN_ARG: &str = "--hidden";
 pub const RUN_ARG: &str = "run";
+const LAUNCH_OPTIONS_ARG: &str = "launch-options";
 
 struct TauriEvents(AppHandle);
 
@@ -122,15 +124,43 @@ fn data_dir(host: &Host) -> PathBuf {
     env_dir("SAVESYNC_DATA_DIR").unwrap_or_else(|| default_data_dir(host))
 }
 
-/// Le jeu démarre quoi qu'il arrive : sans SaveSync utilisable, il est lancé tel quel.
-fn run_game(runtime: &tokio::runtime::Runtime, args: Vec<OsString>) -> i32 {
-    let (game, command) = match args.iter().position(|a| a == "--") {
+fn remove_launch_options() -> i32 {
+    let Ok(host) = Host::current() else {
+        return 1;
+    };
+    let dir = data_dir(&host);
+    let steam = env_dir("SAVESYNC_STEAM_DIR");
+    let Ok(state) = LocalState::open(&dir) else {
+        let manual = launch_options::manual_in_place(&launch_options::steam_roots(&host, steam));
+        return if manual { 4 } else { 1 };
+    };
+    let steam =
+        steam.or_else(|| settings::get::<Option<PathBuf>>(&state, settings::STEAM_DIR).filter(|p| p.is_absolute()));
+    let log = launch::Log::named(&dir, "launch-options.log");
+    let context = launch_options::Context {
+        state: &state,
+        home: host.home(),
+        launcher: launch_options::launcher_path(&host),
+        steam_open: &launch_options::steam_running,
+        log: &log,
+    };
+    let roots = launch_options::steam_roots(&host, steam);
+    launch_options::uninstall_code(&context, &host, &roots)
+}
+
+fn game_and_command(args: Vec<OsString>) -> (Option<String>, Vec<OsString>) {
+    match args.iter().position(|a| a == "--") {
         Some(split) => (
             args[..split].first().and_then(|g| g.to_str()).map(str::to_owned),
             args[split + 1..].to_vec(),
         ),
         None => (None, args),
-    };
+    }
+}
+
+/// Le jeu démarre quoi qu'il arrive : sans SaveSync utilisable, il est lancé tel quel.
+fn run_game(runtime: &tokio::runtime::Runtime, args: Vec<OsString>) -> i32 {
+    let (game, command) = game_and_command(args);
     let Ok(host) = Host::current() else {
         return launch::launch_plain(&command);
     };
@@ -155,6 +185,7 @@ fn run_game(runtime: &tokio::runtime::Runtime, args: Vec<OsString>) -> i32 {
         .or_else(|| settings::get::<Option<PathBuf>>(&state, settings::STEAM_DIR).filter(|p| p.is_absolute()));
     let scan_host = host.clone();
     let access = savesync_agent::registry::scan_access(&state);
+    let scan_state = Arc::clone(&state);
     let launcher = Launcher {
         host,
         state,
@@ -166,10 +197,9 @@ fn run_game(runtime: &tokio::runtime::Runtime, args: Vec<OsString>) -> i32 {
             options.manifest = manifest.as_ref();
             options.registry = access.clone();
             options.steam_roots = steam.clone().map(|root| vec![root]);
-            scan(&options).games
+            scan_remembering(options, &scan_state).games
         }),
-        budget: launch::DECISION_LIMIT,
-        after_budget: launch::AFTER_LIMIT,
+        limits: launch::Limits::default(),
     };
     runtime.block_on(launch::run(launcher, LaunchRequest { game, command }))
 }
@@ -179,14 +209,25 @@ fn main() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("SaveSync ne peut pas démarrer : {error}");
-            std::process::exit(1);
+            let mut args = std::env::args_os().skip(1);
+            let code = match args.next() {
+                Some(first) if first == RUN_ARG => launch::launch_plain(&game_and_command(args.collect()).1),
+                _ => 1,
+            };
+            std::process::exit(code);
         }
     };
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|first| first == RUN_ARG) {
-        let code = run_game(&runtime, args.collect());
-        // Une lecture du trousseau restée bloquée ne doit pas retenir la fin du jeu côté Steam.
-        std::process::exit(code);
+    match args.next() {
+        Some(first) if first == RUN_ARG => {
+            let code = run_game(&runtime, args.collect());
+            // Une lecture du trousseau restée bloquée ne doit pas retenir la fin du jeu côté Steam.
+            std::process::exit(code);
+        }
+        Some(first) if first == LAUNCH_OPTIONS_ARG && args.next().is_some_and(|a| a == "--remove-all") => {
+            std::process::exit(remove_launch_options());
+        }
+        _ => {}
     }
     tauri::async_runtime::set(runtime.handle().clone());
     let handle = runtime.handle().clone();
@@ -211,6 +252,8 @@ fn main() {
             commands::cancel_pairing,
             commands::first_run,
             commands::finish_first_run,
+            commands::answer_first_link,
+            commands::choose_part,
             commands::backup_all,
             commands::restore_all,
             commands::list_games,
@@ -228,13 +271,24 @@ fn main() {
             commands::keep_version,
             commands::take_aside,
             commands::forget_aside,
+            commands::hide_missing,
+            commands::confirm_place,
             commands::update_version,
             commands::open_save_folder,
+            commands::open_foreign_folder,
+            commands::export_diagnostic,
+            commands::game_diagnostic,
+            commands::open_diagnostic_folder,
             commands::open_data_folder,
             commands::get_settings,
             commands::set_autostart,
             commands::set_notifications,
             commands::set_auto_retrieve,
+            commands::set_prefill,
+            commands::set_auto_options,
+            commands::remove_launch_options,
+            commands::reinstate_launch_option,
+            commands::activate_launch_options,
             commands::set_theme,
             commands::set_steam_dir,
             commands::unlink,
@@ -250,6 +304,11 @@ fn main() {
         ])
         .setup(move |app| setup(app, handle, hidden))
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed)
+                && let Some(agent) = window.app_handle().try_state::<Arc<Agent>>()
+            {
+                agent.window_closed();
+            }
             if let WindowEvent::CloseRequested { api, .. } = event
                 && window.app_handle().try_state::<tray::TrayReady>().is_some()
             {

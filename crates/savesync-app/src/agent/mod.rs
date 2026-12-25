@@ -8,13 +8,15 @@ use savesync_agent::client::manifest::HttpManifestFetcher;
 use savesync_agent::client::{ClientError, DiscoveredServer, Probe, ServerClient};
 use savesync_agent::custom;
 use savesync_agent::detect::{
-    DetectedGame, Host, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, install_fingerprint, scan,
+    DetectedGame, Host, MANIFEST_URL, Manifest, ManifestCache, ScanOptions, SteamInstall, install_fingerprint,
+    scan_remembering,
 };
+use savesync_agent::diagnose;
 use savesync_agent::engine::watch::{self, GameProbe, SyncSetup, Watch, WatchConfig, WatchEvent};
 use savesync_agent::engine::{BackupOutcome, Engine, FlushReport, SentVersion};
 use savesync_agent::registry;
 use savesync_agent::restore::{Blocker, NewDeviceOverview, RestoreError, RestorePlan};
-use savesync_agent::state::{LocalState, ServerLink, TokenStore};
+use savesync_agent::state::{LocalState, ServerLink, SessionKind, TokenStore};
 use savesync_agent::sync::live::LiveConfig;
 use savesync_agent::sync::{CheckReport, Hold, SyncOutcome};
 use savesync_core::api::GameSummary;
@@ -31,8 +33,11 @@ use crate::view::{PairingResult, ProgressView, untracked_reason};
 
 mod added;
 mod covers;
-mod games;
+mod first_link;
+pub(crate) mod games;
 pub(crate) mod invite;
+pub mod launch_options;
+mod launch_watch;
 mod setup;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -86,7 +91,10 @@ struct Inner {
     engine: Option<Arc<Engine>>,
     watch: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
     games: Option<Arc<Vec<DetectedGame>>>,
+    /// Début du scan affiché : un scan plus ancien qui finit après lui ne le remplace pas.
+    games_read: Option<Instant>,
     steam_roots: Vec<PathBuf>,
+    launch: launch_options::Launch,
     server: Option<(Vec<GameSummary>, Instant)>,
     server_stale: bool,
     reachable: Option<bool>,
@@ -246,6 +254,8 @@ impl Agent {
         if self.is_linked() && self.first_run_done() {
             self.spawn_watch();
         }
+        self.rt.spawn(Arc::clone(&self).launch_options_loop());
+        self.rt.spawn(Arc::clone(&self).launch_progress_loop());
         let mut manifest_checked = Instant::now();
         loop {
             self.refresh_server().await;
@@ -370,14 +380,42 @@ impl Agent {
         if let Some(root) = self.steam_override() {
             options.steam_roots = Some(vec![root]);
         }
-        let report = scan(&options);
-        {
-            let mut inner = self.lock();
-            inner.games = Some(Arc::new(report.games.clone()));
-            inner.steam_roots = report.steam_installs.iter().map(|i| i.root.clone()).collect();
+        let started = Instant::now();
+        let report = scan_remembering(options, &self.state);
+        if self.show_games(started, Arc::new(report.games.clone()), &report.steam_installs) {
+            self.events.games_changed();
         }
-        self.events.games_changed();
+        self.notify_missing(&report.games);
         report.games
+    }
+
+    /// Une seule fois par disparition, même avec le réglage « Problèmes seulement ».
+    fn notify_missing(&self, games: &[DetectedGame]) {
+        let presences = self.state.presences().unwrap_or_default();
+        let based = self.state.head_keys().unwrap_or_default();
+        for game in games {
+            let Some(presence) = presences.get(&game.key) else {
+                continue;
+            };
+            if !presence.notified
+                && !presence.hidden
+                && presence.missing(game, based.contains(&game.key))
+                && self.state.note_missing_notified(&game.key).unwrap_or(false)
+            {
+                self.notify(Notice::Problem, text::notify_missing(&game.name));
+            }
+        }
+    }
+
+    fn show_games(&self, started: Instant, games: Arc<Vec<DetectedGame>>, installs: &[SteamInstall]) -> bool {
+        let mut inner = self.lock();
+        if inner.games_read.is_some_and(|read| read > started) {
+            return false;
+        }
+        inner.games_read = Some(started);
+        inner.games = Some(games);
+        inner.steam_roots = installs.iter().map(|i| i.root.clone()).collect();
+        true
     }
 
     pub async fn games(&self, fresh: bool) -> Arc<Vec<DetectedGame>> {
@@ -390,6 +428,8 @@ impl Agent {
         let root = self.steam_override();
         let custom_games = custom::list(&self.state).unwrap_or_default();
         let access = registry::scan_access(&self.state);
+        let state = Arc::clone(&self.state);
+        let started = Instant::now();
         let report = tokio::task::spawn_blocking(move || {
             let mut options = ScanOptions::new(host);
             options.manifest = manifest.as_deref();
@@ -398,17 +438,59 @@ impl Agent {
             if let Some(root) = root {
                 options.steam_roots = Some(vec![root]);
             }
-            scan(&options)
+            scan_remembering(options, &state)
         })
         .await
         .unwrap_or_default();
         let games = Arc::new(report.games);
-        {
-            let mut inner = self.lock();
-            inner.games = Some(Arc::clone(&games));
-            inner.steam_roots = report.steam_installs.iter().map(|i| i.root.clone()).collect();
-        }
+        self.show_games(started, Arc::clone(&games), &report.steam_installs);
+        self.notify_missing(&games);
         games
+    }
+
+    pub async fn diagnostic(&self, game: Option<GameKey>) -> String {
+        let server_version = match self.engine() {
+            Ok(engine) => tokio::time::timeout(Duration::from_secs(5), engine.client().info())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|info| info.server_version),
+            Err(_) => None,
+        };
+        let context = diagnose::Context {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            server_version,
+            server_games: self.cached_server_games(),
+            game,
+        };
+        self.ensure_manifest().await;
+        let manifest = self.manifest.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let host = self.host.clone();
+        let root = self.steam_override();
+        let custom_games = custom::list(&self.state).unwrap_or_default();
+        let access = registry::scan_access(&self.state);
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
+            let mut options = ScanOptions::new(host);
+            options.manifest = manifest.as_deref();
+            options.custom_games = custom_games;
+            options.registry = access;
+            if let Some(root) = root {
+                options.steam_roots = Some(vec![root]);
+            }
+            diagnose::diagnose(options, &state, &context)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub fn diagnostic_dir(&self) -> PathBuf {
+        diagnose::documents_dir(&self.host)
+    }
+
+    pub async fn export_diagnostic(&self, game: Option<GameKey>) -> Result<PathBuf, String> {
+        let report = self.diagnostic(game).await;
+        diagnose::export(&self.diagnostic_dir(), &report).map_err(|e| e.to_string())
     }
 
     pub async fn rescan(&self) {
@@ -713,7 +795,15 @@ impl Agent {
         let mut notified: BTreeSet<String> = settings::get(&self.state, settings::REVIEW_NOTIFIED);
         if notified.insert(game.to_string()) {
             let _ = settings::set(&self.state, settings::REVIEW_NOTIFIED, &notified);
-            self.notify(Notice::Problem, text::notify_conflict(name));
+            let body = match &sent.session {
+                Some(session) if session.kind == SessionKind::Stale => {
+                    text::notify_stale(name, session.device.as_deref())
+                }
+                Some(session) => text::notify_played_offline(name, session.device.as_deref()),
+                None if sent.restarted => text::notify_restarted(name),
+                None => text::notify_conflict(name),
+            };
+            self.notify(Notice::Problem, body);
         }
     }
 
@@ -784,7 +874,8 @@ impl Agent {
                 Ok(SyncOutcome::Retrieved(done)) => {
                     retrieved = true;
                     let body = match &done.aside {
-                        Some(aside) => text::notify_aside(name, aside.kind, done.from_device.as_deref()),
+                        Some(_) => text::notify_aside(name, done.from_device.as_deref()),
+                        None if done.prefilled => text::notify_prefilled(name, done.from_device.as_deref()),
                         None => text::notify_retrieved(name, done.from_device.as_deref()),
                     };
                     self.notify(Notice::Saved, body);
@@ -794,6 +885,7 @@ impl Agent {
                     self.lock().errors.insert(key.clone(), message.clone());
                     self.notify(Notice::Problem, text::notify_retrieve_failed(name, &message));
                 }
+                Ok(SyncOutcome::Sent(outcome)) => self.record_backup(key, name, Ok(outcome.clone()), Origin::Auto),
                 Err(error) => eprintln!("Récupération de « {name} » impossible pour l'instant : {error}"),
                 Ok(_) => {}
             }

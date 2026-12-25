@@ -56,7 +56,7 @@ impl Device {
             name: "Celeste".into(),
             source: GameSource::Steam,
             installed: true,
-            steam_cloud: true,
+            steam_cloud: false,
             steam_appid: Some(504230),
             steam_root: PathBuf::new(),
             install_dir: None,
@@ -69,6 +69,12 @@ impl Device {
             truncated: false,
             key_collision: false,
             suggested_key: None,
+            classes: Default::default(),
+            foreign_prefixes: Vec::new(),
+            cloud: Default::default(),
+            pending_prefix: None,
+            shared: Default::default(),
+            incomplete: false,
             aliases: Vec::new(),
         }
     }
@@ -235,6 +241,7 @@ async fn a_queued_version_leaves_when_the_server_returns() {
     server.shutdown().await.unwrap();
 
     device.write("Celeste/Saves/0.celeste", b"hors ligne");
+    device.state.note_played_here(&CELESTE.parse().unwrap()).unwrap();
     let outcome = device.backup(SnapshotReason::Auto).await;
     assert!(matches!(outcome, BackupOutcome::Queued { .. }), "{outcome:?}");
     assert_eq!(device.state.queue_len().unwrap(), 1);

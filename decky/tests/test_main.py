@@ -270,6 +270,41 @@ class Inputs(unittest.TestCase):
         for call in (plugin.take_aside, plugin.forget_aside):
             result = asyncio.run(call(None))
             self.assertEqual((result["ok"], result["running"]), (False, True))
+        result = asyncio.run(plugin.choose_part(None, True))
+        self.assertEqual((result["ok"], result["running"]), (False, True))
+
+    def test_a_place_is_checked_before_reaching_the_app(self):
+        self.assertEqual(backend.pattern_body("<home>/Jeu/*.sav"), {"pattern": "<home>/Jeu/*.sav"})
+        for bad in (None, 3, "", ["x"], "x" * 600):
+            with self.assertRaises(backend.Refused):
+                backend.pattern_body(bad)
+        result = asyncio.run(backend.Plugin().confirm_place(None, "<home>/Jeu/*.sav"))
+        self.assertEqual((result["ok"], result["running"]), (False, True))
+
+    def test_launch_options_are_checked_before_reaching_the_app(self):
+        good = [{"appid": 620, "options": '"/x/savesync-run" %command%', "original": "", "extra": 1}]
+        self.assertEqual(
+            backend.option_list(good, True), [{"appid": 620, "options": '"/x/savesync-run" %command%', "original": ""}]
+        )
+        self.assertEqual(backend.option_list([{"appid": 1, "options": ""}], False), [{"appid": 1, "options": ""}])
+        for bad in (
+            None,
+            {"appid": 1},
+            [{"appid": True, "options": ""}],
+            [{"appid": -1, "options": ""}],
+            [{"appid": 2**32, "options": ""}],
+            [{"appid": 1, "options": None}],
+            [{"appid": 1, "options": "x" * 5000}],
+            [{"appid": 1, "options": ""}] * (backend.MAX_OPTIONS + 1),
+        ):
+            with self.assertRaises(backend.Refused):
+                backend.option_list(bad, False)
+        with self.assertRaises(backend.Refused):
+            backend.option_list([{"appid": 1, "options": ""}], True)
+        self.assertEqual(backend.game_path("steam:620", "/launch-option"), "/v1/games/steam%3A620/launch-option")
+        plugin = backend.Plugin()
+        result = asyncio.run(plugin.launch_decide("pas une liste"))
+        self.assertEqual((result["ok"], result["running"]), (False, True))
 
     def test_plugin_rejects_a_bad_plan_id(self):
         plugin = backend.Plugin()

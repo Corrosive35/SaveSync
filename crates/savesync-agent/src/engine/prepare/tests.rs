@@ -71,7 +71,7 @@ fn first_preparation_freezes_every_file_once() {
         ["<home>/saves/a.sav", "<home>/saves/b.sav", "<home>/saves/settings.ini"]
     );
     assert_eq!(version.reason, SnapshotReason::Manual);
-    assert!(version.sources.is_empty());
+    assert!(version.entries.iter().all(|e| version.owns(e)));
     let same = Sha256::digest(b"meme contenu");
     let mut expected = vec![same.to_hex(), Sha256::digest(b"volume=3").to_hex()];
     expected.sort();
@@ -104,9 +104,17 @@ fn unchanged_saves_are_neither_copied_nor_versioned() {
     let changed = ready(prepare(&state, &game, SnapshotReason::Auto, &options(), &counting).unwrap());
     assert_eq!(copies.load(Ordering::Relaxed), 1);
     assert_eq!(staged_files(&changed), [Sha256::digest(b"slot b, plus loin").to_hex()]);
-    assert_eq!(changed.sources.len(), 1);
-    assert_eq!(changed.sources[0].sha256, Sha256::digest(b"slot a"));
-    assert_eq!(changed.sources[0].path, a);
+    assert_eq!(changed.sources.len(), 2);
+    let kept = changed.sources.iter().find(|s| s.path == a).unwrap();
+    assert_eq!(kept.sha256, Sha256::digest(b"slot a"));
+    let elsewhere = Entry {
+        path: "<home>/Autre/c.sav".parse().unwrap(),
+        ..changed.entries[0].clone()
+    };
+    assert!(
+        !changed.owns(&elsewhere),
+        "même contenu, mais repris d'un autre appareil"
+    );
 }
 
 #[test]
@@ -209,4 +217,96 @@ fn copy_and_hash_matches_the_source() {
         (Sha256::digest(&data), data.len() as u64)
     );
     assert_eq!(fs::read(&dest).unwrap(), data);
+}
+
+fn unreal(dir: &Path, settings: &[u8], log: bool) -> DetectedGame {
+    let saved = dir.join("Saved");
+    write_old(&saved.join("SaveGames/0.sav"), b"partie");
+    write_old(&saved.join("Config/Windows/GameUserSettings.ini"), settings);
+    let mut files = vec![
+        ("<home>/Jeu/Saved/SaveGames/0.sav", saved.join("SaveGames/0.sav")),
+        (
+            "<home>/Jeu/Saved/Config/Windows/GameUserSettings.ini",
+            saved.join("Config/Windows/GameUserSettings.ini"),
+        ),
+    ];
+    if log {
+        write_old(&saved.join("Logs/Jeu.log"), b"journal");
+        files.push(("<home>/Jeu/Saved/Logs/Jeu.log", saved.join("Logs/Jeu.log")));
+    }
+    let refs: Vec<(&str, &Path)> = files.iter().map(|(l, p)| (*l, p.as_path())).collect();
+    fake_game("steam:1", &refs)
+}
+
+#[test]
+fn a_beta4_base_with_a_log_raises_no_wave_after_the_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(&dir.path().join("state")).unwrap();
+    let old = unreal(&dir.path().join("a"), b"1080p", true);
+    let sent = ready(prepare(&state, &old, SnapshotReason::Manual, &options(), &no_hook).unwrap());
+    mark_sent(&state, &sent);
+    state
+        .set_setting("sync.device_local_sent.steam:1", &UnixMillis::now().0.to_string())
+        .unwrap();
+
+    let now = unreal(&dir.path().join("b"), b"4k", false);
+    assert!(matches!(
+        prepare(&state, &now, SnapshotReason::Auto, &options(), &no_hook).unwrap(),
+        Preparation::Unchanged
+    ));
+}
+
+#[test]
+fn a_device_setting_alone_is_sent_once_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(&dir.path().join("state")).unwrap();
+    let first = unreal(&dir.path().join("a"), b"1080p", false);
+    mark_sent(
+        &state,
+        &ready(prepare(&state, &first, SnapshotReason::Auto, &options(), &no_hook).unwrap()),
+    );
+
+    let changed = unreal(&dir.path().join("b"), b"4k", false);
+    let once = ready(prepare(&state, &changed, SnapshotReason::Auto, &options(), &no_hook).unwrap());
+    remove_staging(&once.staging);
+    let other = unreal(&dir.path().join("c"), b"1440p", false);
+    assert!(
+        matches!(
+            prepare(&state, &other, SnapshotReason::Auto, &options(), &no_hook).unwrap(),
+            Preparation::Unchanged
+        ),
+        "pas deux envois le même jour"
+    );
+    let yesterday = UnixMillis::now().0 - 25 * 3600 * 1000;
+    state
+        .set_setting("sync.device_local_sent.steam:1", &yesterday.to_string())
+        .unwrap();
+    assert!(matches!(
+        prepare(&state, &other, SnapshotReason::Auto, &options(), &no_hook).unwrap(),
+        Preparation::Ready(_)
+    ));
+}
+
+#[test]
+fn a_device_that_lacks_the_setting_never_sends_its_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalState::open(&dir.path().join("state")).unwrap();
+    let with = unreal(&dir.path().join("b"), b"4k", false);
+    mark_sent(
+        &state,
+        &ready(prepare(&state, &with, SnapshotReason::Auto, &options(), &no_hook).unwrap()),
+    );
+    let saves = dir.path().join("a/Saved/SaveGames/0.sav");
+    write_old(&saves, b"partie");
+    let without = fake_game("steam:1", &[("<home>/Jeu/Saved/SaveGames/0.sav", &saves)]);
+    for _ in 0..3 {
+        assert!(matches!(
+            prepare(&state, &without, SnapshotReason::Auto, &options(), &no_hook).unwrap(),
+            Preparation::Unchanged
+        ));
+        assert!(matches!(
+            prepare(&state, &with, SnapshotReason::Auto, &options(), &no_hook).unwrap(),
+            Preparation::Unchanged
+        ));
+    }
 }

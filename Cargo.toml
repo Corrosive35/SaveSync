@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/savesync-agent", "crates/savesync-cli", "crates/savesync-app"]
+members = ["crates/savesync-agent", "crates/savesync-cli", "crates/savesync-app", "crates/savesync-run"]
 
 [workspace.package]
 version = "0.2.0-beta.4"
@@ -12,6 +12,7 @@ repository = "https://github.com/Corrosive35/SaveSync"
 [workspace.dependencies]
 savesync-core = { path = "../SaveSync-Server/crates/savesync-core" }
 savesync-agent = { path = "crates/savesync-agent" }
+savesync-run = { path = "crates/savesync-run" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 thiserror = "2.0.17"
@@ -28,6 +29,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 mdns-sd = "0.22"
 rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1.18", features = ["v4"] }
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 keyring-core = "1.1"
 windows-native-keyring-store = "1.1"
 # Implémentation Rust de D-Bus : pas de libdbus à installer.
@@ -39,6 +41,8 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "service"] }
 getrandom = "0.4"
+# Appels système sûrs (unsafe_code = "forbid") : drapeaux d'inode, comme le casefold de Proton.
+rustix = { version = "1.1", features = ["fs"] }
 subtle = "2.6"
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
 tauri-build = { version = "2.8.0", features = [] }

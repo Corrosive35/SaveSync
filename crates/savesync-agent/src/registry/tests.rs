@@ -529,6 +529,7 @@ fn manifest_keys_are_filtered_and_deduplicated() {
         aliases: Vec::new(),
         steam_cloud: false,
         has_registry: true,
+        launch_exes: Vec::new(),
         registry: vec![
             rule("HKEY_CURRENT_USER/Software/Studio/Jeu/Profils", &["save"], None),
             rule("HKEY_CURRENT_USER/Software/Studio/Jeu", &["save"], None),

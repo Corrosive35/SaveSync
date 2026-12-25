@@ -258,6 +258,8 @@ pub fn remove(state: &LocalState, key: &GameKey) -> Result<CustomGame, CustomErr
     let position = games.iter().position(|g| g.key == *key).ok_or(CustomError::NotCustom)?;
     let removed = games.remove(position);
     save(state, &games)?;
+    state.forget_known_locations(std::slice::from_ref(key))?;
+    state.forget_presence(std::slice::from_ref(key))?;
     Ok(removed)
 }
 

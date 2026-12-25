@@ -229,6 +229,7 @@ async fn altered_staged_copy_is_never_accepted() {
     proxy.refuse.store(true, Ordering::SeqCst);
     let engine = engine_via(&linked.state, proxy.port, tuning());
     let (path, hash) = write_save(&linked.dir.path().join("home"), 2 * MIB);
+    linked.state.note_played_here(&game(&path).key).unwrap();
     let outcome = engine.backup(&game(&path), SnapshotReason::Auto).await.unwrap();
     assert!(matches!(outcome, BackupOutcome::Queued { .. }), "{outcome:?}");
 

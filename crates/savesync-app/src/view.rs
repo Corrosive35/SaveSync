@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use savesync_agent::custom;
-use savesync_agent::detect::{Confidence, DetectedGame, GameSource};
+use savesync_agent::detect::{Confidence, DetectedGame, FileClass, GameSource, Host, Presence};
 use savesync_agent::registry;
 use savesync_agent::restore::{Blocker, FileAction, NewDeviceOverview, OverviewStatus, RestorePlan, UnusualReason};
-use savesync_agent::state::{AsideKind, Retrieval, SetAside};
+use savesync_agent::state::{Retrieval, SetAside};
 use savesync_agent::sync::ReviewSides;
 use savesync_core::api::{GameSummary, SnapshotSummary};
 use savesync_core::game_key::GameKeyKind;
@@ -58,8 +58,12 @@ pub enum RowState {
     Error,
     Review,
     Queued,
+    /// Une partie plus récente attend de pouvoir être mise en place.
+    Pending,
     Ok,
     New,
+    /// Avait des saves ici, n'en a plus : jamais retiré de la liste en silence.
+    Missing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,6 +75,8 @@ pub struct GameRow {
     pub last_backup_ms: Option<i64>,
     pub message: Option<String>,
     pub retrieved: Option<RetrievedView>,
+    pub last_seen_ms: Option<i64>,
+    pub pending_from: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -108,13 +114,16 @@ pub struct DashboardView {
     pub scanned: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GameFacts {
     pub busy: BTreeSet<GameKey>,
     pub errors: BTreeMap<GameKey, String>,
     pub queued: BTreeSet<GameKey>,
     pub local_heads: BTreeMap<GameKey, i64>,
     pub retrievals: BTreeMap<GameKey, Retrieval>,
+    /// Présence des saves sur cet appareil, scan après scan.
+    pub presence: BTreeMap<GameKey, Presence>,
+    pub pending: BTreeMap<GameKey, (Option<String>, String)>,
 }
 
 /// Seulement tant que la version récupérée est encore l'actuelle : sinon le message serait trompeur.
@@ -128,12 +137,90 @@ pub fn retrieved_view(game: &GameKey, server: Option<&GameSummary>, facts: &Game
     })
 }
 
+/// Suivi ici (une base ou des saves déjà vues) : jamais rangé parmi les jeux non suivis tant qu'il est installé.
+pub fn tracked_here(game: &DetectedGame, facts: &GameFacts) -> bool {
+    game.installed
+        && game.source != GameSource::Manual
+        && (facts.local_heads.contains_key(&game.key)
+            || facts.presence.get(&game.key).is_some_and(|p| p.last_seen_ms.is_some()))
+}
+
+/// Plus aucune save depuis deux scans, alerte non masquée.
+pub fn missing(game: &DetectedGame, facts: &GameFacts) -> bool {
+    facts
+        .presence
+        .get(&game.key)
+        .is_some_and(|p| !p.hidden && p.missing(game, facts.local_heads.contains_key(&game.key)))
+}
+
+pub fn last_seen(game: &DetectedGame, facts: &GameFacts) -> Option<i64> {
+    if !game.foreign_prefixes.is_empty() {
+        return None;
+    }
+    facts.presence.get(&game.key).and_then(|p| p.last_seen_ms)
+}
+
+/// Les règles du moment ne trouvent plus rien : seules les saves retrouvées à leur ancien emplacement restent.
+pub fn rules_changed(game: &DetectedGame) -> bool {
+    if game.incomplete {
+        return false;
+    }
+    let mut saves = game
+        .files
+        .iter()
+        .filter(|f| game.classes.class(&f.logical) == FileClass::Save)
+        .peekable();
+    saves.peek().is_some() && saves.all(|f| f.origin == Confidence::Remembered)
+}
+
+/// Comme Steam nomme ses supports : la carte SD, sinon le nom du disque.
+pub fn support_name(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let after = |at: usize| parts.get(at).cloned();
+    // `/run/media/<utilisateur>/<nom>` et `/media/<utilisateur>/<nom>`, sauf la carte SD du Steam Deck.
+    let name = if let Some(at) = parts.windows(2).position(|w| w[0] == "run" && w[1] == "media") {
+        match after(at + 2) {
+            Some(first) if first.starts_with("mmcblk") => Some(first),
+            _ => after(at + 3),
+        }
+    } else if let Some(at) = parts.iter().position(|p| p == "media") {
+        after(at + 2).or_else(|| after(at + 1))
+    } else if let Some(at) = parts.iter().position(|p| p == "mnt") {
+        after(at + 1)
+    } else {
+        None
+    };
+    match name {
+        Some(name) if name.starts_with("mmcblk") => text::SD_CARD.to_owned(),
+        Some(name) => text::named_drive(&name),
+        None => text::INTERNAL_DRIVE.to_owned(),
+    }
+}
+
+pub fn foreign_text(game: &DetectedGame) -> Option<String> {
+    let found = game.foreign_prefixes.first()?;
+    let installed = game
+        .proton_prefix
+        .as_deref()
+        .map_or_else(|| text::INTERNAL_DRIVE.to_owned(), support_name);
+    Some(text::foreign_prefix(&support_name(found), &installed))
+}
+
+pub fn missing_text(server: Option<&GameSummary>) -> Option<String> {
+    server
+        .and_then(|s| s.head.as_ref())
+        .map(|_| text::MISSING_SERVER_INTACT.to_owned())
+}
+
 pub fn untracked_reason(game: &DetectedGame) -> Option<&'static str> {
     if game.key_collision {
         Some(text::REASON_COLLISION)
     } else if game.truncated {
         Some(text::REASON_TOO_MANY)
-    } else if game.files.is_empty() && game.source != GameSource::Manual {
+    } else if game.files.is_empty() && game.source != GameSource::Manual && game.shared.to_confirm.is_empty() {
         Some(text::REASON_NO_SAVES)
     } else {
         None
@@ -170,9 +257,21 @@ pub fn row_state(
     if facts.queued.contains(&game.key) {
         return (RowState::Queued, last, None);
     }
+    if let Some((_, reason)) = facts.pending.get(&game.key) {
+        return (RowState::Pending, last, Some(text::pending_body(reason)));
+    }
+    if missing(game, facts) {
+        let message = foreign_text(game).or_else(|| missing_text(server));
+        return (RowState::Missing, last, message);
+    }
+    let note = if game.shared.to_confirm.iter().any(|p| p.added_by.is_some()) {
+        Some(text::PLACE_TO_CONFIRM.to_owned())
+    } else {
+        rules_changed(game).then(|| text::RULES_CHANGED.to_owned())
+    };
     match last {
-        Some(_) => (RowState::Ok, last, None),
-        None => (RowState::New, None, None),
+        Some(_) => (RowState::Ok, last, note),
+        None => (RowState::New, None, note),
     }
 }
 
@@ -182,7 +281,10 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
         ..DashboardView::default()
     };
     for game in games {
-        if let Some(reason) = untracked_reason(game) {
+        let summary = server_game_for(server, game);
+        if let Some(reason) = untracked_reason(game)
+            && !tracked_here(game, facts)
+        {
             view.untracked.push(UntrackedRow {
                 key: game.key.to_string(),
                 name: game.name.clone(),
@@ -190,7 +292,6 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
             });
             continue;
         }
-        let summary = server_game_for(server, game);
         let (state, last_backup_ms, message) = row_state(game, summary, facts);
         view.games.push(GameRow {
             key: game.key.to_string(),
@@ -199,6 +300,10 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
             last_backup_ms,
             message,
             retrieved: retrieved_view(&game.key, summary, facts),
+            last_seen_ms: (state == RowState::Missing).then(|| last_seen(game, facts)).flatten(),
+            pending_from: (state == RowState::Pending)
+                .then(|| facts.pending.get(&game.key).and_then(|p| p.0.clone()))
+                .flatten(),
         });
     }
     view.to_associate = custom::waiting(server, games)
@@ -212,7 +317,7 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
         .collect();
     view.to_associate.sort_by_key(|row| row.name.to_lowercase());
     view.games.sort_by(|a, b| {
-        let calm = |r: &GameRow| !matches!(r.state, RowState::Error | RowState::Review);
+        let calm = |r: &GameRow| !matches!(r.state, RowState::Error | RowState::Review | RowState::Missing);
         calm(a)
             .cmp(&calm(b))
             .then_with(|| b.last_backup_ms.cmp(&a.last_backup_ms))
@@ -233,6 +338,8 @@ pub struct VersionView {
     pub reason: &'static str,
     pub pinned: bool,
     pub label: Option<String>,
+    /// Son étiquette marque l'archive : ni renommée ni donnée à une autre version.
+    pub archive: bool,
     pub file_count: u64,
     pub total_size: u64,
     pub current: bool,
@@ -258,6 +365,7 @@ pub fn version_view(snapshot: &SnapshotSummary, head: Option<&SnapshotId>) -> Ve
         reason: reason_code(snapshot.reason),
         pinned: snapshot.pinned,
         label: snapshot.label.clone(),
+        archive: savesync_agent::engine::is_archive_version(snapshot),
         file_count: snapshot.file_count,
         total_size: snapshot.total_size,
         current: head == Some(&snapshot.id),
@@ -270,6 +378,32 @@ pub struct LocationView {
     pub logical: String,
     pub path: String,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceView {
+    pub pattern: String,
+    pub path: String,
+    /// `None` : trouvé par déduction sur cet appareil, ou appareil retiré du serveur.
+    pub device_name: Option<String>,
+    pub found_here: bool,
+}
+
+pub fn places_to_confirm(game: &DetectedGame, host: &Host, versions: &[SnapshotSummary]) -> Vec<PlaceView> {
+    game.shared
+        .to_confirm
+        .iter()
+        .map(|place| PlaceView {
+            pattern: place.pattern.clone(),
+            path: place.shown(game, host),
+            device_name: place.added_by.and_then(|id| {
+                let version = versions.iter().find(|v| v.device == id)?;
+                version.device_name.clone()
+            }),
+            found_here: place.found_here,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -287,7 +421,8 @@ pub struct LastRestoreView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AsideView {
-    pub kind: &'static str,
+    /// Appareil de la partie mise en place à la place des fichiers d'ici.
+    pub from_device: Option<String>,
     pub files_modified_ms: Option<i64>,
     pub until_ms: i64,
     pub version_id: Option<String>,
@@ -299,16 +434,10 @@ pub struct AsideView {
     pub game_running: bool,
 }
 
-pub fn aside_kind(kind: AsideKind) -> &'static str {
-    match kind {
-        AsideKind::Leftovers => "leftovers",
-        AsideKind::FirstLaunch => "first_launch",
-    }
-}
-
 /// Visible tant que la copie ou la version existe, jusqu'à l'échéance ; l'étiquette de la version n'est jamais lue.
 pub fn aside_view(
     aside: &SetAside,
+    from_device: Option<String>,
     copy_size: Option<u64>,
     version_present: Option<bool>,
     game_running: bool,
@@ -318,7 +447,7 @@ pub fn aside_view(
         return None;
     }
     Some(AsideView {
-        kind: aside_kind(aside.kind),
+        from_device,
         files_modified_ms: aside.files_modified_ms,
         until_ms: aside.until_ms,
         version_id: aside.snapshot_id.map(|id| id.to_string()),
@@ -337,6 +466,7 @@ pub struct GameDetailView {
     pub name: String,
     pub state: RowState,
     pub message: Option<String>,
+    pub last_seen_ms: Option<i64>,
     pub last_backup_ms: Option<i64>,
     pub version_count: Option<u64>,
     pub size: u64,
@@ -345,10 +475,14 @@ pub struct GameDetailView {
     pub reachable: bool,
     pub steam_cloud: bool,
     pub needs_confirmation: bool,
+    /// Emplacements proposés par un autre appareil ou trouvés par déduction : suivis après accord ici.
+    pub to_confirm: Vec<PlaceView>,
     pub untracked: Option<String>,
     pub last_restore: Option<LastRestoreView>,
     pub retrieved: Option<RetrievedView>,
     pub aside: Option<AsideView>,
+    /// Partie d'ici héritée d'une version précédente, que le serveur n'a pas : l'utilisateur choisit laquelle garder.
+    pub choice: bool,
     /// Version d'un autre appareil qui ne sera pas mise en place d'office : à vérifier dans l'aperçu.
     pub manual_waiting: Option<VersionView>,
     /// Mise de côté parce que rien ne dit ici si le jeu est ouvert.
@@ -356,11 +490,15 @@ pub struct GameDetailView {
     pub locations: Vec<LocationView>,
     pub more_locations: usize,
     pub folder: Option<String>,
+    /// Prefix d'une autre bibliothèque qui a des saves de ce jeu : affiché dans « Avancé ».
+    pub foreign_location: Option<String>,
     pub launcher: &'static str,
     pub added_by_hand: bool,
     pub other_keys: Vec<String>,
     /// Emplacements lus dans les informations Steam Cloud du jeu, faute d'entrée dans le manifeste.
     pub steam_cloud_locations: bool,
+    pub launch: savesync_agent::launch_options::LaunchState,
+    pub pending_from: Option<String>,
 }
 
 pub fn launcher_facts(game: &DetectedGame) -> (&'static str, bool, Vec<String>, bool) {
@@ -577,6 +715,22 @@ pub enum FirstRunView {
     },
     #[serde(rename_all = "camelCase")]
     Backup { server_name: String, with_saves: usize },
+    /// Question de la première liaison, posée une fois, avant tout le reste.
+    #[serde(rename_all = "camelCase")]
+    Question {
+        server_name: String,
+        games: Vec<FirstLinkGame>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstLinkGame {
+    pub key: String,
+    pub name: String,
+    pub here_ms: Option<i64>,
+    pub server_ms: i64,
+    pub server_device: Option<String>,
 }
 
 pub fn overview_status(status: &OverviewStatus) -> (&'static str, Option<String>) {
@@ -658,6 +812,8 @@ pub struct BatchSummary {
     pub queued: usize,
     pub failed: Vec<FailureView>,
     pub offline: bool,
+    /// Pas traités pour l'instant (jeu ouvert, ou rien ne dit s'il l'est) : la réponse leur sera appliquée ensuite.
+    pub waiting: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

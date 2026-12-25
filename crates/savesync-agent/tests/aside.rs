@@ -12,8 +12,8 @@ use savesync_agent::engine::{BackupOutcome, SkipReason};
 #[cfg(unix)]
 use savesync_agent::launch::{self, LaunchRequest, Launcher};
 use savesync_agent::restore::{self, Blocker, RestoreError};
-use savesync_agent::state::{AsideKind, Session};
-use savesync_agent::sync::aside::{LABEL_FIRST_LAUNCH, LABEL_LEFTOVERS, LABEL_TAKEN_LEFTOVERS, LABEL_UNINSTALLED};
+use savesync_agent::state::{AsideKind, LocalState, ServerLink};
+use savesync_agent::sync::aside::{LABEL_TAKEN, found_label};
 use savesync_agent::sync::{CheckReport, Checker, Hold, Step, SyncMode, SyncOutcome, Syncer, note_installed};
 use savesync_core::api::SnapshotSummary;
 use savesync_core::{GameKey, SnapshotReason, UnixMillis};
@@ -21,12 +21,13 @@ use savesync_core::{GameKey, SnapshotReason, UnixMillis};
 mod common;
 
 use common::{
-    ACCOUNT, ADMIN_KEY, Linked, STEAM_ID64_BASE, SteamTree, find, idle, link, manifest, sent, start_server, stop,
-    versions, write_old,
+    ACCOUNT, ADMIN_KEY, Linked, STEAM_ID64_BASE, SteamTree, find, idle, link, link_new, manifest, sent, start_server,
+    stop, versions, write_old,
 };
 
 const CELESTE: &str = "steam:504230";
 const HADES: &str = "steam:1145360";
+const KNIGHT: &str = "steam:367520";
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
 fn key(text: &str) -> GameKey {
@@ -51,6 +52,7 @@ impl WinTree {
     fn new(drive: &Path) -> Self {
         let root = drive.join("Program Files (x86)/Steam");
         fs::create_dir_all(root.join("steamapps")).unwrap();
+        write_old(&root.join("appcache/appinfo.vdf"), &common::EMPTY_APPINFO);
         let users = format!(
             "\"users\"\n{{\n\t\"{}\"\n\t{{\n\t\t\"AccountName\"\t\t\"ana\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t}}\n}}\n",
             STEAM_ID64_BASE + u64::from(ACCOUNT)
@@ -225,14 +227,13 @@ async fn leftovers_of_an_old_installation_are_set_aside_and_the_server_part_put_
 
     let games = tree.scan(&manifest());
     checker.saw_appeared(note_installed(&pc.state, &games).unwrap());
-    assert!(pc.state.examination(&key(CELESTE)).unwrap().is_some());
     assert_eq!(
         pc.engine
             .backup(find(&games, CELESTE), SnapshotReason::Auto)
             .await
             .unwrap(),
         BackupOutcome::Skipped(SkipReason::Examining),
-        "le rattrapage avant la vérification n'envoie rien"
+        "sans base face à une tête : la vérification décide, pas d'envoi en conflit"
     );
     assert_eq!(versions(&pc, CELESTE).await.len(), 1);
 
@@ -243,13 +244,13 @@ async fn leftovers_of_an_old_installation_are_set_aside_and_the_server_part_put_
     let aside = done.aside.clone().expect("mise de côté");
     assert_eq!(aside.kind, AsideKind::Leftovers);
     assert_eq!(done.from_device.as_deref(), Some("Bazzite"));
-    assert!(report.released.is_empty());
 
     let list = versions(&pc, CELESTE).await;
     assert_eq!(list.len(), 2, "seule la mise de côté s'ajoute");
     let kept = list.iter().find(|v| v.id == aside.version.id).unwrap();
     assert_eq!(kept.reason, SnapshotReason::PreRestore);
-    assert_eq!(kept.label.as_deref(), Some(LABEL_LEFTOVERS));
+    assert_eq!(kept.label.as_deref(), Some("Fichiers trouvés sur PC Bureau"));
+    assert!(kept.parent.is_none(), "sans parent : la tête ne bouge pas");
     assert!(!kept.pinned, "laissée à la rétention");
     assert_eq!(kept.device_name.as_deref(), Some("PC Bureau"));
     assert_eq!(head(&pc, CELESTE).await.id, head_before.id, "tête du serveur inchangée");
@@ -261,7 +262,6 @@ async fn leftovers_of_an_old_installation_are_set_aside_and_the_server_part_put_
     assert!(!saves.join("vieux.celeste").exists(), "reste absent de la tête retiré");
     let base = pc.state.head(&key(CELESTE)).unwrap().unwrap();
     assert_eq!(base.snapshot_id, head_before.id, "base = tête");
-    assert_eq!(pc.state.examination(&key(CELESTE)).unwrap(), None);
 
     let set = pc.state.set_aside(&key(CELESTE)).unwrap().unwrap();
     assert_eq!(
@@ -383,7 +383,7 @@ async fn leftovers_can_be_taken_back_even_once_the_server_dropped_them() {
     let now = head(&pc, CELESTE).await;
     assert_eq!(now.id, created.id, "nouvelle version actuelle");
     assert_eq!(now.reason, SnapshotReason::Manual);
-    assert_eq!(now.label.as_deref(), Some(LABEL_TAKEN_LEFTOVERS));
+    assert_eq!(now.label.as_deref(), Some(LABEL_TAKEN));
     let saves = windows_saves(&tree);
     assert_eq!(fs::read(saves.join("0.celeste")).unwrap(), b"ancienne installation");
     assert_eq!(fs::read(saves.join("vieux.celeste")).unwrap(), b"vieille partie");
@@ -437,7 +437,7 @@ async fn leftovers_can_be_forgotten_and_taken_from_the_version_alone() {
     assert!(
         still
             .iter()
-            .any(|v| Some(v.id) == set.snapshot_id && v.label.as_deref() == Some(LABEL_LEFTOVERS)),
+            .any(|v| Some(v.id) == set.snapshot_id && v.label == Some(found_label("PC Bureau"))),
         "la version et son étiquette ne changent pas"
     );
     stop(server).await;
@@ -582,30 +582,43 @@ async fn files_equal_to_an_older_version_are_recovered_without_a_new_version() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn steam_cloud_only_sets_aside_and_the_setting_switches_the_rule_off() {
+async fn steam_cloud_only_archives_and_the_setting_switches_the_rule_off() {
     let root = tempfile::tempdir().unwrap();
     let (server, deck, tree, mut checker) = linux_leftovers(root.path()).await;
     tree.cloud(504230);
     let report = check(&deck, &tree, &mut checker).await;
-    let Ok(SyncOutcome::SetAside { done, then }) = only(&report) else {
-        panic!("mise de côté seule attendue : {:?}", report.outcomes);
-    };
-    assert!(matches!(**then, SyncOutcome::Held(Hold::SteamCloud)), "{then:?}");
+    assert!(
+        matches!(only(&report), Ok(SyncOutcome::NeedsSend)),
+        "Steam Cloud : ni mise de côté ni récupération, seulement une archive ({:?})",
+        report.outcomes
+    );
+    let games = tree.scan(&manifest());
+    let before = deck
+        .engine
+        .backup(find(&games, CELESTE), SnapshotReason::Auto)
+        .await
+        .unwrap();
+    assert!(
+        matches!(before, BackupOutcome::Skipped(SkipReason::Examining)),
+        "pas encore joué ici : des restes, rien n'est envoyé ({before:?})"
+    );
+    deck.state.note_played_here(&key(CELESTE)).unwrap();
+    let archived = sent(
+        deck.engine
+            .backup(find(&games, CELESTE), SnapshotReason::Auto)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        archived.needs_review,
+        "le PC n'est pas sous Steam Cloud : deux parties à départager"
+    );
     assert_eq!(
         fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
         b"ancienne installation",
         "Steam Cloud met lui-même ses fichiers en place"
     );
-    assert_eq!(
-        deck.state.head(&key(CELESTE)).unwrap().unwrap().snapshot_id,
-        done.version.id
-    );
-    assert_eq!(
-        deck.state.set_aside(&key(CELESTE)).unwrap(),
-        None,
-        "rien remplacé : pas de carte"
-    );
-    assert!(!needs_review(&deck, CELESTE).await);
+    assert_eq!(deck.state.set_aside(&key(CELESTE)).unwrap(), None);
     stop(server).await;
 
     let root = tempfile::tempdir().unwrap();
@@ -671,7 +684,7 @@ async fn a_lone_prefix_is_kept_aside_then_recovered_at_installation() {
     let list = versions(&deck, HADES).await;
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].reason, SnapshotReason::PreRestore);
-    assert_eq!(list[0].label.as_deref(), Some(LABEL_UNINSTALLED));
+    assert_eq!(list[0].label, Some(found_label("Steam Deck")));
     assert_eq!(head(&deck, HADES).await.id, list[1].id, "tête inchangée");
     assert!(!needs_review(&deck, HADES).await);
     assert_eq!(deck.state.head(&key(HADES)).unwrap(), None, "base inchangée");
@@ -690,17 +703,17 @@ async fn a_lone_prefix_is_kept_aside_then_recovered_at_installation() {
     stop(server).await;
 }
 
-/// Geoplanetical : pas de prefix avant le premier lancement ; la partie vue, courte, est mise de côté.
+/// Geoplanetical : pas de prefix avant le premier lancement ; ce qu'il crée cède la place à la partie du serveur.
 struct FirstLaunch {
     _root: tempfile::TempDir,
     server: savesync_server::RunningServer,
     deck: Linked,
     tree: SteamTree,
     saves: PathBuf,
-    report: CheckReport,
+    checker: Checker,
 }
 
-async fn first_launch(minutes: i64) -> FirstLaunch {
+async fn first_launch() -> FirstLaunch {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let server = start_server(&root.join("data"), None).await;
@@ -727,69 +740,57 @@ async fn first_launch(minutes: i64) -> FirstLaunch {
     tree.game(1145360, "Hades");
     let installed = check(&deck, &tree, &mut checker).await;
     assert!(
-        matches!(only(&installed), Ok(SyncOutcome::Blocked(b)) if b.contains(&Blocker::PrefixMissing)),
+        matches!(only(&installed), Ok(SyncOutcome::Blocked(b)) if b.contains(&Blocker::PrefixNeeded)),
         "{:?}",
         installed.outcomes
     );
-    let exam = deck.state.examination(&key(HADES)).unwrap().unwrap();
-    assert_eq!(exam.seen.map(|s| s.paths), Some(Vec::new()), "rien avant la partie");
-
-    let start = UnixMillis::now();
-    tokio::time::sleep(Duration::from_millis(20)).await;
     let saves = tree
         .prefix(1145360)
         .join("pfx/drive_c/users/steamuser/Documents/Saved Games/Hades");
     fs::create_dir_all(&saves).unwrap();
     fs::write(saves.join("Profile1.sav"), b"premier lancement").unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let end = UnixMillis::now();
-    deck.state
-        .record_session(
-            &key(HADES),
-            Session {
-                start_ms: start.0,
-                end_ms: end.0,
-                duration_ms: minutes * 60_000,
-                complete: true,
-            },
-        )
-        .unwrap();
-    let games = tree.scan(&manifest());
-    assert_eq!(
-        deck.engine
-            .backup(find(&games, HADES), SnapshotReason::Auto)
-            .await
-            .unwrap(),
-        BackupOutcome::Skipped(SkipReason::Examining),
-        "fin de partie : pas d'envoi d'office"
-    );
-    checker.examine_soon(key(HADES));
-    let report = check(&deck, &tree, &mut checker).await;
     FirstLaunch {
         _root: dir,
         server,
         deck,
         tree,
         saves,
-        report,
+        checker,
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_short_first_launch_under_proton_gives_way_to_the_server_part() {
+async fn a_first_launch_under_proton_gives_way_to_the_server_part() {
     let FirstLaunch {
         _root,
         server,
         deck,
+        tree,
         saves,
-        report,
-        ..
-    } = first_launch(3).await;
+        mut checker,
+    } = first_launch().await;
+    let games = tree.scan(&manifest());
+    let hades = find(&games, HADES);
+    // Proton crée le prefix au lancement.
+    fs::create_dir_all(tree.root.join("steamapps/compatdata/1145360/pfx/drive_c/windows")).unwrap();
+    let started = std::time::SystemTime::now() - Duration::from_secs(60);
+    deck.engine.note_session(hades, Some(started)).await.unwrap();
+    assert!(
+        !deck.state.played_here(&key(HADES)).unwrap(),
+        "prefix créé pendant la partie : premier lancement attendu, pas une progression"
+    );
+    assert_eq!(
+        deck.engine.backup(hades, SnapshotReason::Auto).await.unwrap(),
+        BackupOutcome::Skipped(SkipReason::Examining),
+        "fin de partie : pas d'envoi en conflit"
+    );
+    common::age_saves(find(&tree.scan(&manifest()), HADES));
+    let report = check(&deck, &tree, &mut checker).await;
     let Ok(SyncOutcome::Retrieved(done)) = only(&report) else {
         panic!("{:?}", report.outcomes);
     };
     let aside = done.aside.clone().unwrap();
-    assert_eq!(aside.kind, AsideKind::FirstLaunch);
+    assert_eq!(aside.kind, AsideKind::Leftovers, "valeur connue de beta.4");
     assert_eq!(done.from_device.as_deref(), Some("PC Bureau"));
     assert_eq!(
         fs::read(saves.join("Profile1.sav")).unwrap(),
@@ -798,7 +799,7 @@ async fn a_short_first_launch_under_proton_gives_way_to_the_server_part() {
     );
     let list = versions(&deck, HADES).await;
     let kept = list.iter().find(|v| v.id == aside.version.id).unwrap();
-    assert_eq!(kept.label.as_deref(), Some(LABEL_FIRST_LAUNCH));
+    assert_eq!(kept.label, Some(found_label("Bazzite")));
     let set = deck.state.set_aside(&key(HADES)).unwrap().unwrap();
     let copy = restore::aside_entries(set.copy.as_deref().unwrap()).unwrap();
     assert_eq!(fs::read(&copy[0].1).unwrap(), b"premier lancement");
@@ -806,38 +807,184 @@ async fn a_short_first_launch_under_proton_gives_way_to_the_server_part() {
     stop(server).await;
 }
 
+/// Client vers un port fermé : le serveur est injoignable, comme hors ligne.
+fn offline(linked: &Linked) -> savesync_agent::engine::Engine {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let link = linked.state.server_link().unwrap().unwrap();
+    let client =
+        savesync_agent::client::ServerClient::new(format!("https://127.0.0.1:{port}"), link.fingerprint).unwrap();
+    savesync_agent::engine::Engine::new(Arc::clone(&linked.state), client)
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_first_launch_longer_than_fifteen_minutes_keeps_both_parts() {
+async fn a_part_played_here_while_offline_keeps_both_parts() {
     let FirstLaunch {
         _root,
         server,
         deck,
         tree,
         saves,
-        report,
-    } = first_launch(16).await;
+        mut checker,
+    } = first_launch().await;
+    let games = tree.scan(&manifest());
+    let hades = find(&games, HADES);
+    offline(&deck).note_session(hades, None).await.unwrap();
+    assert!(deck.state.played_here(&key(HADES)).unwrap(), "partie jouée hors ligne");
+    common::age_saves(hades);
+    let report = check(&deck, &tree, &mut checker).await;
     assert!(
-        matches!(only(&report), Ok(SyncOutcome::BothChanged)),
+        matches!(only(&report), Ok(SyncOutcome::Sent(BackupOutcome::Sent(sent))) if sent.needs_review),
+        "envoi en conflit, les deux gardées : {:?}",
+        report.outcomes
+    );
+    assert_eq!(fs::read(saves.join("Profile1.sav")).unwrap(), b"premier lancement");
+    assert_eq!(deck.state.set_aside(&key(HADES)).unwrap(), None);
+    assert!(
+        !deck.state.played_here(&key(HADES)).unwrap(),
+        "la version envoyée devient la base"
+    );
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_set_aside_before_the_first_link_question_is_answered() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let pc = link(&server, "PC Salon").await;
+    let pc_tree = SteamTree::new(&pc.dir.path().join("home"));
+    pc_tree.game(504230, "Celeste");
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"depuis le PC");
+    let games = pc_tree.scan(&manifest());
+    sent(
+        pc.engine
+            .backup(find(&games, CELESTE), SnapshotReason::Manual)
+            .await
+            .unwrap(),
+    );
+    let deck = link_new(&server, "Steam Deck").await;
+    let tree = SteamTree::new(&deck.dir.path().join("home"));
+    tree.game(504230, "Celeste");
+    write_aged(
+        &celeste_saves(&tree).join("0.celeste"),
+        b"ancienne installation",
+        3 * DAY,
+    );
+    let mut checker = Checker::new();
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        matches!(only(&report), Ok(SyncOutcome::Held(Hold::FirstLinkPending))),
         "{:?}",
         report.outcomes
     );
-    assert_eq!(report.released.len(), 1, "envoyée tout de suite");
-    assert_eq!(
-        deck.state.examination(&key(HADES)).unwrap(),
-        None,
-        "sorti de l'examen pour de bon"
-    );
-    assert_eq!(fs::read(saves.join("Profile1.sav")).unwrap(), b"premier lancement");
     let games = tree.scan(&manifest());
-    let outcome = deck
-        .engine
-        .backup(find(&games, HADES), SnapshotReason::Auto)
-        .await
-        .unwrap();
-    assert!(
-        matches!(&outcome, BackupOutcome::Sent(sent) if sent.needs_review),
-        "{outcome:?}"
+    assert_eq!(
+        deck.engine
+            .backup(find(&games, CELESTE), SnapshotReason::Auto)
+            .await
+            .unwrap(),
+        BackupOutcome::Skipped(SkipReason::Examining)
     );
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"ancienne installation"
+    );
+    assert_eq!(versions(&deck, CELESTE).await.len(), 1, "rien d'envoyé");
+
+    let link = deck.state.server_link().unwrap().unwrap();
+    deck.state
+        .set_server_link(&ServerLink {
+            linked_at_ms: UnixMillis(UnixMillis::now().0 - 25 * 3_600_000),
+            ..link
+        })
+        .unwrap();
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        matches!(only(&report), Ok(SyncOutcome::Retrieved(done)) if done.aside.is_some()),
+        "liaison par Decky sans réponse : la règle par défaut après 24 h ({:?})",
+        report.outcomes
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"depuis le PC"
+    );
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeping_the_part_of_this_device_sends_it_over_the_head() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, deck, tree, _checker) = linux_leftovers(root.path()).await;
+    let before = head(&deck, CELESTE).await;
+    let games = tree.scan(&manifest());
+    let summary = deck.engine.client().game(&key(CELESTE)).await.unwrap().unwrap();
+    let syncer = Syncer::new(&deck.engine, tree.host(), idle());
+    let outcome = syncer.keep_here(find(&games, CELESTE), &summary).await.unwrap();
+    let BackupOutcome::Sent(sent) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(!sent.needs_review, "parent = tête : pas de conflit");
+    let now = head(&deck, CELESTE).await;
+    assert_eq!(now.id, sent.snapshot.id);
+    assert_eq!(now.parent, Some(before.id));
+    assert_eq!(now.reason, SnapshotReason::Manual);
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"ancienne installation",
+        "rien d'écrasé ici"
+    );
+    assert!(
+        versions(&deck, CELESTE).await.iter().any(|v| v.id == before.id),
+        "celle du serveur reste"
+    );
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_examination_of_a_previous_version_becomes_a_question() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, deck, tree, mut checker) = linux_leftovers(root.path()).await;
+    {
+        let conn = rusqlite::Connection::open(deck.state.dir().join(savesync_agent::state::DB_FILE)).unwrap();
+        conn.execute(
+            "INSERT INTO examinations (game, data) VALUES (?1, ?2)",
+            [CELESTE, r#"{"installed_at_ms":1,"sessions":3}"#],
+        )
+        .unwrap();
+    }
+    drop(LocalState::open(deck.state.dir()).unwrap());
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        matches!(only(&report), Ok(SyncOutcome::Held(Hold::ChoicePending))),
+        "{:?}",
+        report.outcomes
+    );
+    let games = tree.scan(&manifest());
+    assert_eq!(
+        deck.engine
+            .backup(find(&games, CELESTE), SnapshotReason::Auto)
+            .await
+            .unwrap(),
+        BackupOutcome::Skipped(SkipReason::Examining),
+        "pas d'envoi en conflit avant la réponse"
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"ancienne installation"
+    );
+
+    // Une partie jouée ensuite n'attend pas la réponse : elle part en conflit et la question tombe.
+    fs::write(celeste_saves(&tree).join("0.celeste"), b"10 h de jeu ici").unwrap();
+    deck.state.note_played_here(&key(CELESTE)).unwrap();
+    let games = tree.scan(&manifest());
+    let played = sent(
+        deck.engine
+            .backup(find(&games, CELESTE), SnapshotReason::Auto)
+            .await
+            .unwrap(),
+    );
+    assert!(played.needs_review, "les deux parties gardées");
     stop(server).await;
 }
 
@@ -856,8 +1003,12 @@ fn launcher(
         state: Arc::clone(&deck.state),
         connect,
         scan: Arc::new(move || scan_tree.scan(&manifest)),
-        budget,
-        after_budget: after,
+        limits: launch::Limits {
+            prepare: budget,
+            transfer: budget,
+            after,
+            ..launch::Limits::default()
+        },
     }
 }
 
@@ -876,7 +1027,7 @@ async fn the_launch_option_sets_leftovers_aside_before_the_game_starts() {
             &deck,
             Arc::clone(&tree),
             Box::new(move || Ok(client)),
-            launch::DECISION_LIMIT,
+            launch::Limits::default().transfer,
             launch::AFTER_LIMIT,
         ),
         LaunchRequest {
@@ -897,8 +1048,8 @@ async fn the_launch_option_sets_leftovers_aside_before_the_game_starts() {
     let log = fs::read_to_string(deck.state.dir().join(launch::LOG_FILE)).unwrap();
     assert!(
         log.contains(&format!(
-            "« Celeste » : fichiers d'une ancienne installation gardés dans les versions (n° {}), version de \
-             « PC Salon » récupérée",
+            "« Celeste » : fichiers qui étaient ici gardés dans les versions (n° {}), version de « PC Salon » \
+             récupérée",
             set.seq
         )),
         "{log}"
@@ -963,12 +1114,10 @@ async fn after_the_game_a_mute_server_is_given_up_within_the_budget() {
         None,
         "rien d'écrit, base absente"
     );
-    let exam = deck.state.examination(&key(CELESTE)).unwrap().unwrap();
-    assert_eq!(
-        exam.sessions, 1,
-        "la partie vue par l'option de lancement est notée pour l'app"
+    assert!(
+        deck.state.played_here(&key(CELESTE)).unwrap(),
+        "partie jouée sans récupération : une progression d'ici"
     );
-    assert!(exam.session.is_some_and(|s| s.complete));
     assert_eq!(versions(&deck, CELESTE).await.len(), 1);
     stop(server).await;
 }
@@ -997,12 +1146,6 @@ async fn a_queued_version_or_a_game_to_check_keeps_both_parts_at_once() {
         "{:?}",
         report.outcomes
     );
-    assert_eq!(report.released.len(), 1);
-    assert_eq!(
-        deck.state.examination(&key(CELESTE)).unwrap(),
-        None,
-        "sorti pour de bon"
-    );
     assert_eq!(
         fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
         b"ancienne installation"
@@ -1027,11 +1170,10 @@ async fn a_queued_version_or_a_game_to_check_keeps_both_parts_at_once() {
         .unwrap();
     let report = check(&deck, &tree, &mut checker).await;
     assert!(
-        matches!(only(&report), Ok(SyncOutcome::BothChanged)),
+        matches!(only(&report), Ok(SyncOutcome::Sent(BackupOutcome::Sent(sent))) if sent.needs_review),
         "« À vérifier » : {:?}",
         report.outcomes
     );
-    assert_eq!(deck.state.examination(&key(CELESTE)).unwrap(), None);
     stop(server).await;
 }
 
@@ -1061,10 +1203,7 @@ async fn a_server_lost_during_the_set_aside_changes_nothing() {
         b"ancienne installation"
     );
     assert_eq!(deck.state.head(&key(CELESTE)).unwrap(), None);
-    assert!(
-        deck.state.examination(&key(CELESTE)).unwrap().is_some(),
-        "examen suivant"
-    );
+    assert!(!deck.state.played_here(&key(CELESTE)).unwrap());
     assert!(deck.state.queued().unwrap().is_empty(), "jamais en file");
     assert!(restore::safety_copies(&deck.state).is_empty());
 }
@@ -1104,13 +1243,13 @@ async fn on_another_server_the_card_stays_and_the_copy_is_taken_back() {
         .unwrap()
         .head
         .unwrap();
-    assert_eq!(now.label.as_deref(), Some(LABEL_TAKEN_LEFTOVERS));
+    assert_eq!(now.label.as_deref(), Some(LABEL_TAKEN));
     stop(other_server).await;
     stop(server).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_old_prefix_from_another_library_keeps_both_parts() {
+async fn an_old_prefix_from_another_library_is_set_aside_like_any_leftover() {
     let root = tempfile::tempdir().unwrap();
     let server = start_server(&root.path().join("data"), None).await;
     let pc = link(&server, "PC Bureau").await;
@@ -1150,12 +1289,18 @@ async fn an_old_prefix_from_another_library_keeps_both_parts() {
     fs::create_dir_all(card.join("steamapps/common/Hades")).unwrap();
     let report = check(&deck, &tree, &mut checker).await;
     assert!(
-        matches!(only(&report), Ok(SyncOutcome::BothChanged)),
+        matches!(only(&report), Ok(SyncOutcome::Retrieved(done)) if done.aside.is_some()),
         "prefix pris dans une autre bibliothèque : {:?}",
         report.outcomes
     );
-    assert_eq!(deck.state.examination(&key(HADES)).unwrap(), None);
-    assert_eq!(fs::read(saves.join("Profile1.sav")).unwrap(), b"carte SD d'avant");
+    let set = deck.state.set_aside(&key(HADES)).unwrap().unwrap();
+    let copy = restore::aside_entries(set.copy.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        fs::read(&copy[0].1).unwrap(),
+        b"carte SD d'avant",
+        "gardés un an, reprenables"
+    );
+    assert!(!needs_review(&deck, HADES).await);
     stop(server).await;
 }
 
@@ -1183,7 +1328,7 @@ async fn a_launcher_that_quits_while_the_game_runs_gets_nothing_written() {
             &deck,
             Arc::new(tree),
             Box::new(move || Ok(client)),
-            launch::DECISION_LIMIT,
+            launch::Limits::default().transfer,
             launch::AFTER_LIMIT,
         ),
         LaunchRequest {
@@ -1196,12 +1341,12 @@ async fn a_launcher_that_quits_while_the_game_runs_gets_nothing_written() {
     let _ = std::process::Command::new("kill").arg(pid.trim()).status();
     assert_eq!(code, 0);
     let log = fs::read_to_string(deck.state.dir().join(launch::LOG_FILE)).unwrap();
-    assert!(log.contains("Steam installe encore ce jeu"), "{log}");
+    assert!(log.contains("Steam installe ou met à jour le jeu"), "{log}");
     assert!(log.contains("le jeu tourne encore après la fin du lanceur"), "{log}");
     assert_eq!(fs::read(&leftover).unwrap(), b"ancienne installation", "rien d'écrit");
     assert_eq!(deck.state.head(&key(CELESTE)).unwrap(), None);
     assert_eq!(versions(&deck, CELESTE).await.len(), 1, "rien d'envoyé");
-    assert_eq!(deck.state.examination(&key(CELESTE)).unwrap().unwrap().sessions, 1);
+    assert!(deck.state.played_here(&key(CELESTE)).unwrap());
     stop(server).await;
 }
 
@@ -1251,5 +1396,305 @@ async fn nothing_goes_into_the_game_folder_while_steam_downloads_it() {
         report.outcomes
     );
     assert_eq!(fs::read(&target).unwrap(), b"dans le dossier du jeu");
+    stop(server).await;
+}
+
+fn unanswer(linked: &Linked) {
+    let conn = rusqlite::Connection::open(linked.state.dir().join(savesync_agent::state::DB_FILE)).unwrap();
+    conn.execute("DELETE FROM settings WHERE key = 'sync.first_link_choice'", [])
+        .unwrap();
+    assert!(linked.state.first_link_pending(UnixMillis::now()).unwrap());
+}
+
+fn age_link(linked: &Linked) {
+    let link = linked.state.server_link().unwrap().unwrap();
+    linked
+        .state
+        .set_server_link(&ServerLink {
+            linked_at_ms: UnixMillis(UnixMillis::now().0 - 25 * 3_600_000),
+            ..link
+        })
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn launching_before_the_first_link_answer_puts_the_server_part_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, deck, tree, _checker) = linux_leftovers(root.path()).await;
+    unanswer(&deck);
+    let save = celeste_saves(&tree).join("0.celeste");
+    let seen = root.path().join("vu-par-le-jeu");
+    let script = format!("cat '{}' > '{}'", save.display(), seen.display());
+    let client = deck.engine.client().clone();
+    let tree = Arc::new(tree);
+    let code = launch::run(
+        launcher(
+            &deck,
+            Arc::clone(&tree),
+            Box::new(move || Ok(client)),
+            launch::Limits::default().transfer,
+            launch::AFTER_LIMIT,
+        ),
+        LaunchRequest {
+            game: Some("Celeste".into()),
+            command: vec!["sh".into(), "-c".into(), script.into()],
+        },
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        fs::read(&seen).unwrap(),
+        b"depuis le PC",
+        "réponse par défaut appliquée"
+    );
+    let set = deck.state.set_aside(&key(CELESTE)).unwrap().unwrap();
+    assert_eq!(set.from_device.as_deref(), Some("PC Salon"));
+    let copy = restore::aside_entries(set.copy.as_deref().unwrap()).unwrap();
+    assert_eq!(fs::read(&copy[0].1).unwrap(), b"ancienne installation");
+    assert!(!deck.state.played_here(&key(CELESTE)).unwrap());
+    assert!(!needs_review(&deck, CELESTE).await, "aucun conflit");
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_both_kept_for_good_end_up_sent_as_a_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, deck, tree, mut checker) = linux_leftovers(root.path()).await;
+    deck.engine
+        .client()
+        .update_game(
+            &key(CELESTE),
+            &savesync_core::api::UpdateGameRequest {
+                needs_review: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report = check(&deck, &tree, &mut checker).await;
+    let Ok(SyncOutcome::Sent(BackupOutcome::Sent(kept))) = only(&report) else {
+        panic!("envoyée à la vérification : {:?}", report.outcomes);
+    };
+    assert_eq!(kept.snapshot.reason, SnapshotReason::Conflict);
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"ancienne installation"
+    );
+    assert_eq!(versions(&deck, CELESTE).await.len(), 2);
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_seen_while_the_question_waits_keeps_both_parts() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, deck, tree, mut checker) = linux_leftovers(root.path()).await;
+    unanswer(&deck);
+    fs::write(celeste_saves(&tree).join("0.celeste"), b"5 h de jeu ici").unwrap();
+    let games = tree.scan(&manifest());
+    let started = SystemTime::now() - Duration::from_secs(5 * 3600);
+    deck.engine
+        .note_session(find(&games, CELESTE), Some(started))
+        .await
+        .unwrap();
+    assert!(deck.state.played_here(&key(CELESTE)).unwrap());
+    age_link(&deck);
+    common::age_saves(find(&games, CELESTE));
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        matches!(only(&report), Ok(SyncOutcome::Sent(BackupOutcome::Sent(sent))) if sent.needs_review),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"5 h de jeu ici"
+    );
+    stop(server).await;
+}
+
+/// Ce que le serveur a déjà n'attend pas la réponse, et la réponse ne le concerne pas.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_the_server_already_has_are_settled_before_the_first_link_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let pc = link(&server, "PC Salon").await;
+    let pc_tree = SteamTree::new(&pc.dir.path().join("home"));
+    pc_tree.game(504230, "Celeste");
+    pc_tree.game(367520, "Hollow Knight");
+    let knight_saves = |tree: &SteamTree| tree.home.join(".config/unity3d/Team Cherry/Hollow Knight");
+    write_old(&celeste_saves(&pc_tree).join("0.celeste"), b"chapitre 3");
+    for chapter in [&b"salle 1"[..], b"salle 12"] {
+        write_old(&knight_saves(&pc_tree).join("Profile1.sav"), chapter);
+        let games = pc_tree.scan(&manifest());
+        for game in [CELESTE, KNIGHT] {
+            pc.engine
+                .backup(find(&games, game), SnapshotReason::Manual)
+                .await
+                .unwrap();
+        }
+    }
+    let deck = link_new(&server, "Steam Deck").await;
+    let tree = SteamTree::new(&deck.dir.path().join("home"));
+    tree.game(504230, "Celeste");
+    tree.game(367520, "Hollow Knight");
+    write_old(&celeste_saves(&tree).join("0.celeste"), b"chapitre 3");
+    write_old(&knight_saves(&tree).join("Profile1.sav"), b"salle 1");
+    let before = (
+        versions(&deck, CELESTE).await.len(),
+        versions(&deck, KNIGHT).await.len(),
+    );
+    let mut checker = Checker::new();
+    let report = check(&deck, &tree, &mut checker).await;
+    for (_, _, outcome) in &report.outcomes {
+        assert!(
+            !matches!(outcome, Ok(SyncOutcome::Held(Hold::FirstLinkPending))),
+            "{:?}",
+            report.outcomes
+        );
+    }
+    assert!(
+        deck.state.first_link_pending(UnixMillis::now()).unwrap(),
+        "question toujours posée"
+    );
+    assert_eq!(
+        deck.state.head(&key(CELESTE)).unwrap().map(|h| h.seq),
+        Some(head(&deck, CELESTE).await.seq),
+        "identique à la tête : adopté"
+    );
+    assert_eq!(
+        fs::read(knight_saves(&tree).join("Profile1.sav")).unwrap(),
+        b"salle 12",
+        "repris"
+    );
+    assert_eq!(
+        (
+            versions(&deck, CELESTE).await.len(),
+            versions(&deck, KNIGHT).await.len()
+        ),
+        before,
+        "aucune nouvelle version"
+    );
+
+    deck.state
+        .set_first_link_choice(savesync_agent::state::FirstLinkChoice::Device)
+        .unwrap();
+    let report = check(&deck, &tree, &mut checker).await;
+    for (_, _, outcome) in &report.outcomes {
+        assert!(outcome.is_ok(), "{:?}", report.outcomes);
+    }
+    assert_eq!(fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(), b"chapitre 3");
+    assert_eq!(fs::read(knight_saves(&tree).join("Profile1.sav")).unwrap(), b"salle 12");
+    assert_eq!(
+        (
+            versions(&deck, CELESTE).await.len(),
+            versions(&deck, KNIGHT).await.len()
+        ),
+        before,
+        "« Celles de cet appareil » laisse ces jeux tels quels"
+    );
+    stop(server).await;
+}
+
+/// La copie d'ici ne peut pas être faite, puis le serveur ne répond plus : rien n'est écrit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_cannot_be_written_or_a_lost_server_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, deck, tree, mut checker) = linux_leftovers(root.path()).await;
+    // Un fichier à la place du dossier des copies : toute écriture dedans échoue, comme un disque plein.
+    fs::write(deck.state.kept_root(), b"plein").unwrap();
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        !matches!(only(&report), Ok(SyncOutcome::Retrieved(_))),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"ancienne installation"
+    );
+    assert_eq!(deck.state.set_aside(&key(CELESTE)).unwrap(), None);
+    assert_eq!(deck.state.head(&key(CELESTE)).unwrap(), None);
+
+    fs::remove_file(deck.state.kept_root()).unwrap();
+    stop(server).await;
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|(_, _, outcome)| !matches!(outcome, Ok(SyncOutcome::Retrieved(_)))),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(
+        fs::read(celeste_saves(&tree).join("0.celeste")).unwrap(),
+        b"ancienne installation"
+    );
+    assert_eq!(deck.state.set_aside(&key(CELESTE)).unwrap(), None);
+    assert!(restore::safety_copies(&deck.state).is_empty());
+}
+
+/// La base d'une version précédente, rouverte, ne pose aucune question en trop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_of_a_previous_version_reopens_without_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, deck, tree, mut checker) = linux_leftovers(root.path()).await;
+    {
+        let conn = rusqlite::Connection::open(deck.state.dir().join(savesync_agent::state::DB_FILE)).unwrap();
+        conn.execute(
+            "INSERT INTO examinations (game, data) VALUES (?1, ?2)",
+            [
+                CELESTE,
+                r#"{"t0_ms":1,"appeared_ms":1,"installing":false,"sessions":1,"seen":true}"#,
+            ],
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        drop(LocalState::open(deck.state.dir()).unwrap());
+    }
+    assert!(
+        deck.state.choices_pending().unwrap().is_empty(),
+        "une seule partie : pas un refus"
+    );
+    let report = check(&deck, &tree, &mut checker).await;
+    assert!(
+        matches!(only(&report), Ok(SyncOutcome::Retrieved(done)) if done.aside.is_some()),
+        "la table décide : {:?}",
+        report.outcomes
+    );
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_session_under_proton_counts_as_played() {
+    let FirstLaunch {
+        _root,
+        server,
+        deck,
+        tree,
+        saves,
+        checker: _,
+    } = first_launch().await;
+    let pfx = tree.root.join("steamapps/compatdata/1145360/pfx");
+    fs::create_dir_all(pfx.join("drive_c/windows")).unwrap();
+    fs::write(pfx.join("user.reg"), b"usr").unwrap();
+    // Une date de création ne se recule pas : la partie commence plus d'une minute après la création du prefix.
+    let started = SystemTime::now() + Duration::from_secs(61);
+    // wineserver : fichier temporaire puis renommage, donc un nouveau fichier à chaque sauvegarde du registre.
+    let tmp = pfx.join("reg1234.tmp");
+    fs::write(&tmp, b"usr v2").unwrap();
+    fs::rename(&tmp, pfx.join("user.reg")).unwrap();
+    fs::write(saves.join("Profile1.sav"), b"5 h de jeu ici").unwrap();
+    let games = tree.scan(&manifest());
+    deck.engine
+        .note_session(find(&games, HADES), Some(started))
+        .await
+        .unwrap();
+    assert!(
+        deck.state.played_here(&key(HADES)).unwrap(),
+        "prefix d'avant la partie : partie jouée ici"
+    );
     stop(server).await;
 }

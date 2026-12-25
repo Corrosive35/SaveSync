@@ -5,16 +5,19 @@ use std::path::{Path, PathBuf};
 use savesync_core::api::SnapshotSummary;
 use savesync_core::logical_path::case_collisions;
 use savesync_core::registry::RegistryKeyPath;
+use savesync_core::save_location::is_sensitive_path;
 use savesync_core::snapshot::Entry;
 use savesync_core::{LogicalPath, RootToken, Sha256, UnixMillis};
 
 use super::files::{self, TargetState};
 use super::{
     Blocker, FileAction, LocalSaves, PlannedFile, PlannedRemoval, RestoreError, RestoreOptions, RestorePlan,
-    UnusualFile, UnusualReason, is_program_name,
+    SCRIPT_OR_SAVE, UnusualFile, UnusualReason, is_program_name,
 };
-use crate::detect::{DetectedGame, EnvKind, Environment, Host, SaveLocation};
-use crate::engine::prepare::{is_racy, same_content};
+use crate::detect::shared::link_below;
+use crate::detect::{DetectedGame, EnvKind, Environment, FileClass, Host, SCAN_LOG_FILE, SaveLocation};
+use crate::engine::prepare::is_racy;
+use crate::launch::Log;
 use crate::registry::{self, Link, RegistryAccess, Target};
 use crate::state::LocalState;
 
@@ -95,6 +98,7 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         blockers.push(Blocker::Unreadable { path, error });
     }
 
+    let unattended = options.retrieval || options.guarded;
     let mut hashes = Hashes::new(state);
     let mut targets: BTreeMap<String, LogicalPath> = BTreeMap::new();
     let mut prefix_missing = false;
@@ -102,6 +106,21 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
     let mut ignored = Vec::new();
     let mut links = Vec::new();
     for entry in &entries {
+        let class = game.classes.class(&entry.path);
+        if class == FileClass::Junk || matches!(class, FileClass::DeviceLocal | FileClass::Elsewhere) && unattended {
+            planned.push(PlannedFile::ignored(entry.clone()));
+            continue;
+        }
+        let only_shared = is_file_path(&entry.path) && game.classes.only_shared(&entry.path);
+        if only_shared && is_sensitive_path(&entry.path) {
+            Log::named(state.dir(), SCAN_LOG_FILE).write(&format!(
+                "« {} » : fichier refusé (sensible), jamais écrit ici : {}",
+                game.name, entry.path
+            ));
+            ignored.push(entry.path.clone());
+            planned.push(PlannedFile::ignored(entry.clone()));
+            continue;
+        }
         let mut link = None;
         let place = match entry.path.root() {
             RootToken::Other(_) => Place::Ignored,
@@ -145,6 +164,14 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
                 continue;
             }
         };
+        let leaves = envs
+            .iter()
+            .filter(|_| only_shared)
+            .filter_map(|env| env.root_dir(entry.path.root()))
+            .find_map(|root| link_below(root, &target));
+        if let Some(leaves) = leaves {
+            blockers.push(Blocker::Symlink(leaves));
+        }
         let key = if case_insensitive {
             target.to_string_lossy().to_lowercase()
         } else {
@@ -167,7 +194,12 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
             Ok(TargetState::Absent) => {}
             Ok(TargetState::File { size, mtime_ns }) => {
                 let same = size == entry.size && hashes.get(&target)? == Some(entry.sha256);
-                file.action = if same { FileAction::Same } else { FileAction::Replace };
+                // Un réglage de cet appareil n'est écrit que s'il manque ici.
+                file.action = if same || class == FileClass::DeviceLocal {
+                    FileAction::Same
+                } else {
+                    FileAction::Replace
+                };
                 file.existing = Some(TargetState::File { size, mtime_ns });
             }
             Err(blocker) => blockers.push(blocker),
@@ -178,7 +210,7 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         planned.push(file);
     }
     if prefix_missing {
-        blockers.push(Blocker::PrefixMissing);
+        blockers.push(Blocker::PrefixNeeded);
     }
     let mut wine: Vec<&Target> = links
         .iter()
@@ -199,7 +231,8 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
     let mut removals = Vec::new();
     let base = known_head.as_deref().unwrap_or_default();
     if options.retrieval {
-        let mut changed = !(local.is_empty() || same_content(base, &local)) || !state.queued_for(&game.key)?.is_empty();
+        let changed_here = game.classes.has_saves(&local) && !game.classes.same_saves(base, &local);
+        let mut changed = changed_here || !state.queued_for(&game.key)?.is_empty();
         // Le scan peut manquer des fichiers : un fichier remplacé doit avoir un contenu que le serveur garde déjà.
         let in_base: BTreeSet<Sha256> = base.iter().map(|e| e.sha256).collect();
         for file in planned.iter().filter(|f| f.action == FileAction::Replace) {
@@ -219,6 +252,7 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         for entry in base
             .iter()
             .filter(|e| !version_paths.contains(e.path.as_str()) && is_file_path(&e.path))
+            .filter(|e| game.classes.removable(&e.path))
         {
             let Some(Located { target, jail, .. }) = locate(&envs, &entry.path) else {
                 continue;
@@ -258,19 +292,20 @@ pub(crate) fn build(state: &LocalState, input: PlanInput) -> Result<RestorePlan,
         .filter(|f| !removals.iter().any(|r| r.target == f.path))
         .map(|f| f.path.clone())
         .collect();
-    let unattended = options.retrieval || options.guarded;
     let known: Vec<&SaveLocation> = game
         .save_locations
         .iter()
         .filter(|l| !(unattended && l.on_shared_root(&envs)))
         .collect();
     let unusual = unusual_files(
+        &game,
         (!game.save_locations.is_empty()).then_some(known.as_slice()),
         &planned,
         &removals,
     );
     if unattended {
-        if game.save_locations.is_empty() {
+        let nothing_to_place = base.is_empty() && !game.classes.has_saves(&entries);
+        if game.save_locations.is_empty() || nothing_to_place && game.classes.has_elsewhere(&entries) {
             blockers.push(Blocker::UnknownLocations);
         } else if !unusual.is_empty() || !ignored.is_empty() {
             blockers.push(Blocker::UnusualFiles(unusual.len() + ignored.len()));
@@ -312,18 +347,21 @@ fn is_file_path(path: &LogicalPath) -> bool {
 
 /// Sans dossiers connus (jeu trouvé par déduction), seuls les programmes sont signalés : tout le reste serait suspect.
 fn unusual_files(
+    game: &DetectedGame,
     locations: Option<&[&SaveLocation]>,
     planned: &[PlannedFile],
     removals: &[PlannedRemoval],
 ) -> Vec<UnusualFile> {
     planned
         .iter()
-        .filter_map(|f| Some((&f.entry.path, f.target.as_ref()?)))
-        .chain(removals.iter().map(|r| (&r.entry.path, &r.target)))
-        .filter_map(|(path, target)| {
-            let reason = if is_program_name(path.file_name()) || executable_bit(target) {
+        .filter_map(|f| Some((&f.entry.path, f.target.as_ref()?, f.action != FileAction::Same)))
+        .chain(removals.iter().map(|r| (&r.entry.path, &r.target, true)))
+        .filter_map(|(path, target, changes)| {
+            let program = is_file_path(path) && is_program_name(path.file_name()) && !named_by_a_rule(game, path);
+            let reason = if changes && (program || executable_bit(target)) {
                 UnusualReason::Program
-            } else if locations.is_some_and(|known| !known.iter().any(|l| l.contains(target))) {
+            } else if locations.is_some_and(|known| !known.iter().any(|l| l.contains(target))) || is_short_name(target)
+            {
                 UnusualReason::OutsideSaves
             } else {
                 return None;
@@ -335,6 +373,32 @@ fn unusual_files(
             })
         })
         .collect()
+}
+
+/// `SAUVEG~1` désigne un autre dossier sous Windows : le chemin affiché ne serait pas celui qui est écrit.
+fn is_short_name(target: &Path) -> bool {
+    target
+        .ancestors()
+        .filter_map(|path| Some((path, path.file_name()?.to_str()?)))
+        .filter(|(_, name)| {
+            let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
+            let digits = stem.rsplit_once('~').map(|(_, digits)| digits).unwrap_or_default();
+            stem.len() <= 8 && ext.len() <= 3 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+        .any(|(path, name)| {
+            fs::canonicalize(path).is_ok_and(|real| {
+                real.file_name()
+                    .is_none_or(|real| !real.to_string_lossy().eq_ignore_ascii_case(name))
+            })
+        })
+}
+
+/// `*.rpy` peut être un script ou une partie enregistrée : la règle de ce jeu tranche, si elle écrit l'extension.
+fn named_by_a_rule(game: &DetectedGame, path: &LogicalPath) -> bool {
+    let name = path.file_name();
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| SCRIPT_OR_SAVE.contains(&ext.to_lowercase().as_str()))
+        && game.classes.local_rule_names(path)
 }
 
 #[cfg(unix)]
@@ -414,7 +478,10 @@ fn local_saves(
     if local.is_empty() {
         return Ok((LocalSaves::None, local));
     }
-    let on_server = known.into_iter().flatten().any(|entries| same_content(entries, &local));
+    let on_server = known
+        .into_iter()
+        .flatten()
+        .any(|entries| game.classes.same_saves(entries, &local));
     let saves = if on_server {
         LocalSaves::OnServer
     } else {

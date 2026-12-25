@@ -12,7 +12,8 @@
     type StatusView,
   } from '../lib/api';
   import { plural, relativeTime } from '../lib/format';
-  import { serverLine, t } from '../lib/strings';
+  import { launchOfferSeen, seeLaunchOffer } from '../lib/offer';
+  import { missingLine, serverLine, t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
   import AddGame from './AddGame.svelte';
   import Header from './Header.svelte';
@@ -38,6 +39,23 @@
   let backingUp = $state(false);
   let adding = $state<AddMode | null>(null);
   let now = $state(Date.now());
+  let launchOffer = $state(false);
+
+  async function checkLaunchOffer() {
+    launchOffer = !launchOfferSeen() && (await api.getSettings().catch(() => null))?.launchOptions.offer === true;
+  }
+
+  async function answerLaunchOffer(accepted: boolean) {
+    launchOffer = false;
+    seeLaunchOffer();
+    if (!accepted) return;
+    try {
+      await api.setAutoOptions(true);
+      showToast({ message: t.launchTried });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+  }
 
   async function load() {
     try {
@@ -115,18 +133,23 @@
         return 'Sauvegarde en cours…';
       case 'queued':
         return 'En attente du serveur';
+      case 'pending':
+        return `${t.pendingTitle(row.pendingFrom)}. ${row.message ?? ''}`.trim();
       case 'new':
         return t.stateNew;
+      case 'missing':
+        return `${t.stateMissing}. ${missingLine(row.lastSeenMs, row.message)}`.trim();
       case 'error':
         return row.message ?? '';
       default:
+        if (row.message) return row.message;
         if (row.retrieved) return t.retrievedLine(row.retrieved.deviceName, relativeTime(row.retrieved.atMs, now));
         return row.lastBackupMs ? relativeTime(row.lastBackupMs, now) : '';
     }
   }
 
   onMount(() => {
-    load();
+    load().then(checkLaunchOffer);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const unlisten = on('games-changed', () => {
       clearTimeout(timer);
@@ -177,6 +200,16 @@
     {/if}
   </section>
 
+  {#if launchOffer}
+    <section class="card stack">
+      <p class="small">{t.launchOffer}</p>
+      <div class="actions">
+        <button onclick={() => answerLaunchOffer(true)}>{t.launchTry}</button>
+        <button class="ghost" onclick={() => answerLaunchOffer(false)}>{t.launchNotNow}</button>
+      </div>
+    </section>
+  {/if}
+
   {#if loadError}
     <p class="notice danger">{loadError}</p>
   {/if}
@@ -200,15 +233,19 @@
             <Thumb name={row.name} key={row.key} />
             <span class="info">
               <span class="name">{row.name}</span>
-              <span class="sub" class:error={row.state === 'error'}>{subline(row)}</span>
+              <span class="sub" class:error={row.state === 'error'} class:wrap={row.state === 'missing' || row.state === 'pending'}>
+                {subline(row)}
+              </span>
             </span>
             {#if row.state === 'ok'}
               <span class="state ok" title="À jour"><Icon name="check" size={20} /><span class="sr-only">À jour</span></span>
             {:else if row.state === 'busy'}
               <span class="state busy"><span class="spinner"></span>{t.stateBusy}</span>
+            {:else if row.state === 'missing'}
+              <span class="state warn pill"><Icon name="alert" size={16} />{t.stateMissingShort}</span>
             {:else if row.state === 'review' || row.state === 'error'}
               <span class="state warn pill"><Icon name="alert" size={16} />{t.stateReview}</span>
-            {:else if row.state === 'queued'}
+            {:else if row.state === 'queued' || row.state === 'pending'}
               <span class="state queued pill"><Icon name="clock" size={16} />{t.stateQueued}</span>
             {/if}
             <span class="chevron"><Icon name="chevron" size={18} /></span>
@@ -403,6 +440,14 @@
 
   .sub.error {
     color: var(--warn);
+  }
+
+  .sub.wrap {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
   }
 
   .state {

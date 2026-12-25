@@ -4,7 +4,7 @@ import type { AsideView } from './api';
 import { asideParagraph, forgetBody } from './aside';
 
 const card = (change: Partial<AsideView> = {}): AsideView => ({
-  kind: 'leftovers',
+  fromDevice: 'Bazzite',
   filesModifiedMs: new Date(2025, 2, 3, 18, 0).getTime(),
   untilMs: new Date(2027, 11, 9, 10, 0).getTime(),
   versionId: '019ad2a4-6c00-7000-8000-000000000042',
@@ -16,19 +16,16 @@ const card = (change: Partial<AsideView> = {}): AsideView => ({
   ...change,
 });
 
-describe('carte des fichiers trouvés à l’installation', () => {
-  it('dit ce qui a été remplacé et jusqu’à quand le reprendre', () => {
+describe('carte des fichiers qui étaient sur cet appareil', () => {
+  it('dit ce qui a été mis en place et jusqu’à quand reprendre les fichiers d’ici', () => {
     expect(asideParagraph(card())).toBe(
-      "Les fichiers d'une ancienne installation trouvés sur cet appareil (modifiés le 3 mars 2025) ont été remplacés. Vous pouvez les reprendre jusqu'au 9 décembre 2027.",
+      "La partie de Bazzite a été mise en place. Les fichiers qui étaient déjà ici, modifiés le 3 mars 2025, sont gardés jusqu'au 9 décembre 2027.",
     );
-    expect(asideParagraph(card({ filesModifiedMs: null }))).toBe(
-      "Les fichiers d'une ancienne installation trouvés sur cet appareil ont été remplacés. Vous pouvez les reprendre jusqu'au 9 décembre 2027.",
+    expect(asideParagraph(card({ filesModifiedMs: null, fromDevice: null }))).toBe(
+      "La partie la plus récente a été mise en place. Les fichiers qui étaient déjà ici sont gardés jusqu'au 9 décembre 2027.",
     );
-    expect(asideParagraph(card({ kind: 'first_launch' }))).toBe(
-      "Les fichiers créés par votre premier lancement sur cet appareil ont été remplacés. Vous pouvez les reprendre jusqu'au 9 décembre 2027.",
-    );
-    expect(asideParagraph(card({ copyPresent: false, copySize: null }))).toBe(
-      "Les fichiers d'une ancienne installation trouvés sur cet appareil (modifiés le 3 mars 2025) ont été remplacés. Ils restent dans les versions : vous pouvez les reprendre.",
+    expect(asideParagraph(card({ copyPresent: false }))).toBe(
+      'La partie de Bazzite a été mise en place. Les fichiers qui étaient déjà ici, modifiés le 3 mars 2025, restent dans les versions du serveur.',
     );
   });
 
