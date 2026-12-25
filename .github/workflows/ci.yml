@@ -82,7 +82,10 @@ jobs:
 
       # Pas de --locked : savesync-core suit la branche main ou dev du serveur et peut changer ses dépendances.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --keep-going -- -D warnings 2>&1 | tee clippy-output.txt
 
       - name: Tests
         shell: bash
@@ -91,22 +94,36 @@ jobs:
           cargo test --workspace --no-fail-fast 2>&1 | tee test-output.txt
 
       # Les journaux ne sont visibles que connecté : le détail des échecs passe par des annotations publiques.
-      - name: Détail des tests en échec
+      - name: Détail de l'échec
         if: failure()
         shell: bash
+        env:
+          PYTHONUTF8: 1
         run: |
           "$(command -v python3 || command -v python)" - <<'PY'
           import re
-          text = open("test-output.txt", encoding="utf-8", errors="replace").read()
-          blocks = re.findall(r"---- (\S+) stdout ----\n(.*?)(?=\n---- |\nfailures:|\Z)", text, re.S)
+          def read(name):
+              try:
+                  text = open(name, encoding="utf-8", errors="replace").read()
+              except FileNotFoundError:
+                  return ""
+              return re.sub(r"\x1b\[[0-9;]*m", "", text)
           def esc(s):
               return s.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
           def prop(s):
               return esc(s).replace(":", "%3A").replace(",", "%2C")
+          tests, clippy = read("test-output.txt"), read("clippy-output.txt")
+          title, text = ("cargo test", tests) if tests else ("clippy", clippy)
+          if tests:
+              blocks = re.findall(r"---- (\S+) stdout ----\n(.*?)(?=\n---- |\nfailures:|\Z)", tests, re.S)
+          else:
+              # La même erreur sort pour la bibliothèque et pour ses tests.
+              found = dict.fromkeys(re.findall(r"^error(?!: could not compile).*?(?=\n\s*\n|\Z)", clippy, re.S | re.M))
+              blocks = [("clippy", block) for block in found]
           for name, body in blocks[:10]:
               print(f"::error title={prop(name)}::{esc(chr(10).join(body.strip().splitlines()[:25]))}")
-          if not blocks:
-              print(f"::error title=cargo test::{esc(chr(10).join(text.splitlines()[-40:]))}")
+          if text and not blocks:
+              print(f"::error title={title}::{esc(chr(10).join(text.splitlines()[-40:]))}")
           PY
 
   decky:
