@@ -694,6 +694,9 @@ fn an_unchanged_file_is_not_read_again() {
     };
     assert_eq!(apply_cached(&context, &games, &cache).unwrap(), Applied::default());
     assert!(!probed.get(), "la liste des processus n'est pas lue pour rien");
+    // Sur un disque lent, l'option est notée bien après la date du fichier : seule une date nettement plus récente
+    // est un refus.
+    tree.age(60);
     assert_eq!(apply(&context, &games).unwrap().refused, 1, "relu sans mémoire");
 }
 

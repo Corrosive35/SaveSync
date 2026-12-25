@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use savesync_agent::detect::{DetectedGame, GameSource, Host, LinuxDirs, SaveLocation, install_fingerprint};
 use savesync_agent::engine::watch::{self, GameProbe, SyncSetup, Watch, WatchConfig};
+#[cfg(unix)]
 use savesync_agent::launch::{self, LaunchRequest, Launcher, Limits};
 use savesync_agent::sync::{CheckReport, Checker, Hold, SyncMode, SyncOutcome, Syncer};
 use savesync_core::{GameKey, SnapshotReason, UnixMillis};
@@ -15,6 +16,7 @@ mod common;
 use common::{Linked, SteamTree, find, hand_game, idle, link, manifest, sent, start_server, stop, versions, write_old};
 
 const CELESTE: &str = "steam:504230";
+#[cfg(unix)]
 const HADES: &str = "steam:1145360";
 
 fn dir(tree: &SteamTree) -> PathBuf {

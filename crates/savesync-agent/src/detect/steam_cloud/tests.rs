@@ -708,12 +708,9 @@ fn geoplanetical_real_rule_on_windows_and_proton() {
     assert_eq!(logical(&report, "steam:940230"), GEO_SAVES);
     let game = report.game(&geo_key()).unwrap();
     assert!(game.files.iter().all(|f| f.env == EnvKind::Proton));
-    assert!(
-        game.files[0]
-            .path
-            .to_string_lossy()
-            .contains("compatdata/940230/pfx/drive_c/users/steamuser")
-    );
+    let root = real_path(&deck.root).unwrap();
+    let user = root.join("steamapps/compatdata/940230/pfx/drive_c/users/steamuser");
+    assert!(game.files[0].path.starts_with(user), "{:?}", game.files[0].path);
 }
 
 #[test]
@@ -1143,6 +1140,7 @@ fn saves_in_the_prefix_of_another_library_are_pointed_out() {
     let opts = options(&deck, Host::Linux(deck.linux_dirs()), None);
     let report = scan(&opts);
     let game = report.game(&geo_key()).unwrap();
+    let old = real_path(&old).unwrap();
     assert!(game.files.is_empty(), "rien n'est pris dans l'autre prefix");
     assert_eq!(game.foreign_prefixes, std::slice::from_ref(&old));
     assert!(

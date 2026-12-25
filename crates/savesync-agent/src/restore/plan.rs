@@ -360,7 +360,8 @@ fn unusual_files(
             let program = is_file_path(path) && is_program_name(path.file_name()) && !named_by_a_rule(game, path);
             let reason = if changes && (program || executable_bit(target)) {
                 UnusualReason::Program
-            } else if locations.is_some_and(|known| !known.iter().any(|l| l.contains(target))) || is_short_name(target)
+            } else if locations.is_some_and(|known| !known.iter().any(|l| l.contains(target)))
+                || is_short_name(path, target)
             {
                 UnusualReason::OutsideSaves
             } else {
@@ -375,10 +376,12 @@ fn unusual_files(
         .collect()
 }
 
-/// `SAUVEG~1` désigne un autre dossier sous Windows : le chemin affiché ne serait pas celui qui est écrit.
-fn is_short_name(target: &Path) -> bool {
+/// `SAUVEG~1` désigne un autre dossier sous Windows : le chemin affiché ne serait pas celui qui est écrit. Seule compte
+/// la partie qui vient de la version : un dossier de cet appareil peut avoir un nom court (`C:\Users\JEANDU~1`).
+fn is_short_name(path: &LogicalPath, target: &Path) -> bool {
     target
         .ancestors()
+        .take(path.components().count())
         .filter_map(|path| Some((path, path.file_name()?.to_str()?)))
         .filter(|(_, name)| {
             let (stem, ext) = name.split_once('.').unwrap_or((name, ""));

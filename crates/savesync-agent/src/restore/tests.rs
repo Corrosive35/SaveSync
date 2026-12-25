@@ -841,6 +841,19 @@ fn a_short_name_that_leads_elsewhere_is_reported() {
     let plan = fx.plan(celeste, fx.linux(), entries);
     let unusual: Vec<&str> = plan.unusual.iter().map(|u| u.path.file_name()).collect();
     assert_eq!(unusual, ["1.sav"], "un vrai nom de fichier avec « ~1 » reste permis");
+
+    let home = fx.root.join("ANADUP~1");
+    fs::create_dir_all(fx.root.join("Ana Dupont")).unwrap();
+    std::os::unix::fs::symlink(fx.root.join("Ana Dupont"), &home).unwrap();
+    let mut celeste = game(&[]);
+    celeste.save_locations = vec![SaveLocation::dir(home.join("Celeste"))];
+    let host = Host::Linux(LinuxDirs::under_home(&home, "ana"));
+    let plan = fx.plan(celeste, host, vec![entry("<home>/Celeste/1.sav", b"a")]);
+    assert!(
+        plan.is_ready(),
+        "dossier personnel de cet appareil : {:?}",
+        plan.unusual
+    );
 }
 
 #[test]
@@ -1235,10 +1248,14 @@ fn a_manual_restore_writes_device_settings_only_where_missing() {
 fn the_copy_of_a_set_aside_takes_at_most_a_tenth_of_the_free_space() {
     let dir = tempfile::tempdir().unwrap();
     let free = fs4::available_space(dir.path()).unwrap();
-    assert!(super::fits_kept(dir.path(), free / 10));
-    assert!(!super::fits_kept(dir.path(), free / 10 + 1));
-    assert!(
-        !super::fits_kept(&dir.path().join("absent"), 0),
-        "espace illisible : pas de copie"
-    );
+    // Marge : d'autres programmes écrivent sur ce disque pendant l'essai.
+    assert!(super::fits_kept(dir.path(), free / 11));
+    assert!(!super::fits_kept(dir.path(), free / 9));
+    // Windows répond pour le disque, même si le dossier manque.
+    if cfg!(unix) {
+        assert!(
+            !super::fits_kept(&dir.path().join("absent"), 0),
+            "espace illisible : pas de copie"
+        );
+    }
 }

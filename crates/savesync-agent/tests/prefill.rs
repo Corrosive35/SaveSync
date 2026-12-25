@@ -110,7 +110,8 @@ impl Deck {
                 if path.is_dir() {
                     dirs.push(path);
                 } else {
-                    found.push(path.strip_prefix(compat(&self.tree)).unwrap().display().to_string());
+                    let inside = path.strip_prefix(compat(&self.tree)).unwrap();
+                    found.push(inside.display().to_string().replace('\\', "/"));
                 }
             }
         }
