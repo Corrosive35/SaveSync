@@ -169,7 +169,6 @@ jobs:
 
   installers:
     name: Installeurs ${{ matrix.os }}
-    needs: check
     strategy:
       fail-fast: false
       matrix:
