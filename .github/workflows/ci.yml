@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 permissions:
@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: Corrosive35/SaveSync-Server
-          ref: main
+          ref: ${{ (github.base_ref || github.ref_name) == 'dev' && 'dev' || 'main' }}
           path: SaveSync-Server
 
       - uses: dtolnay/rust-toolchain@stable
@@ -80,7 +80,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # Pas de --locked : savesync-core suit la branche main du serveur et peut changer ses dépendances.
+      # Pas de --locked : savesync-core suit la branche main ou dev du serveur et peut changer ses dépendances.
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -179,7 +179,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: Corrosive35/SaveSync-Server
-          ref: main
+          ref: ${{ (github.base_ref || github.ref_name) == 'dev' && 'dev' || 'main' }}
           path: SaveSync-Server
 
       - uses: dtolnay/rust-toolchain@stable
