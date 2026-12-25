@@ -33,5 +33,9 @@ fn main() {
     let log = std::env::var_os("FAKE_LOG").unwrap();
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
     file.write_all(seen.as_bytes()).unwrap();
+    if let Some(lasts) = code("FAKE_LASTS") {
+        std::thread::sleep(std::time::Duration::from_millis(lasts.unsigned_abs().into()));
+        file.write_all(b"fin\n").unwrap();
+    }
     exit(code("FAKE_GAME").unwrap_or(0));
 }
