@@ -6,12 +6,13 @@ Application de bureau qui **sauvegarde automatiquement les saves de vos jeux PC*
 propre serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). Elle garde leurs versions et remet
 tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamOS compris.
 
-> **État : version 0.1.0 publiée ; préversion de test 0.2.0-beta.4** (récupération automatique entre vos appareils, partie reprise sur une installation neuve,
-> autres lanceurs, registre Windows, invitations, plugin Steam Deck, mises à jour automatiques), à utiliser avec SaveSync-Server 0.2.0-beta.4. L'application avec son interface graphique fonctionne
-> de bout en bout : trouver et relier votre serveur, sauvegarder chaque jeu à sa fermeture, consulter ses versions,
-> restaurer et annuler, et tout restaurer sur un nouvel appareil. Elle n'a pas encore été essayée sur un vrai PC
-> Windows ni sur un vrai Steam Deck. La commande `savesync`
-> (voir [La commande savesync](#la-commande-savesync)) fait la même chose depuis un terminal.
+> **État : version 0.1.0 publiée ; préversion de test 0.3.0-beta.1** (récupération automatique entre vos appareils et, à
+> l'essai, juste avant de jouer, partie reprise sur une installation neuve, emplacements de sauvegarde partagés, autres
+> lanceurs, registre Windows, invitations, plugin Steam Deck, mises à jour automatiques), à utiliser avec
+> SaveSync-Server 0.3.0-beta.1. L'application avec son interface graphique fonctionne de bout en bout : trouver et
+> relier votre serveur, sauvegarder chaque jeu à sa fermeture, consulter ses versions, restaurer et annuler, et tout
+> restaurer sur un nouvel appareil. Elle n'a pas encore été essayée sur un vrai PC Windows ni sur un vrai Steam Deck. La
+> commande `savesync` (voir [La commande savesync](#la-commande-savesync)) fait la même chose depuis un terminal.
 >
 > La branche principale prépare la V1 : **récupération automatique entre appareils** (PC ↔ Steam Deck), **autres
 > lanceurs** (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) et **ajout d'un jeu à la main**, décrits ci-dessous.
