@@ -5,6 +5,7 @@ use savesync_core::api::GameSummary;
 use savesync_core::game_key::GameKeyKind;
 use thiserror::Error;
 
+use crate::detect::chosen::ensure_unsettled;
 use crate::detect::host::real_path;
 use crate::detect::manifest::name_key;
 use crate::detect::{CustomGame, DetectedGame, Host};
@@ -28,7 +29,7 @@ pub enum CustomError {
          ni un dossier du système"
     )]
     TooBroad,
-    #[error("ce dossier est déjà suivi pour « {0} »")]
+    #[error("ce dossier est déjà sauvegardé pour « {0} »")]
     AlreadyUsed(String),
     #[error("seul un jeu ajouté à la main peut être associé à un dossier ou retiré")]
     NotCustom,
@@ -168,7 +169,7 @@ pub fn check_folder(host: &Host, state: &LocalState, folder: &Path) -> Result<Pa
     Ok(real)
 }
 
-fn ensure_unused(games: &[CustomGame], folder: &Path, except: Option<&GameKey>) -> Result<(), CustomError> {
+pub(crate) fn ensure_unused(games: &[CustomGame], folder: &Path, except: Option<&GameKey>) -> Result<(), CustomError> {
     match games
         .iter()
         .find(|g| Some(&g.key) != except && (g.folder.starts_with(folder) || folder.starts_with(&g.folder)))
@@ -203,6 +204,7 @@ pub fn add(
     let folder = check_folder(host, state, folder)?;
     let mut games = list(state)?;
     ensure_unused(&games, &folder, None)?;
+    ensure_unsettled(host, detected, &folder)?;
     let wanted = name_key(&name);
     let same = waiting(server, detected)
         .into_iter()
@@ -231,6 +233,7 @@ pub fn associate(
     key: &GameKey,
     name: &str,
     folder: &Path,
+    detected: &[DetectedGame],
 ) -> Result<CustomGame, CustomError> {
     if key.kind() != GameKeyKind::Custom {
         return Err(CustomError::NotCustom);
@@ -239,6 +242,7 @@ pub fn associate(
     let folder = check_folder(host, state, folder)?;
     let mut games = list(state)?;
     ensure_unused(&games, &folder, Some(key))?;
+    ensure_unsettled(host, detected, &folder)?;
     let game = CustomGame {
         key: key.clone(),
         name,

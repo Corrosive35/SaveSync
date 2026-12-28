@@ -1250,3 +1250,176 @@ impl GameProbe for BusyProbe {
         Ok(BTreeSet::from([504_230]))
     }
 }
+
+const UNKNOWN: &str = "steam:700009";
+
+/// Un jeu installé que le manifeste ne connaît pas.
+fn unknown_game(fixture: &Fixture) -> PathBuf {
+    let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"700009\"\n\t\"name\"\t\t\"Sans Règle\"\n\t\"installdir\"\t\t\
+               \"Sans Regle\"\n\t\"StateFlags\"\t\t\"4\"\n}\n";
+    write_old(&fixture.steam.join("steamapps/appmanifest_700009.acf"), acf.as_bytes());
+    fs::create_dir_all(fixture.steam.join("steamapps/common/Sans Regle")).unwrap();
+    fixture.home.join(".local/share/Petit Studio/Sans Regle")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_without_saves_gets_its_folder_and_loses_it_without_losing_versions() {
+    let fixture = Fixture::new();
+    let folder = unknown_game(&fixture);
+    write_old(&folder.join("a.sav"), b"partie 1");
+    let server = start_server(&fixture.root.path().join("server"), None).await;
+    let (agent, events) = linked_agent(&fixture, &server, "PC Salon").await;
+    agent.first_run().await.unwrap();
+    agent.backup_all().await.unwrap();
+    agent.finish_first_run().unwrap();
+
+    let dashboard = agent.dashboard().await;
+    let row = dashboard.untracked.iter().find(|r| r.key == UNKNOWN).unwrap();
+    assert!(row.can_choose);
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert!(detail.untracked.is_some() && detail.can_choose);
+
+    let text = folder.display().to_string();
+    let preview = agent.check_folder(UNKNOWN, &text).await.unwrap();
+    assert_eq!((preview.files, preview.size, preview.on_server), (1, 8, false));
+    assert_eq!(preview.names, ["a.sav"]);
+    assert!(preview.newest_ms.is_some_and(|ms| ms > 0) && !preview.replaces);
+    let refused = agent
+        .check_folder(UNKNOWN, &fixture.home.display().to_string())
+        .await
+        .unwrap_err();
+    assert!(refused.starts_with("Ce dossier ne convient pas"), "{refused}");
+    let used = fixture.save().parent().unwrap().display().to_string();
+    let refused = agent.choose_folder(UNKNOWN, &used).await.unwrap_err();
+    assert_eq!(refused, "Ce dossier est déjà sauvegardé pour « Celeste ».");
+
+    let done = agent.choose_folder(UNKNOWN, &text).await.unwrap();
+    assert_eq!(done.message, text::folder_saved("Sans Règle"));
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert_eq!((detail.version_count, detail.untracked), (Some(1), None));
+    assert_eq!(detail.chosen.len(), 1);
+    assert_eq!(Path::new(&detail.chosen[0].path), folder);
+    assert!(!detail.added_by_hand);
+    assert!(agent.dashboard().await.games.iter().any(|r| r.key == UNKNOWN));
+
+    let second = fixture.home.join(".config/Petit Studio");
+    fs::create_dir_all(&second).unwrap();
+    let done = agent
+        .choose_folder(UNKNOWN, &second.display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(done.message, text::folder_empty("Sans Règle"));
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    let added = detail.chosen.iter().find(|c| Path::new(&c.path) == second).unwrap();
+    agent.withdraw_folder(UNKNOWN, &added.pattern).await.unwrap();
+
+    let first = detail.chosen.iter().find(|c| Path::new(&c.path) == folder).unwrap();
+    assert!(!first.kept);
+    let pattern = first.pattern.clone();
+    let done = agent.withdraw_folder(UNKNOWN, &pattern).await.unwrap();
+    assert_eq!(done.message, text::FOLDER_WITHDRAWN);
+    assert_eq!(
+        agent.withdraw_folder(UNKNOWN, &pattern).await.unwrap_err(),
+        text::FOLDER_GONE
+    );
+    for _ in 0..3 {
+        agent.scan_now();
+        agent.rescan().await;
+    }
+    let dashboard = agent.dashboard().await;
+    assert!(dashboard.untracked.iter().any(|r| r.key == UNKNOWN && r.can_choose));
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert_eq!(detail.version_count, Some(1), "les versions restent");
+    assert!(folder.join("a.sav").exists());
+    let notes = events.notes.lock().unwrap().clone();
+    assert!(notes.iter().all(|n| !n.contains("ne trouve plus")), "{notes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdrawing_a_folder_that_savesync_knows_says_it_is_still_saved() {
+    let fixture = Fixture::new();
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::new(Recorder::default()) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    let known = fixture.save().parent().unwrap().to_path_buf();
+    let refused = agent.choose_folder(CELESTE, &known.display().to_string()).await;
+    assert_eq!(refused.unwrap_err(), "Ce dossier est déjà sauvegardé pour ce jeu.");
+
+    let around = known.parent().unwrap().display().to_string();
+    agent.choose_folder(CELESTE, &around).await.unwrap();
+    let detail = agent.game_detail(CELESTE).await.unwrap();
+    assert!(detail.chosen[0].kept, "l'avertissement précède la confirmation");
+    let done = agent.withdraw_folder(CELESTE, &detail.chosen[0].pattern).await.unwrap();
+    assert_eq!(done.message, text::FOLDER_STILL_SAVED);
+    let detail = agent.game_detail(CELESTE).await.unwrap();
+    assert!(detail.chosen.is_empty() && !detail.locations.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_picker_starts_in_the_proton_folder_of_the_game() {
+    let fixture = Fixture::new();
+    unknown_game(&fixture);
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::new(Recorder::default()) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    assert_eq!(agent.folder_start(Some(UNKNOWN)).await, agent.home(), "jamais lancé");
+    let pfx = fixture.steam.join("steamapps/compatdata/700009/pfx");
+    for registry in ["system.reg", "user.reg"] {
+        write_old(&pfx.join(registry), b"WINE REGISTRY Version 2\n");
+    }
+    let user = pfx.join("drive_c/users/steamuser");
+    fs::create_dir_all(&user).unwrap();
+    agent.rescan().await;
+    assert_eq!(agent.folder_start(Some(UNKNOWN)).await, user);
+    for key in [None, Some("steam:1"), Some("pas une clé")] {
+        assert_eq!(agent.folder_start(key).await, agent.home());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chosen_folder_receives_the_part_of_the_server_or_keeps_both() {
+    let pc_fixture = Fixture::new();
+    let server = start_server(&pc_fixture.root.path().join("server"), None).await;
+    let start = async |fixture: &Fixture, name: &str| {
+        let (agent, _) = linked_agent(fixture, &server, name).await;
+        agent.first_run().await.unwrap();
+        agent.backup_all().await.unwrap();
+        agent.finish_first_run().unwrap();
+        agent
+    };
+    let folder = unknown_game(&pc_fixture);
+    write_old(&folder.join("a.sav"), b"partie du PC");
+    let pc = start(&pc_fixture, "PC Salon").await;
+    pc.choose_folder(UNKNOWN, &folder.display().to_string()).await.unwrap();
+
+    let empty_fixture = Fixture::new();
+    let folder = unknown_game(&empty_fixture);
+    fs::create_dir_all(&folder).unwrap();
+    let empty = start(&empty_fixture, "Portable").await;
+    let text = folder.display().to_string();
+    let preview = empty.check_folder(UNKNOWN, &text).await.unwrap();
+    assert_eq!((preview.files, preview.on_server), (0, true));
+    let done = empty.choose_folder(UNKNOWN, &text).await.unwrap();
+    assert_eq!(done.message, text::associated_restored("Sans Règle"));
+    assert_eq!(fs::read(folder.join("a.sav")).unwrap(), b"partie du PC");
+
+    let other_fixture = Fixture::new();
+    let folder = unknown_game(&other_fixture);
+    write_old(&folder.join("a.sav"), b"une autre partie");
+    let other = start(&other_fixture, "Steam Deck").await;
+    let done = other
+        .choose_folder(UNKNOWN, &folder.display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(done.message, text::associated_both("Sans Règle"));
+    assert_eq!(fs::read(folder.join("a.sav")).unwrap(), b"une autre partie");
+    let detail = other.game_detail(UNKNOWN).await.unwrap();
+    assert_eq!(detail.state, RowState::Review);
+    assert_eq!(detail.version_count, Some(2));
+}

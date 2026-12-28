@@ -84,17 +84,26 @@ export const t = {
     'Les jeux ajoutés à la main sur vos autres appareils attendent que vous choisissiez leur dossier, depuis la liste de vos jeux.',
 
   upToDateGames: 'Vos jeux',
-  untracked: (count: number) => `${plural(count, 'jeu non suivi', 'jeux non suivis')}`,
+  untracked: (count: number) => `${plural(count, 'jeu', 'jeux')} sans sauvegarde trouvée`,
+  missingGame: 'Un jeu manque ?',
+  missingGameHelp: "S'il est dans la liste ci-dessous, choisissez son dossier. Sinon, ajoutez-le à la main.",
   emptyList: 'Aucun jeu avec des sauvegardes trouvé',
   emptyListHelp:
     'SaveSync cherche les jeux de Steam, Heroic, Lutris, Epic Games Launcher et GOG Galaxy. Si Steam est installé ailleurs, indiquez son dossier dans les réglages ; pour un autre jeu, ajoutez-le à la main.',
+  emptyListChoose:
+    'SaveSync a trouvé des jeux, mais pas leurs sauvegardes. Lancez un jeu et sauvegardez, ou choisissez son dossier dans la liste ci-dessous.',
+  untrackedHelp:
+    "Vous n'y avez pas encore joué ? Il n'y a rien à faire, SaveSync vérifiera tout seul. Sinon, indiquez où ce jeu range ses sauvegardes.",
+  tooManyHelp:
+    "Rien n'est sauvegardé pour ce jeu. Choisissez le dossier où il range ses sauvegardes : seul ce dossier sera sauvegardé.",
   openSettings: 'Ouvrir les réglages',
   addGame: 'Ajouter un jeu',
   addGameTitle: 'Ajouter un jeu',
   addGameHelp:
-    "Pour un jeu que SaveSync ne trouve pas tout seul : choisissez le dossier où il range ses sauvegardes, tout ce qu'il contient sera sauvegardé.",
+    "Pour un jeu que SaveSync ne trouve pas du tout : choisissez le dossier où il range ses sauvegardes, tout ce qu'il contient sera sauvegardé. Si le jeu est déjà dans « jeux sans sauvegarde trouvée », choisissez plutôt son dossier depuis cette liste.",
   saveFolder: 'Dossier des sauvegardes',
   chooseFolder: 'Choisir le dossier',
+  chooseFolderFor: (name: string) => `Choisir le dossier : ${name}`,
   changeFolder: 'Changer',
   noFolderYet: 'Aucun dossier choisi',
   gameNameField: 'Nom du jeu',
@@ -161,6 +170,33 @@ export const t = {
       : 'Trouvé sur cet appareil : SaveSync pense que ce jeu y range ses sauvegardes et les sauvegarde déjà. Confirmé, il servira aussi à vos autres appareils.';
   },
   confirmPlace: 'Confirmer cet emplacement',
+
+  folderTitle: (name: string) => `Dossier de sauvegarde de « ${name} »`,
+  folderHelp:
+    'Choisissez le dossier où ce jeu range ses sauvegardes. Il porte souvent le nom du jeu ou de son studio, dans Documents, Parties enregistrées (Saved Games) ou AppData.',
+  addFolderHelp:
+    'Ce jeu range aussi des sauvegardes ailleurs ? Choisissez cet autre dossier : il sera sauvegardé avec les fichiers déjà trouvés.',
+  folderContent: (files: number, total: string) =>
+    `${plural(files, 'fichier sera sauvegardé', 'fichiers seront sauvegardés')} (${total}) :`,
+  folderMore: (count: number) => `et ${plural(count, 'autre fichier', 'autres fichiers')}`,
+  folderNewest: (when: string) => `Dernière modification : ${when}`,
+  folderReplaces: 'Seul ce dossier sera sauvegardé pour ce jeu depuis cet appareil.',
+  folderEmpty:
+    "Aucune sauvegarde dans ce dossier pour l'instant. Si c'est le bon, SaveSync prendra les prochaines. Sinon, choisissez-en un autre.",
+  folderEmptyOnServer:
+    "Aucune sauvegarde dans ce dossier. Si c'est le bon, la dernière version de votre serveur y sera restaurée.",
+  folderOnServer:
+    'Votre serveur a déjà une version de ce jeu. Si ce dossier contient une autre partie, les deux seront gardées et vous choisirez laquelle continuer.',
+  chooseSaveFolder: 'Choisir le dossier de sauvegarde',
+  addSaveFolder: 'Ajouter un dossier de sauvegarde',
+  chooseOtherFolder: 'Choisir un autre dossier',
+  chosenFolders: 'Dossiers que vous avez choisis ou confirmés',
+  withdrawFolder: 'Retirer',
+  withdrawTitle: 'Retirer ce dossier ?',
+  withdrawBody:
+    "Il ne sera plus sauvegardé depuis cet appareil. Rien n'est supprimé : ses fichiers restent ici et vos versions restent sur le serveur. Vos autres appareils ne changent pas.",
+  withdrawKeptBody:
+    "SaveSync connaît déjà ce dossier pour ce jeu : il continuera d'y sauvegarder les fichiers qu'il reconnaît. Seul votre ajout est retiré, et rien n'est supprimé.",
   confirmNote: 'SaveSync a deviné où ce jeu range ses sauvegardes : vérifiez le dossier dans « Avancé ».',
   lastRestore: (when: string, seq: number | null) =>
     seq === null ? `Fichiers d'avant remis en place ${when}` : `Version n° ${seq} restaurée ${when}`,

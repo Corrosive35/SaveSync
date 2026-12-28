@@ -666,7 +666,7 @@ impl Engine {
                 crate::sync::prefill::looks_restarted(&placed, &saves)
             });
         if restarted
-            && let Some(classes) = classes.as_ref().filter(|c| !c.sharing.elsewhere.is_empty())
+            && let Some(classes) = classes.as_ref().filter(|c| c.sharing.partial())
             && let Some(server_head) = self.client.game(&version.game).await?.and_then(|s| s.head)
             && parent != Some(server_head.id)
         {

@@ -196,6 +196,20 @@ pub fn find_installs(candidates: &[PathBuf], home: &Path, errors: &mut Vec<Steam
 }
 
 impl SteamInstall {
+    /// Pour un jeu que Steam ne connaît pas.
+    pub(crate) fn none() -> Self {
+        Self {
+            root: PathBuf::new(),
+            packaging: Packaging::Native,
+            sandbox_home: None,
+            libraries: Vec::new(),
+            users: Vec::new(),
+            cloud_off: BTreeMap::new(),
+            cloud_unread: Default::default(),
+            compat_tools: None,
+        }
+    }
+
     pub fn open(root: PathBuf, home: &Path, errors: &mut Vec<SteamFileError>) -> Self {
         let (packaging, sandbox_home) = packaging_of(&root, home);
         let libraries = libraries(&root, errors);

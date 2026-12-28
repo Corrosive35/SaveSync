@@ -5,7 +5,7 @@ use savesync_core::GameKey;
 use savesync_core::game_key::GameKeyKind;
 use serde_json::Value;
 
-use super::{FileErrors, LauncherGame, existing_dir, is_plain_name, read_json, ready_prefix, store_key};
+use super::{FileErrors, LauncherGame, SaveDir, existing_dir, is_plain_name, read_json, ready_prefix, store_key};
 use crate::detect::GameSource;
 
 struct Found {
@@ -27,9 +27,11 @@ pub(super) fn games(config: &Path, linux: bool, errors: &mut FileErrors) -> Vec<
         .into_iter()
         .filter(|f| linux || f.windows)
         .map(|mut f| {
+            let settings = game_settings(config, &f.app_name, errors);
             if linux && f.windows {
-                f.game.prefix = game_prefix(config, &f.app_name, errors).and_then(|p| ready_prefix(&p));
+                f.game.prefix = settings.as_ref().and_then(prefix_in).and_then(|p| ready_prefix(&p));
             }
+            f.game.saves.extend(settings.iter().flat_map(noted_saves));
             f.game
         })
         .collect()
@@ -78,13 +80,54 @@ pub(super) fn prefixes(config: &Path) -> Vec<PathBuf> {
 }
 
 fn game_prefix(config: &Path, app_name: &str, errors: &mut FileErrors) -> Option<PathBuf> {
+    game_settings(config, app_name, errors).as_ref().and_then(prefix_in)
+}
+
+fn game_settings(config: &Path, app_name: &str, errors: &mut FileErrors) -> Option<Value> {
     if !is_plain_name(app_name) {
         return None;
     }
     let path = config.join("GamesConfig").join(format!("{app_name}.json"));
-    let value = read_json(&path, errors)?;
-    let prefix = value.get(app_name)?.get("winePrefix")?.as_str()?;
-    Some(PathBuf::from(prefix)).filter(|p| p.is_absolute())
+    read_json(&path, errors)?.get(app_name).cloned()
+}
+
+fn absolute(value: Option<&Value>) -> Option<PathBuf> {
+    value
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn prefix_in(settings: &Value) -> Option<PathBuf> {
+    absolute(settings.get("winePrefix"))
+}
+
+/// Le dossier que Heroic synchronise : `savesPath` pour Epic, `gogSaves` pour GOG.
+fn noted_saves(settings: &Value) -> Vec<SaveDir> {
+    let gog = settings.get("gogSaves").and_then(Value::as_array).into_iter().flatten();
+    absolute(settings.get("savesPath"))
+        .into_iter()
+        .chain(gog.filter_map(|place| absolute(place.get("location"))))
+        .map(SaveDir::Path)
+        .collect()
+}
+
+/// Ce que Legendary garde pour un jeu : le dossier de la dernière synchro et celui qu'annonce Epic.
+fn legendary_saves(installed: &Path, app: &str, entry: &Value, windows: bool) -> Vec<SaveDir> {
+    let announced = || {
+        if !windows || !is_plain_name(app) {
+            return None;
+        }
+        let path = installed.parent()?.join("metadata").join(format!("{app}.json"));
+        let value = read_json(&path, &mut Vec::new())?;
+        let folder = value.pointer("/metadata/customAttributes/CloudSaveFolder/value")?;
+        Some(SaveDir::Epic(folder.as_str().filter(|f| !f.is_empty())?.to_owned()))
+    };
+    absolute(entry.get("save_path"))
+        .map(SaveDir::Path)
+        .into_iter()
+        .chain(announced())
+        .collect()
 }
 
 fn text<'v>(value: &'v Value, names: &[&str]) -> Option<&'v str> {
@@ -143,11 +186,11 @@ fn folder_title(dir: &Path) -> String {
 }
 
 fn legendary(config: &Path, errors: &mut FileErrors, out: &mut Vec<Found>) {
-    let Some(value) = legendary_files(config)
-        .iter()
-        .find(|f| f.is_file())
-        .and_then(|f| read_json(f, errors))
-    else {
+    let files = legendary_files(config);
+    let Some(installed) = files.iter().find(|f| f.is_file()) else {
+        return;
+    };
+    let Some(value) = read_json(installed, errors) else {
         return;
     };
     let Some(entries) = value.as_object() else {
@@ -176,6 +219,7 @@ fn legendary(config: &Path, errors: &mut FileErrors, out: &mut Vec<Found>) {
                 store_game_id: Some(app.to_owned()),
                 gog_id: None,
                 lutris_slug: None,
+                saves: legendary_saves(installed, app, entry, windows),
             },
             app_name: app.to_owned(),
             windows,
@@ -222,6 +266,7 @@ fn gog(config: &Path, errors: &mut FileErrors, out: &mut Vec<Found>) {
                 store_game_id: Some(id.to_owned()),
                 gog_id: id.parse().ok(),
                 lutris_slug: None,
+                saves: Vec::new(),
             },
             app_name: id.to_owned(),
             windows,
@@ -265,6 +310,7 @@ fn nile(config: &Path, errors: &mut FileErrors, out: &mut Vec<Found>) {
                 store_game_id: None,
                 gog_id: None,
                 lutris_slug: None,
+                saves: Vec::new(),
             },
             app_name: id.to_owned(),
             windows: true,
@@ -312,6 +358,7 @@ fn sideload(config: &Path, errors: &mut FileErrors, out: &mut Vec<Found>) {
                 store_game_id: None,
                 gog_id: None,
                 lutris_slug: None,
+                saves: Vec::new(),
             },
             app_name: app.to_owned(),
             windows,

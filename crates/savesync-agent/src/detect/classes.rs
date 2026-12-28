@@ -117,6 +117,19 @@ impl Pattern {
     pub fn whole_dir(&self) -> bool {
         self.parts.last().is_some_and(|last| literal_name(last).is_some())
     }
+
+    /// Le dossier fixe qui contient tout ce que ce motif peut désigner, s'il n'est pas la racine elle-même.
+    pub fn folder(&self, is_file: bool) -> Option<Self> {
+        let fixed = self.parts.iter().take_while(|part| literal_name(part).is_some());
+        let mut parts: Vec<String> = fixed.cloned().collect();
+        if is_file && parts.len() == self.parts.len() {
+            parts.pop();
+        }
+        (!parts.is_empty()).then(|| Self {
+            root: self.root.clone(),
+            parts,
+        })
+    }
 }
 
 /// Emplacements partagés entre appareils, vus par celui-ci.
@@ -133,11 +146,23 @@ pub(crate) struct Sharing {
     pub joining: BTreeSet<String>,
     /// Tous les motifs reçus déjà classés, même écartés.
     pub seen: BTreeSet<String>,
+    /// La détection trouvait trop de fichiers : seuls comptent les emplacements suivis ci-dessus. Le reste d'une version
+    /// est la part des autres appareils, gardée telle quelle.
+    pub only_chosen: bool,
 }
 
 impl Sharing {
     pub fn follows(&self, pattern: &Pattern) -> bool {
         self.followed.contains(pattern) || self.verified.contains(pattern)
+    }
+
+    pub fn holds(&self, path: &LogicalPath) -> bool {
+        self.followed.iter().chain(&self.verified).any(|p| p.matches(path))
+    }
+
+    /// Une version peut contenir des fichiers que cet appareil ne suit pas.
+    pub fn partial(&self) -> bool {
+        self.only_chosen || !self.elsewhere.is_empty()
     }
 }
 
@@ -234,6 +259,11 @@ impl FileClasses {
         self.saves.iter().any(|rule| rule.holds(path))
     }
 
+    /// Désigné par une règle ou par un choix de l'utilisateur, pas seulement déduit.
+    pub(crate) fn settled(&self, path: &LogicalPath) -> bool {
+        self.sharing.holds(path) || self.local_rule_holds(path)
+    }
+
     /// La règle d'ici écrit elle-même l'extension de ce fichier (`*.rpy`), au lieu de désigner tout un dossier.
     pub fn local_rule_names(&self, path: &LogicalPath) -> bool {
         let parts: Vec<&str> = path.components().collect();
@@ -285,6 +315,9 @@ impl FileClasses {
     }
 
     pub fn class(&self, path: &LogicalPath) -> FileClass {
+        if self.sharing.only_chosen && !self.sharing.holds(path) {
+            return FileClass::Elsewhere;
+        }
         if self.everything || matches!(path.root(), RootToken::WinRegistry | RootToken::Other(_)) {
             return FileClass::Save;
         }

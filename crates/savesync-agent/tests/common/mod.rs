@@ -222,7 +222,10 @@ pub struct SteamTree {
 
 impl SteamTree {
     pub fn new(home: &Path) -> Self {
-        let root = home.join(".local/share/Steam");
+        Self::at(&home.join(".local/share/Steam"), home)
+    }
+
+    pub fn at(root: &Path, home: &Path) -> Self {
         fs::create_dir_all(root.join("steamapps")).unwrap();
         write_old(&root.join("appcache/appinfo.vdf"), &EMPTY_APPINFO);
         let users = format!(
@@ -234,7 +237,7 @@ impl SteamTree {
         fs::create_dir_all(root.join(format!("userdata/{ACCOUNT}"))).unwrap();
         Self {
             home: home.to_path_buf(),
-            root,
+            root: root.to_path_buf(),
         }
     }
 
@@ -315,6 +318,39 @@ impl SteamTree {
         options.manifest = Some(manifest);
         scan(&options).games
     }
+}
+
+/// `shortcuts.vdf` binaire, comme Steam l'écrit quand on ajoute un jeu non-Steam.
+fn shortcuts_vdf(appid: u32, name: &str, exe: &Path, start_dir: &Path) -> Vec<u8> {
+    let mut out = vec![0];
+    out.extend_from_slice(b"shortcuts\0");
+    out.push(0);
+    out.extend_from_slice(b"0\0");
+    out.push(2);
+    out.extend_from_slice(b"appid\0");
+    out.extend_from_slice(&appid.to_le_bytes());
+    for (field, value) in [
+        ("AppName", name.to_owned()),
+        ("Exe", format!("\"{}\"", exe.display())),
+        ("StartDir", format!("\"{}\"", start_dir.display())),
+    ] {
+        out.push(1);
+        out.extend_from_slice(field.as_bytes());
+        out.push(0);
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+    }
+    out.extend_from_slice(&[8, 8, 8]);
+    out
+}
+
+/// Écrit d'un coup : une empreinte prise à mi-écriture changerait encore une fois le fichier complet écrit.
+pub fn add_shortcut(steam_root: &Path, appid: u32, name: &str, exe: &Path) {
+    let path = steam_root.join(format!("userdata/{ACCOUNT}/config/shortcuts.vdf"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let partial = path.with_extension("vdf.part");
+    fs::write(&partial, shortcuts_vdf(appid, name, exe, exe.parent().unwrap())).unwrap();
+    fs::rename(partial, path).unwrap();
 }
 
 pub fn find<'g>(games: &'g [DetectedGame], key: &str) -> &'g DetectedGame {

@@ -57,6 +57,41 @@ fn the_diagnostic_names_what_it_found_without_any_content() {
 }
 
 #[test]
+fn the_diagnostic_tells_which_clue_was_used_or_why_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = LocalState::open(&tmp.path().join("data")).unwrap();
+    let deck = SteamTree::linux(&tmp.path().join("deck"));
+    for (index, name) in ["Trouve", "Vide", "Muet"].into_iter().enumerate() {
+        let dir = deck.home.join("Games").join(name);
+        write_files(&dir, &[("jeu.x86_64", b"x")]);
+        if name != "Muet" {
+            write_files(&dir, &[("jeu_Data/app.info", format!("Studio\n{name}").as_bytes())]);
+        }
+        let appid = 3_000_000_000 + u32::try_from(index).unwrap();
+        deck.shortcut(12_345, appid, name, &dir.join("jeu.x86_64").to_string_lossy());
+    }
+    write_files(&deck.home, &[(".config/unity3d/Studio/Trouve/a.sav", b"x")]);
+    let manifest = mini();
+    let mut options = ScanOptions::new(Host::Linux(deck.linux_dirs()));
+    options.manifest = Some(&manifest);
+    options.steam_roots = Some(vec![deck.root.clone()]);
+    let context = Context {
+        app_version: "0.3.0-test".into(),
+        server_version: None,
+        server_games: Vec::new(),
+        game: None,
+    };
+    let text = diagnose(options, &state, &context);
+    for line in [
+        "indice : Unity (Studio / Trouve) : <xdgConfig>/unity3d/Studio/Trouve : utilisé, 1 fichier(s)",
+        "indice : Unity (Studio / Vide) : <xdgConfig>/unity3d/Studio/Vide : aucun fichier à cet emplacement",
+        "indice : aucun moteur de jeu reconnu",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+}
+
+#[test]
 fn only_the_last_lines_of_the_logs_are_kept() {
     let tmp = tempfile::tempdir().unwrap();
     let log = tmp.path().join("scan.log");

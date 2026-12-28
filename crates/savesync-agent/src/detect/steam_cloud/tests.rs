@@ -1261,3 +1261,17 @@ fn an_unreadable_shared_config_keeps_the_previous_classification() {
     write_files(&win.root, &[(config, b"\"UserRoamingConfigStore\" {")]);
     assert!(scan_now().steam_cloud);
 }
+
+#[test]
+fn two_lists_of_games_in_a_row_read_the_file_once_each_time_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("appinfo.vdf");
+    std::fs::write(&path, appinfo(MAGIC_V29, &[(10, None), (20, None)])).unwrap();
+    let mut files = HashMap::new();
+    let lists = [BTreeSet::from([10]), BTreeSet::from([20])];
+    for list in &lists {
+        cached(&mut files, &path, list, &mut false).unwrap();
+    }
+    assert_eq!(files[&path].wanted, BTreeSet::from([10, 20]));
+    assert!(lists.iter().all(|list| files[&path].wanted.is_superset(list)));
+}

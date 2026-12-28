@@ -95,10 +95,10 @@ fn folders_are_checked_before_anything_is_kept() {
 
     let other = d.games.join("Ailleurs");
     fs::create_dir_all(&other).unwrap();
-    let moved = associate(&d.state, &d.host, &added.game.key, "Mon Jeu", &other).unwrap();
+    let moved = associate(&d.state, &d.host, &added.game.key, "Mon Jeu", &other, &[]).unwrap();
     assert_eq!(list(&d.state).unwrap(), std::slice::from_ref(&moved));
     assert!(matches!(
-        associate(&d.state, &d.host, &"nonsteam:x".parse().unwrap(), "X", &other),
+        associate(&d.state, &d.host, &"nonsteam:x".parse().unwrap(), "X", &other, &[]),
         Err(CustomError::NotCustom)
     ));
     assert_eq!(remove(&d.state, &moved.key).unwrap(), moved);

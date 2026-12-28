@@ -35,6 +35,7 @@ pub(super) fn games(entries: &[GalaxyEntry]) -> Vec<LauncherGame> {
                 store_game_id: Some(entry.id.clone()),
                 gog_id: entry.id.parse().ok(),
                 lutris_slug: None,
+                saves: Vec::new(),
             })
         })
         .collect()

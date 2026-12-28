@@ -173,7 +173,12 @@ fn cached(
         return Err(broken[path].1.clone().unwrap_or_default());
     }
     let repeat = broken.get(path).is_some_and(|(seen, _)| *seen == stamp);
-    let read = match read_ufs(path, wanted) {
+    // Un scan pose deux listes de jeux à la suite : gardées ensemble, elles ne font plus relire le fichier.
+    let mut wanted = wanted.clone();
+    if let Some(known) = files.get(path).filter(|c| c.stamp == stamp) {
+        wanted.extend(&known.wanted);
+    }
+    let read = match read_ufs(path, &wanted) {
         Ok(read) => read,
         Err(error) => {
             *fresh |= !repeat;
@@ -195,7 +200,7 @@ fn cached(
             path.to_path_buf(),
             Cached {
                 stamp,
-                wanted: wanted.clone(),
+                wanted,
                 read: read.clone(),
             },
         );
@@ -474,6 +479,14 @@ impl CloudRules {
 
     pub(crate) fn has_rules(&self, appid: u32) -> bool {
         self.games.get(&appid).is_some_and(|game| !game.rules.files.is_empty())
+    }
+
+    /// Sans celles qui prennent tout le dossier du jeu.
+    pub(super) fn sure_rules(&self, appid: u32) -> Option<&ManifestGame> {
+        self.games
+            .get(&appid)
+            .filter(|game| !game.to_confirm)
+            .map(|game| &game.rules)
     }
 
     pub(crate) fn cached_rules(&self, appid: u32) -> bool {

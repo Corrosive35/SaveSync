@@ -4,7 +4,7 @@ use savesync_core::{LogicalPath, PathError, RootToken};
 use thiserror::Error;
 
 use super::glob::is_real_dir;
-use super::host::{LinuxDirs, WindowsDirs};
+use super::host::{LinuxDirs, WindowsDirs, real_path};
 
 pub const PROTON_USER_DIR: &str = "pfx/drive_c/users/steamuser";
 
@@ -209,6 +209,23 @@ impl Environment {
             .iter()
             .find(|dir| self.is_safe_dir(dir))
             .map(PathBuf::as_path)
+    }
+
+    /// Seulement les racines présentes, liens suivis : un dossier choisi à la main arrive sous son vrai chemin.
+    pub(crate) fn canonical(&self) -> Self {
+        let roots = self
+            .roots
+            .iter()
+            .map(|(token, dirs)| {
+                let dirs = dirs.iter().filter(|dir| self.is_safe_dir(dir));
+                (token.clone(), dirs.filter_map(|dir| real_path(dir).ok()).collect())
+            })
+            .collect();
+        Self { roots, ..self.clone() }
+    }
+
+    pub(crate) fn root_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.roots.iter().flat_map(|(_, dirs)| dirs).map(PathBuf::as_path)
     }
 
     fn candidates(&self, token: &RootToken) -> Option<&Vec<PathBuf>> {

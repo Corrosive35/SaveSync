@@ -34,6 +34,7 @@ use crate::view::{PairingResult, ProgressView, untracked_reason};
 mod added;
 mod covers;
 mod first_link;
+mod folders;
 pub(crate) mod games;
 pub(crate) mod invite;
 pub mod launch_options;

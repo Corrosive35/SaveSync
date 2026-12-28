@@ -35,16 +35,22 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   game to review) and the list of games, with their **cover art**: the one you chose in Steam, otherwise the one in
   the Steam, Heroic or Lutris cache on the device, otherwise the one from the Steam website (downloaded once, in the
   background); failing that, the game's initial. For games outside Steam, a SteamGridDB API key can be entered under
-  "Advanced". Games without saves found are folded away. **Add a game** is for a game
-  SaveSync does not find on its own: choose the folder where it keeps its saves and give it a name; everything in that
-  folder is backed up. On your other devices, the game shows up with **Choose the folder**: once its folder is
-  chosen, its latest version is restored there (your files are copied first), and it is then backed up like the
-  others. Its later versions are not retrieved without you: SaveSync cannot tell whether that game is open, so its
-  page shows the version that is waiting.
+  "Advanced".
+- **Is a game missing?** If it is in the list of games without saves found ("jeux sans sauvegarde trouvée"), at the
+  bottom, **Choose the folder** lets you say where it keeps its saves. SaveSync first shows what the folder contains,
+  then backs the game up like the others. Your other devices offer the same location, so it must be in your personal
+  folders or in the game's own folder, not elsewhere on a disk. For a game marked "Trop de fichiers" (too many files),
+  only the chosen folder is backed up.
+  **Add a game** is for a game SaveSync does not find at all: choose the folder where it keeps its saves and give it a
+  name; everything in that folder is backed up. On your other devices, the game shows up with **Choose the folder**:
+  once its folder is chosen, its latest version is restored there (your files are copied first), and it is then backed
+  up like the others. Its later versions are not retrieved without you: SaveSync cannot tell whether that game is
+  open, so its page shows the version that is waiting.
 - **Game page**: its versions day by day (device, current, kept during a conflict, before restore), **Back up now**,
   **Restore** with a preview of added and replaced files, then **Undo**. Each version can get a **label** ("before
   the final boss") and be **pinned**: a pinned version is never deleted automatically. The "Advanced" section opens
-  the save folder, lists file locations and shows which launcher found the game. A game added by hand can be removed
+  the save folder, lists file locations, shows which launcher found the game, and lets you add a save folder or
+  remove one (its files and its versions stay). A game added by hand can be removed
   from the device there: neither its files nor its versions on the server are deleted.
 - **Automatic retrieval**: when another device has backed up more recent progress, SaveSync puts it in place on
   this one, with the game closed, if you have not played here in the meantime ("Récupéré depuis Steam Deck · il y a
@@ -187,6 +193,10 @@ is refused.
 - **Lutris** on Linux (Flatpak included): installed Windows (Wine, Proton) and Linux games, with each game's prefix.
   Games run by an emulator are not supported yet.
 - **Epic Games Launcher** and **GOG Galaxy** on Windows.
+- **Games the manifest does not know**: SaveSync looks for clues in the game's files (number in `steam_appid.txt`, name
+  given by Unity, Unreal, Godot or GameMaker, usual folders of Ren'Py and RPG Maker) and in what Heroic has noted for
+  it. A folder is only used if it exists and contains files. It still has to be confirmed: until then, no save is put
+  in place there automatically. If nothing is found, **Choose the folder** lets you point to it.
 - **Games added by hand**, with the save folder chosen on each device.
 - **Windows registry**: for games that keep their progress there (`HKEY_CURRENT_USER\Software\…` keys listed in the
   manifest), on Windows as well as in the `user.reg` file of a game run with Proton. Each key is backed up as a
@@ -339,6 +349,8 @@ cargo run -p savesync-cli -- find
 | `savesync restore --all` | New device: restores the latest version of every game installed here. Games not installed yet, or never launched on this device, wait: run the command again once they are installed |
 | `savesync undo <game>` | Undoes the game's last restore: its previous files are put back. An undo can itself be undone |
 | `savesync add <folder> [--name name]` | Adds a game by hand: everything in the folder is backed up. Without a name, the game folder's is used ("Petit Jeu" for `…/Petit Jeu/Saves`). If a game with the same name was added by hand on another device, this folder is linked to it and its latest version is restored there; `savesync status` lists such games |
+| `savesync folder <game> <folder> [--yes]` | Gives the save folder of a game SaveSync has found: its content is shown, then a confirmation is asked for. If the server already has another playthrough, both are kept |
+| `savesync folder <game> [--remove <folder>]` | Lists the folders given this way for the game, or removes one: neither its files nor its versions on the server are deleted |
 | `savesync remove <game>` | Removes a game added by hand from this device: neither its files nor its versions on the server are deleted |
 | `savesync unlink` | Unlinks this device from the server: it forgets the server's address and its access. Nothing is deleted on the server |
 | `savesync diagnose [--game <game>]` | Prints a diagnostic to attach to a request for help: names of games, their folders and the files found, end of the logs. Never the content of your files nor the access to the server |

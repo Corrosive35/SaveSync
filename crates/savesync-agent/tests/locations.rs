@@ -105,7 +105,10 @@ impl Device {
     }
 
     fn confirm(&self, pattern: &str) {
-        assert!(confirm(&self.linked.state, &self.game(), pattern).unwrap(), "{pattern}");
+        assert!(
+            confirm(&self.linked.state, &self.tree.host(), &[], &self.game(), pattern).unwrap(),
+            "{pattern}"
+        );
     }
 
     fn log(&self) -> String {
@@ -291,7 +294,7 @@ async fn an_unverified_location_waits_for_the_user_here() {
     assert!(b.check().await.outcomes.is_empty(), "pas réessayé en boucle");
 
     assert!(
-        !confirm(&b.linked.state, &game, "<home>/Autre Jeu/*.sav").unwrap(),
+        !confirm(&b.linked.state, &b.tree.host(), &[], &game, "<home>/Autre Jeu/*.sav").unwrap(),
         "seul un emplacement proposé peut être confirmé"
     );
     b.confirm(SAVES);
@@ -704,7 +707,7 @@ async fn sensitive_places_are_refused_whatever_the_server_says() {
     assert_eq!(game.files.len(), 1, "{:?}", game.files);
     assert!(game.shared.to_confirm.is_empty(), "même pas proposés");
     for pattern in patterns {
-        assert!(!confirm(&b.linked.state, &game, pattern).unwrap());
+        assert!(!confirm(&b.linked.state, &b.tree.host(), &[], &game, pattern).unwrap());
         assert!(b.log().contains(pattern), "{pattern} : {}", b.log());
     }
     assert!(!b.log().contains("secret"));

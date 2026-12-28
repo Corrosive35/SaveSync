@@ -124,7 +124,8 @@ pub fn render(host: &Host, report: &ScanReport, state: &LocalState, context: &Co
         .iter()
         .filter(|g| context.game.as_ref().is_none_or(|key| *key == g.key))
     {
-        game_section(&mut out, game, state, &server, &presences, &known);
+        let hints = report.hints.get(&game.key).map(Vec::as_slice).unwrap_or_default();
+        game_section(&mut out, game, hints, state, &server, &presences, &known);
     }
 
     for file in [launch::LOG_FILE, detect::SCAN_LOG_FILE] {
@@ -139,6 +140,7 @@ pub fn render(host: &Host, report: &ScanReport, state: &LocalState, context: &Co
 fn game_section(
     out: &mut String,
     game: &DetectedGame,
+    hints: &[String],
     state: &LocalState,
     server: &BTreeMap<&GameKey, &GameSummary>,
     presences: &BTreeMap<GameKey, detect::Presence>,
@@ -176,8 +178,21 @@ fn game_section(
     for text in game.followed() {
         let _ = writeln!(out, "  emplacement partagé, suivi ici : {text}");
     }
+    let shared = state.shared_of(&game.key).unwrap_or_default();
+    if shared.only_chosen {
+        let _ = writeln!(
+            out,
+            "  trop de fichiers trouvés : seuls les dossiers choisis sont suivis ici"
+        );
+    }
+    for text in shared.withdrawn {
+        let _ = writeln!(out, "  dossier retiré par l'utilisateur, plus suivi ici : {text}");
+    }
     for place in &game.shared.to_confirm {
         let _ = writeln!(out, "  emplacement à confirmer : {}", place.pattern);
+    }
+    for hint in hints {
+        let _ = writeln!(out, "  indice : {hint}");
     }
     for file in &game.files {
         let class = match game.classes.class(&file.logical) {

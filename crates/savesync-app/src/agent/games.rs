@@ -200,6 +200,9 @@ impl Agent {
             steam_cloud: game.steam_cloud,
             needs_confirmation: game.needs_confirmation(),
             to_confirm: places,
+            chosen: view::chosen_folders(&game, &self.host),
+            can_choose: view::can_choose_folder(&game),
+            too_many_files: game.truncated,
             untracked: (!tracked_here(&game, &facts))
                 .then(|| untracked_reason(&game).map(str::to_owned))
                 .flatten(),
@@ -551,8 +554,10 @@ impl Agent {
 
     pub async fn confirm_place(&self, key: &str, pattern: &str) -> Result<ActionDone, String> {
         let key = parse_key(key)?;
-        let game = self.detected_now(&key).await?;
-        let confirmed = confirm(&self.state, &game, pattern).map_err(|e| text::sentence(&e.to_string()))?;
+        let games = self.games(true).await;
+        let game = games.iter().find(|g| g.key == key).ok_or(text::UNKNOWN_GAME)?;
+        let confirmed =
+            confirm(&self.state, &self.host, &games, game, pattern).map_err(|e| text::sentence(&e.to_string()))?;
         if !confirmed {
             return Err(text::PLACE_GONE.into());
         }

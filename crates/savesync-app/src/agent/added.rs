@@ -11,7 +11,7 @@ use crate::text;
 use crate::view::ActionDone;
 
 impl Agent {
-    async fn known_server_games(&self) -> Vec<GameSummary> {
+    pub(super) async fn known_server_games(&self) -> Vec<GameSummary> {
         if self.is_linked() {
             self.server_games(SERVER_FRESH).await
         } else {
@@ -72,7 +72,8 @@ impl Agent {
                     .map(|g| g.name)
             })
             .ok_or_else(|| text::UNKNOWN_GAME.to_owned())?;
-        let game = custom::associate(&self.state, &self.host, &key, &name, Path::new(folder))
+        let games = self.games(false).await;
+        let game = custom::associate(&self.state, &self.host, &key, &name, Path::new(folder), &games)
             .map_err(|e| text::sentence(&e.to_string()))?;
         self.rescan().await;
         Ok(self.put_latest_in_place(&game.key, &game.name, summary).await)

@@ -49,41 +49,8 @@ fn key_of(name: &str) -> GameKey {
     GameKey::non_steam_from_name(name)
 }
 
-/// `shortcuts.vdf` binaire, comme Steam l'écrit quand on ajoute un jeu non-Steam.
-fn shortcuts_vdf(appid: u32, name: &str, exe: &Path, start_dir: &Path) -> Vec<u8> {
-    let mut out = vec![0];
-    out.extend_from_slice(b"shortcuts\0");
-    out.push(0);
-    out.extend_from_slice(b"0\0");
-    out.push(2);
-    out.extend_from_slice(b"appid\0");
-    out.extend_from_slice(&appid.to_le_bytes());
-    for (field, value) in [
-        ("AppName", name.to_owned()),
-        ("Exe", format!("\"{}\"", exe.display())),
-        ("StartDir", format!("\"{}\"", start_dir.display())),
-    ] {
-        out.push(1);
-        out.extend_from_slice(field.as_bytes());
-        out.push(0);
-        out.extend_from_slice(value.as_bytes());
-        out.push(0);
-    }
-    out.extend_from_slice(&[8, 8, 8]);
-    out
-}
-
-/// Écrit d'un coup : une empreinte prise à mi-écriture changerait encore une fois le fichier complet écrit.
 fn add_shortcut(steam_root: &Path, appid: u32, name: &str, game_dir: &Path) {
-    let path = steam_root.join(format!("userdata/{ACCOUNT}/config/shortcuts.vdf"));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let partial = path.with_extension("vdf.part");
-    fs::write(
-        &partial,
-        shortcuts_vdf(appid, name, &game_dir.join("DS2.exe"), game_dir),
-    )
-    .unwrap();
-    fs::rename(partial, path).unwrap();
+    common::add_shortcut(steam_root, appid, name, &game_dir.join("DS2.exe"));
 }
 
 /// Les fichiers du jeu, installés hors de Steam bien avant l'ajout du raccourci.

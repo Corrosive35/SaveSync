@@ -1,7 +1,7 @@
 //! Emplacements de saves partagés entre appareils : ce que cet appareil publie, vérifie et suit.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use savesync_core::api::GameSummary;
 use savesync_core::ids::DeviceId;
@@ -13,8 +13,10 @@ use savesync_core::snapshot::{Entry, sort_entries};
 use savesync_core::{GameKey, LogicalPath, RootToken, Sha256};
 use serde::{Deserialize, Serialize};
 
+use super::chosen::{ChosenError, ensure_free, ensure_unowned};
 use super::classes::{Pattern, Sharing};
 use super::glob::{self, Collector, Progress};
+use super::host::real_path;
 use super::{
     Confidence, DetectedGame, Environment, FileClass, FileClasses, FileSet, GameSource, Host, KnownLocation,
     KnownSource, SaveFile, SaveLocation, ScanOptions, ScanReport, ScanWarning,
@@ -33,6 +35,10 @@ pub struct SharedState {
     pub unfollowed: Unfollowed,
     /// Emplacement confirmé ici : une vérification du jeu doit suivre, même si rien n'a bougé sur le serveur.
     pub recheck: bool,
+    /// Dossiers choisis puis retirés ici : ni suivis, ni proposés à nouveau.
+    pub withdrawn: BTreeSet<String>,
+    /// Choisis pour un jeu où la détection trouvait trop de fichiers : ils la remplacent, tant qu'il en reste un.
+    pub only_chosen: bool,
 }
 
 /// Ce que le dernier scan ne suivait pas : des fichiers de la version connue peuvent n'avoir jamais été mis en place.
@@ -43,6 +49,8 @@ pub struct Unfollowed {
     pub except: Vec<String>,
     pub here: BTreeSet<String>,
     pub joining: BTreeSet<String>,
+    /// Seuls emplacements suivis alors, sans aucune règle.
+    pub only: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +65,13 @@ pub struct SharedScan {
     pub to_confirm: Vec<ToConfirm>,
     /// Fichiers d'ici dont la version connue a déjà un contenu, jamais comparé.
     pub joining: Vec<SaveFile>,
+    /// Motifs confirmés ou choisis par l'utilisateur sur cet appareil.
+    pub chosen: Vec<String>,
+    /// Choisis ou retirés ici, mais connus de SaveSync sans ce choix : sauvegardés dans tous les cas.
+    pub kept: BTreeSet<String>,
+    /// Ses seules saves d'ici étaient dans un dossier que l'utilisateur a retiré, ou donné à un jeu ajouté à la main :
+    /// leur absence n'est pas une perte.
+    pub released: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,22 +83,30 @@ pub struct ToConfirm {
 }
 
 impl ToConfirm {
-    /// Le dossier d'ici si sa racine y existe, sinon le motif tel quel.
     pub fn shown(&self, game: &DetectedGame, host: &Host) -> String {
-        let here = Pattern::parse(&self.pattern).and_then(|pattern| {
-            let envs = game.environments(host);
-            let root = envs.iter().find_map(|env| env.root_dir(&pattern.root))?;
-            let mut path = root.to_path_buf();
-            path.extend(self.pattern.split('/').skip(1));
-            Some(path.display().to_string())
-        });
-        here.unwrap_or_else(|| self.pattern.clone())
+        shown(&self.pattern, game, host)
     }
+}
+
+/// Le dossier d'ici si sa racine y existe, sinon le motif tel quel.
+pub fn shown(text: &str, game: &DetectedGame, host: &Host) -> String {
+    let here = Pattern::parse(text).and_then(|pattern| {
+        let envs = game.environments(host);
+        let existing = envs.iter().filter_map(|env| env.root_dir(&pattern.root)).map(|root| {
+            let mut path = root.to_path_buf();
+            path.extend(text.split('/').skip(1));
+            path
+        });
+        let paths: Vec<PathBuf> = existing.collect();
+        paths.iter().find(|path| path.exists()).or(paths.first()).cloned()
+    });
+    here.map_or_else(|| text.to_owned(), |path| path.display().to_string())
 }
 
 struct Before {
     patterns: Vec<(String, Pattern)>,
     except: Vec<Pattern>,
+    only: Option<Vec<Pattern>>,
 }
 
 impl Before {
@@ -95,11 +118,19 @@ impl Before {
                 .filter_map(|text| Some((text.clone(), Pattern::parse(text)?)))
                 .collect(),
             except: state.except.iter().filter_map(|text| Pattern::parse(text)).collect(),
+            only: state
+                .only
+                .as_ref()
+                .map(|texts| texts.iter().filter_map(|text| Pattern::parse(text)).collect()),
         }
     }
 
     fn unplaced(&self, state: &Unfollowed, path: &LogicalPath) -> bool {
         state.joining.contains(path.as_str())
+            || self
+                .only
+                .as_ref()
+                .is_some_and(|only| !only.iter().any(|p| p.matches(path)))
             || self.patterns.iter().any(|(_, p)| p.matches(path))
                 && !self.except.iter().any(|p| p.holds(path))
                 && !state.here.contains(path.as_str())
@@ -139,7 +170,12 @@ fn location(pattern: &Pattern, env: &Environment) -> Option<SaveLocation> {
     })
 }
 
-fn refusal(pattern: &SavePattern, parsed: &Pattern, envs: &[Environment], host: &Host) -> Option<&'static str> {
+pub(super) fn refusal(
+    pattern: &SavePattern,
+    parsed: &Pattern,
+    envs: &[Environment],
+    host: &Host,
+) -> Option<&'static str> {
     if pattern.is_sensitive() {
         return Some("emplacement sensible");
     }
@@ -178,6 +214,16 @@ fn follow(
     for rule in cached.chain(steam_remote(game)) {
         game.classes.add_saves(rule);
     }
+    let only_chosen = input.state.only_chosen && known.iter().any(|k| k.source == KnownSource::User);
+    game.shared.kept = kept_anyway(game, input, known, only_chosen, &envs, &options.host);
+    if only_chosen {
+        game.files.clear();
+        game.save_locations.clear();
+        game.truncated = false;
+        game.incomplete = false;
+        game.confidence = Confidence::Unknown;
+        game.classes.sharing.only_chosen = true;
+    }
     let vouching: Vec<Pattern> = game
         .classes
         .save_rules()
@@ -186,6 +232,7 @@ fn follow(
         .cloned()
         .collect();
 
+    let left = left_folders(game, input, options, &envs);
     let mut texts: Vec<(&str, Option<&Received>)> = Vec::new();
     let received = input.state.received.iter();
     for (text, from) in received
@@ -217,15 +264,18 @@ fn follow(
         if !envs.iter().any(|env| env.root_dir(&parsed.root).is_some()) {
             continue;
         }
-        let verified = vouching.iter().any(|rule| rule.covers(&parsed));
+        let vouched = vouching.iter().any(|rule| rule.covers(&parsed));
+        let verified = vouched && !only_chosen;
         let confirmed = known.iter().any(|k| k.source == KnownSource::User && k.pattern == text);
         if !verified && !confirmed {
             if let Some(from) = from {
-                game.shared.to_confirm.push(ToConfirm {
-                    pattern: text.to_owned(),
-                    added_by: from.added_by,
-                    found_here: false,
-                });
+                if !vouched && !left.iter().any(|p| p.covers(&parsed)) {
+                    game.shared.to_confirm.push(ToConfirm {
+                        pattern: text.to_owned(),
+                        added_by: from.added_by,
+                        found_here: false,
+                    });
+                }
                 game.classes.sharing.elsewhere.push(parsed);
             }
             continue;
@@ -247,9 +297,35 @@ fn follow(
                 game.name
             ));
             game.classes.sharing.elsewhere.push(parsed);
+            game.truncated |= only_chosen;
         }
     }
+    let (classes, count) = (&game.classes, game.files.len());
+    game.files.retain(|f| {
+        f.origin == Confidence::Manifest || !left.iter().any(|p| p.matches(&f.logical)) || classes.settled(&f.logical)
+    });
+    let found = |origin: &Confidence| game.files.iter().any(|f| f.origin == *origin);
+    if game.files.len() < count && game.confidence == Confidence::Heuristic && !found(&Confidence::Heuristic) {
+        game.confidence = [
+            Confidence::Confirmed,
+            Confidence::Manifest,
+            Confidence::SteamCloud,
+            Confidence::SteamRemote,
+            Confidence::Remembered,
+        ]
+        .into_iter()
+        .find(found)
+        .unwrap_or(Confidence::Unknown);
+    }
     game.files.sort_by(|a, b| a.logical.cmp(&b.logical));
+    // Les versions déjà envoyées contiennent ces fichiers : leur absence ici ne doit pas passer pour une suppression.
+    let released = only_chosen || !left.is_empty();
+    for pattern in left {
+        let sharing = &mut game.classes.sharing;
+        if !sharing.follows(&pattern) && !sharing.elsewhere.contains(&pattern) {
+            sharing.elsewhere.push(pattern);
+        }
+    }
 
     let before = Before::new(&input.state.unfollowed);
     for (_, pattern) in &before.patterns {
@@ -269,6 +345,12 @@ fn follow(
         .map(|f| f.logical.as_str().to_owned())
         .collect();
     game.classes.sharing.here = here;
+    game.shared.chosen = known
+        .iter()
+        .filter(|k| k.source == KnownSource::User)
+        .map(|k| k.pattern.clone())
+        .collect();
+    game.shared.released = released && !game.classes.has_saves_in(&game.files) && !game.classes.has_saves(&input.base);
     note_exclusions(game, &input.state.received, notes);
     propose_deduced(game);
     let joining: BTreeSet<String> = input
@@ -287,6 +369,92 @@ fn follow(
     }
 }
 
+/// À lire avant de suivre les dossiers choisis : ce que la détection trouve sans eux.
+fn kept_anyway(
+    game: &DetectedGame,
+    input: &SharedInput,
+    known: &[KnownLocation],
+    only_chosen: bool,
+    envs: &[Environment],
+    host: &Host,
+) -> BTreeSet<String> {
+    let chosen: Vec<(&str, Pattern)> = known
+        .iter()
+        .filter(|k| k.source == KnownSource::User)
+        .filter_map(|k| Some((k.pattern.as_str(), Pattern::parse(&k.pattern)?)))
+        .collect();
+    let withdrawn = input.state.withdrawn.iter();
+    let withdrawn = withdrawn.filter_map(|text| Some((text.as_str(), Pattern::parse(text)?)));
+    let rules = game.classes.save_rules();
+    chosen
+        .iter()
+        .cloned()
+        .chain(withdrawn)
+        .filter(|(text, pattern)| {
+            let mut others = chosen.iter().filter(|(other, _)| other != text).peekable();
+            let detected = !game.truncated && (!only_chosen || others.peek().is_none());
+            if (detected || only_chosen) && others.any(|(_, other)| other.covers(pattern)) {
+                return true;
+            }
+            let whole = || {
+                let shared = input.state.received.iter().any(|l| l.pattern.as_str() == *text);
+                rules.iter().any(|rule| {
+                    rule.covers(pattern)
+                        && (shared && vouches(rule, envs, host) || game.within_own_locations(pattern, envs, host))
+                })
+            };
+            let folder = pattern.folder(false).unwrap_or_else(|| pattern.clone());
+            let partly = || {
+                game.files.iter().any(|f| {
+                    folder.matches(&f.logical)
+                        && (f.origin == Confidence::Manifest || game.classes.local_rule_holds(&f.logical))
+                })
+            };
+            detected && (whole() || partly())
+        })
+        .map(|(text, _)| text.to_owned())
+        .collect()
+}
+
+/// Dossiers que la déduction laisse de côté : retirés par l'utilisateur, ou déjà ceux d'un jeu ajouté à la main.
+fn left_folders(
+    game: &DetectedGame,
+    input: &SharedInput,
+    options: &ScanOptions<'_>,
+    envs: &[Environment],
+) -> Vec<Pattern> {
+    let paths = || {
+        let base = input.base.iter().map(|e| &e.path);
+        game.files.iter().map(|f| &f.logical).chain(base)
+    };
+    // Une déduction confirmée peut ne nommer que les fichiers vus alors (`*.sav`) : c'est leur dossier qui est retiré.
+    let withdrawn = input.state.withdrawn.iter().filter_map(|text| Pattern::parse(text));
+    let mut left: Vec<Pattern> = withdrawn
+        .map(|pattern| {
+            let is_file = paths().any(|p| p.components().count() == pattern.parts.len() && pattern.matches(p));
+            pattern.folder(is_file).unwrap_or(pattern)
+        })
+        .collect();
+    if options.custom_games.is_empty() || paths().next().is_none() {
+        return left;
+    }
+    let envs: Vec<Environment> = envs.iter().map(Environment::canonical).collect();
+    for custom in &options.custom_games {
+        left.extend(folder_pattern(&envs, &custom.folder).filter(|folder| paths().any(|p| folder.matches(p))));
+    }
+    left
+}
+
+/// Un dossier d'ici, vu par ce jeu ; `envs` : liens suivis. Une racine du jeu n'a pas de motif.
+pub(super) fn folder_pattern(envs: &[Environment], folder: &Path) -> Option<Pattern> {
+    let logical = envs.iter().find_map(|env| env.to_logical(folder).ok())?;
+    let parts: Vec<String> = logical.components().map(glob::escape).collect();
+    (*logical.root() != RootToken::Root && !parts.is_empty()).then(|| Pattern {
+        root: logical.root().clone(),
+        parts,
+    })
+}
+
 /// Faux si l'emplacement contient trop de fichiers : aucun n'est alors gardé.
 fn collect(
     game: &mut DetectedGame,
@@ -303,7 +471,7 @@ fn collect(
         skipped: false,
     };
     // Les dossiers `remote` des comptes de cet appareil ont déjà été lus.
-    if steam_remote(game).is_some_and(|remote| remote.covers(pattern)) {
+    if !game.classes.sharing.only_chosen && steam_remote(game).is_some_and(|remote| remote.covers(pattern)) {
         return true;
     }
     let mut locations = Vec::new();
@@ -362,6 +530,31 @@ fn collect(
         game.confidence = origin;
     }
     true
+}
+
+/// Ce qui serait suivi si cet emplacement était confirmé ; `None` : trop de fichiers.
+pub(super) fn probe(game: &DetectedGame, pattern: &Pattern, host: &Host) -> Option<Vec<SaveFile>> {
+    let mut game = game.clone();
+    game.files.clear();
+    game.save_locations.clear();
+    game.classes.sharing = Sharing::default();
+    let options = ScanOptions::new(host.clone());
+    let envs = game.environments(host);
+    let (mut warnings, mut notes) = (Vec::new(), Vec::new());
+    collect(
+        &mut game,
+        pattern,
+        Confidence::Confirmed,
+        &envs,
+        &options,
+        &mut warnings,
+        &mut notes,
+    )
+    .then(|| {
+        let classes = &game.classes;
+        game.files.retain(|f| classes.class(&f.logical) != FileClass::Junk);
+        game.files
+    })
 }
 
 /// Une exclusion venue d'un autre appareil ne s'applique jamais d'office : elle arrêterait sans bruit l'envoi d'une
@@ -550,6 +743,10 @@ impl FileClasses {
             except,
             here: self.sharing.here.clone(),
             joining: self.sharing.joining.clone(),
+            only: self.sharing.only_chosen.then(|| {
+                let followed = self.sharing.followed.iter().chain(&self.sharing.verified);
+                followed.map(Pattern::text).collect()
+            }),
         }
     }
 
@@ -670,7 +867,7 @@ pub(crate) fn to_publish(game: &DetectedGame, known: &[KnownLocation], state: &S
             }
         }
     }
-    if shared.is_empty() && state.published.is_empty() {
+    if shared.is_empty() && state.published.is_empty() && !game.classes.sharing.only_chosen {
         for entry in known {
             let source = match entry.source {
                 KnownSource::Manifest => LocationSource::Manifest,
@@ -712,7 +909,7 @@ fn precise(pattern: &Pattern) -> bool {
     })
 }
 
-fn shareable(pattern: &Pattern) -> Option<SavePattern> {
+pub(super) fn shareable(pattern: &Pattern) -> Option<SavePattern> {
     let parts: Option<Vec<String>> = pattern
         .parts
         .iter()
@@ -804,33 +1001,77 @@ fn pattern_for(game: &DetectedGame, path: &LogicalPath, grouping: Grouping) -> O
         .find(|shared| Pattern::parse(shared.as_str()).is_some_and(|p| p.matches(path)))
 }
 
-/// Geste de l'utilisateur sur cet appareil ; seul un emplacement proposé pour ce jeu peut l'être.
+/// Geste de l'utilisateur sur cet appareil ; seul un emplacement proposé pour ce jeu peut l'être, avec les mêmes refus
+/// qu'un dossier choisi à la main.
 pub fn confirm(
     state: &crate::state::LocalState,
+    host: &Host,
+    games: &[DetectedGame],
     game: &DetectedGame,
     pattern: &str,
-) -> Result<bool, crate::state::StateError> {
+) -> Result<bool, ChosenError> {
     if !game.shared.to_confirm.iter().any(|p| p.pattern == pattern) {
         return Ok(false);
     }
-    let mut known = state.known_locations()?.remove(&game.key).unwrap_or_default();
-    if !known
+    let Some(parsed) = Pattern::parse(pattern) else {
+        return Ok(false);
+    };
+    if let Some(folder) = parsed.folder(false) {
+        for env in game.environments(host) {
+            let Some(root) = env.root_dir(&parsed.root) else {
+                continue;
+            };
+            let mut dir = root.to_path_buf();
+            dir.extend(folder.parts.iter().filter_map(|part| glob::literal_name(part)));
+            if let Ok(mut dir) = real_path(&dir) {
+                // `Studio/*.sav` ne touche pas aux sous-dossiers de `Studio` : seul un de ses fichiers est comparé.
+                dir.extend(direct_file(&parsed, &folder));
+                ensure_free(state, host, games, Some(&game.key), &dir)?;
+            }
+        }
+    }
+    let files = probe(game, &parsed, host).ok_or(ChosenError::TooManyFiles)?;
+    let files: BTreeSet<PathBuf> = files.into_iter().map(|f| f.path).collect();
+    ensure_unowned(games, |g| {
+        g.key != game.key && g.files.iter().any(|f| files.contains(&f.path))
+    })?;
+    state.update_shared(&game.key, |shared| shared.only_chosen |= game.truncated)?;
+    remember_choice(state, &game.key, pattern)?;
+    state.update_shared(&game.key, |shared| shared.recheck = true)?;
+    Ok(true)
+}
+
+/// Un nom que le motif désigne, quand il ne désigne que des fichiers posés directement dans ce dossier.
+fn direct_file(pattern: &Pattern, folder: &Pattern) -> Option<String> {
+    let last = pattern
+        .parts
+        .last()
+        .filter(|_| pattern.parts.len() == folder.parts.len() + 1)?;
+    (!last.contains("**") && !last.contains('[')).then(|| last.replace(['*', '?'], "x"))
+}
+
+pub(super) fn remember_choice(
+    state: &crate::state::LocalState,
+    game: &GameKey,
+    pattern: &str,
+) -> Result<(), crate::state::StateError> {
+    let mut known = state.known_locations()?.remove(game).unwrap_or_default();
+    if known
         .iter()
         .any(|k| k.source == KnownSource::User && k.pattern == pattern)
     {
-        known.retain(|k| k.pattern != pattern);
-        known.insert(
-            0,
-            KnownLocation {
-                pattern: pattern.to_owned(),
-                source: KnownSource::User,
-                at_ms: savesync_core::UnixMillis::now().0,
-            },
-        );
-        state.set_known_locations(&game.key, &known)?;
+        return Ok(());
     }
-    state.update_shared(&game.key, |shared| shared.recheck = true)?;
-    Ok(true)
+    known.retain(|k| k.pattern != pattern);
+    known.insert(
+        0,
+        KnownLocation {
+            pattern: pattern.to_owned(),
+            source: KnownSource::User,
+            at_ms: savesync_core::UnixMillis::now().0,
+        },
+    );
+    state.set_known_locations(game, &known)
 }
 
 /// Clés sous lesquelles un jeu du serveur peut être suivi ici.
@@ -839,7 +1080,7 @@ pub(crate) fn keys_of(summary: &GameSummary) -> impl Iterator<Item = &GameKey> {
 }
 
 /// Un lien sous la racine mènerait ailleurs que l'emplacement accepté.
-pub(crate) fn link_below(pattern_root: &std::path::Path, target: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn link_below(pattern_root: &Path, target: &Path) -> Option<PathBuf> {
     let mut current = pattern_root.to_path_buf();
     for part in target.strip_prefix(pattern_root).ok()?.components() {
         current.push(part);

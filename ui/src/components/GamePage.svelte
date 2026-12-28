@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
 
-  import { api, errorText, on, type GameDetailView, type VersionView } from '../lib/api';
+  import { api, errorText, on, type ActionDone, type ChosenFolder, type GameDetailView, type VersionView } from '../lib/api';
   import { asideParagraph, forgetBody } from '../lib/aside';
   import { groupByDay, plural, relativeTime, size, timeOfDay, versionDate } from '../lib/format';
   import { copyDiagnostic, exportDiagnostic } from '../lib/diagnostic';
   import { missingLine, t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
+  import ChooseFolder from './ChooseFolder.svelte';
   import Confirm from './Confirm.svelte';
   import Header from './Header.svelte';
   import Icon from './Icon.svelte';
@@ -29,6 +30,8 @@
   let taking = $state(false);
   let choosing = $state(false);
   let confirming = $state<string | null>(null);
+  let addingFolder = $state(false);
+  let withdrawing = $state<ChosenFolder | null>(null);
   let now = $state(Date.now());
 
   const groups = $derived(groupByDay(versions, (v) => v.createdAtMs, now));
@@ -163,6 +166,25 @@
     await load();
   }
 
+  function closeFolder(done: ActionDone | null) {
+    addingFolder = false;
+    if (!done) return;
+    showToast({ message: done.message, action: done.undoKey ? { label: t.undo, run: undo } : undefined });
+    load();
+  }
+
+  async function withdrawFolder() {
+    const pattern = withdrawing?.pattern;
+    withdrawing = null;
+    if (pattern === undefined) return;
+    try {
+      showToast({ message: (await api.withdrawFolder(key, pattern)).message });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    }
+    load();
+  }
+
   async function hideMissing() {
     try {
       const done = await api.hideMissing(key);
@@ -284,6 +306,13 @@
         {/if}
         {#if detail.untracked}
           <p class="notice">{detail.untracked}.</p>
+          {#if detail.canChoose}
+            <p class="muted small">{detail.tooManyFiles ? t.tooManyHelp : t.untrackedHelp}</p>
+            <button class="primary wide" onclick={() => (addingFolder = true)}>
+              <Icon name="folder" />
+              {t.chooseSaveFolder}
+            </button>
+          {/if}
         {:else if detail.state !== 'missing'}
           <button
             class="wide"
@@ -355,6 +384,9 @@
                   {#if confirming === place.pattern}<span class="spinner"></span>{/if}
                   {t.confirmPlace}
                 </button>
+                {#if place.foundHere && !place.deviceName && detail.canChoose}
+                  <button class="ghost" onclick={() => (addingFolder = true)}>{t.chooseOtherFolder}</button>
+                {/if}
               </div>
             </div>
           {/each}
@@ -492,6 +524,31 @@
               <p class="muted small">{t.moreLocations(detail.moreLocations)}</p>
             {/if}
           </div>
+          {#if detail.chosen.length > 0}
+            <div class="stack tight">
+              <h3>{t.chosenFolders}</h3>
+              <ul class="locations">
+                {#each detail.chosen as folder (folder.pattern)}
+                  <li class="chosen">
+                    <span class="mono grow">{folder.path}</span>
+                    <button
+                      aria-label="{t.withdrawFolder} {folder.path}"
+                      disabled={withdrawing !== null}
+                      onclick={() => (withdrawing = folder)}
+                    >
+                      {t.withdrawFolder}
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
+          {#if detail.canChoose && !detail.untracked}
+            <button onclick={() => (addingFolder = true)}>
+              <Icon name="plus" />
+              {t.addSaveFolder}
+            </button>
+          {/if}
           {#if detail.steamCloudLocations}
             <p class="muted small">{t.steamCloudLocations}</p>
           {/if}
@@ -529,6 +586,25 @@
       </details>
     {/if}
   </main>
+{/if}
+
+{#if addingFolder && detail}
+  <ChooseFolder
+    gameKey={key}
+    name={detail.name}
+    adding={!detail.untracked && !detail.tooManyFiles}
+    onClose={closeFolder}
+  />
+{/if}
+
+{#if withdrawing !== null}
+  <Confirm
+    title={t.withdrawTitle}
+    body={withdrawing.kept ? t.withdrawKeptBody : t.withdrawBody}
+    confirmLabel={t.withdrawFolder}
+    onConfirm={withdrawFolder}
+    onCancel={() => (withdrawing = null)}
+  />
 {/if}
 
 {#if editing}
@@ -721,5 +797,16 @@
   .locations li {
     display: flex;
     flex-direction: column;
+  }
+
+  .locations li.chosen {
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .chosen .mono {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 </style>

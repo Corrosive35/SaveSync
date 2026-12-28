@@ -36,8 +36,13 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   injoignable, jeu à vérifier) et la liste des jeux, avec leur **jaquette** : celle que vous avez choisie dans Steam,
   sinon celle du cache de Steam ou de Heroic et Lutris sur l'appareil, sinon celle du site de Steam (téléchargée une
   fois, en arrière-plan) ; à défaut, l'initiale du jeu. Pour les jeux hors de Steam, une clé d'API SteamGridDB peut
-  être indiquée dans « Avancé ». Les jeux sans sauvegarde trouvée sont repliés à part.
-  **Ajouter un jeu** sert pour un jeu que SaveSync ne trouve pas tout seul : choisissez le dossier où il range ses
+  être indiquée dans « Avancé ».
+- **Un jeu manque ?** S'il est dans « jeux sans sauvegarde trouvée », en bas de la liste, **Choisir le dossier**
+  permet d'indiquer où il range ses sauvegardes. SaveSync montre d'abord ce que contient ce dossier, puis sauvegarde
+  le jeu comme les autres. Vos autres appareils proposent le même emplacement : il doit donc être dans vos dossiers
+  personnels ou dans celui du jeu, pas ailleurs sur un disque. Pour un jeu marqué « Trop de fichiers », seul le dossier
+  choisi est sauvegardé.
+  **Ajouter un jeu** sert pour un jeu que SaveSync ne trouve pas du tout : choisissez le dossier où il range ses
   sauvegardes et donnez-lui un nom ; tout ce que contient ce dossier est sauvegardé. Sur vos autres appareils, ce jeu
   apparaît avec **Choisir le dossier** : une fois son dossier choisi, sa dernière version y est restaurée (vos fichiers
   sont copiés avant) et il est ensuite sauvegardé comme les autres. Ses versions suivantes ne sont pas récupérées
@@ -46,7 +51,8 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   **Sauvegarder maintenant**, **Restaurer** avec un aperçu des fichiers ajoutés et remplacés, puis **Annuler**.
   Chaque version peut recevoir une **étiquette** (« avant le boss final ») et être **épinglée** : une version
   épinglée n'est jamais supprimée automatiquement. La section « Avancé » ouvre le dossier des sauvegardes, liste
-  les emplacements des fichiers et indique le lanceur qui a trouvé le jeu. Un jeu ajouté à la main peut y être retiré
+  les emplacements des fichiers, indique le lanceur qui a trouvé le jeu et permet d'ajouter un dossier de
+  sauvegarde ou d'en retirer un (ses fichiers et ses versions restent). Un jeu ajouté à la main peut y être retiré
   de l'appareil : ni ses fichiers ni ses versions sur le serveur ne sont supprimés.
 - **Récupération automatique** : quand un autre appareil a sauvegardé une partie plus récente, SaveSync la met en
   place sur celui-ci, jeu fermé, si vous n'y avez pas joué entre-temps (« Récupéré depuis Steam Deck · il y a
@@ -198,6 +204,11 @@ une version non signée, ou plus ancienne que celle installée, est refusée.
 - **Lutris** sous Linux (Flatpak compris) : jeux Windows (Wine, Proton) et jeux Linux installés, avec le prefix de
   chaque jeu. Les jeux lancés par un émulateur ne sont pas encore pris en charge.
 - **Epic Games Launcher** et **GOG Galaxy** sous Windows.
+- **Jeux que le manifeste ne connaît pas** : SaveSync cherche des indices dans les fichiers du jeu (numéro noté dans
+  `steam_appid.txt`, nom donné par Unity, Unreal, Godot ou GameMaker, dossiers habituels de Ren'Py et de RPG Maker)
+  et dans ce que Heroic a noté pour lui. Un dossier n'est retenu que s'il existe et contient des fichiers. Il reste à
+  confirmer : avant cela, aucune partie n'y est mise en place automatiquement. Si rien n'est trouvé, **Choisir le
+  dossier** permet de l'indiquer.
 - **Jeux ajoutés à la main**, avec le dossier de sauvegarde choisi sur chaque appareil.
 - **Registre Windows** : pour les jeux qui y rangent leur progression (clés `HKEY_CURRENT_USER\Software\…` indiquées
   par le manifeste), sous Windows comme dans le `user.reg` d'un jeu lancé avec Proton. Chaque clé est sauvegardée
@@ -353,6 +364,8 @@ cargo run -p savesync-cli -- find
 | `savesync restore --all` | Nouvel appareil : restaure la dernière version de chaque jeu installé ici. Les jeux pas encore installés, ou jamais lancés sur cet appareil, attendent : relancez la commande après leur installation |
 | `savesync undo <jeu>` | Annule la dernière restauration du jeu : ses fichiers d'avant sont remis en place. L'annulation peut elle-même être annulée |
 | `savesync add <dossier> [--name nom]` | Ajoute un jeu à la main : tout ce que contient le dossier est sauvegardé. Sans nom donné, celui du dossier du jeu est proposé (« Petit Jeu » pour `…/Petit Jeu/Saves`). Si un jeu du même nom a été ajouté à la main sur un autre appareil, ce dossier lui est associé et sa dernière version y est restaurée ; `savesync status` liste ces jeux |
+| `savesync folder <jeu> <dossier> [--yes]` | Indique le dossier de sauvegarde d'un jeu trouvé par SaveSync : son contenu est affiché, puis une confirmation est demandée. Si le serveur a déjà une autre partie, les deux sont gardées |
+| `savesync folder <jeu> [--remove <dossier>]` | Liste les dossiers indiqués ainsi pour ce jeu, ou en retire un : ni ses fichiers ni ses versions sur le serveur ne sont supprimés |
 | `savesync remove <jeu>` | Retire un jeu ajouté à la main de cet appareil : ni ses fichiers ni ses versions sur le serveur ne sont supprimés |
 | `savesync unlink` | Délie cet appareil du serveur : il oublie l'adresse du serveur et son accès. Rien n'est supprimé sur le serveur |
 | `savesync diagnose [--game <jeu>]` | Affiche un diagnostic à joindre à une demande d'aide : noms des jeux, de leurs dossiers et des fichiers trouvés, fin des journaux. Jamais le contenu de vos fichiers ni l'accès au serveur |

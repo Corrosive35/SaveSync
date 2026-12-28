@@ -5,9 +5,11 @@ use std::time::SystemTime;
 use savesync_core::snapshot::MAX_ENTRIES;
 use savesync_core::{GameKey, LogicalPath, RootToken};
 
+pub mod chosen;
 pub mod classes;
 pub mod custom;
 pub mod heuristic;
+mod hints;
 pub mod host;
 pub mod known;
 pub mod launchers;
@@ -425,6 +427,8 @@ pub struct ScanReport {
     pub warnings: Vec<ScanWarning>,
     /// Pour le journal du scan : règles reprises, emplacements mémorisés…
     pub notes: Vec<String>,
+    /// Pour le diagnostic : indices cherchés pour les jeux que le manifeste ne connaît pas, et ce qu'ils ont donné.
+    pub hints: BTreeMap<GameKey, Vec<String>>,
     pub manifest_used: bool,
 }
 
@@ -507,11 +511,12 @@ pub fn scan(options: &ScanOptions<'_>) -> ScanReport {
             error: e.error,
         }));
     report.steam_installs = installs;
-    launchers::scan(options, &mut report);
+    let launcher_saves = launchers::scan(options, &mut report);
     custom::scan(options, &mut report);
     release_claimed(&mut report, by_folder, &options.based);
     launchers::merge_duplicates(&mut report);
     dedupe_and_flag_collisions(&mut report);
+    hints::apply(&mut report, options, &launcher_saves);
     let mut notes = std::mem::take(&mut report.notes);
     known::apply(&mut report, options, &mut notes);
     shared::apply(&mut report, options, &mut notes);
@@ -1006,6 +1011,7 @@ fn game_environments(
         .collect()
 }
 
+#[derive(Default)]
 struct FileSet {
     files: BTreeMap<LogicalPath, SaveFile>,
     truncated: bool,

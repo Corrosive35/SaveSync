@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
 
   import { api, errorText, type ActionDone, type AddMode } from '../lib/api';
+  import { cancelUnless } from '../lib/folder';
   import { suggestedName } from '../lib/format';
   import { t } from '../lib/strings';
   import Icon from './Icon.svelte';
@@ -55,7 +56,7 @@
   }
 </script>
 
-<dialog bind:this={dialog} oncancel={() => onClose(null)} aria-labelledby="add-title">
+<dialog bind:this={dialog} oncancel={(event) => cancelUnless(saving, event, () => onClose(null))} aria-labelledby="add-title">
   <form class="stack" onsubmit={submit}>
     <div class="stack tight">
       <h1 id="add-title">{mode.kind === 'associate' ? mode.name : t.addGameTitle}</h1>

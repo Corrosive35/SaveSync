@@ -16,6 +16,7 @@
   import { missingLine, serverLine, t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
   import AddGame from './AddGame.svelte';
+  import ChooseFolder from './ChooseFolder.svelte';
   import Header from './Header.svelte';
   import Icon from './Icon.svelte';
   import Thumb from './Thumb.svelte';
@@ -38,6 +39,7 @@
   let loadError = $state('');
   let backingUp = $state(false);
   let adding = $state<AddMode | null>(null);
+  let choosing = $state<{ key: string; name: string } | null>(null);
   let now = $state(Date.now());
   let launchOffer = $state(false);
 
@@ -95,6 +97,7 @@
 
   function closeAdd(done: ActionDone | null) {
     adding = null;
+    choosing = null;
     if (!done) return;
     const key = done.undoKey;
     showToast({ message: done.message, action: key ? { label: t.undo, run: () => undoRestore(key) } : undefined });
@@ -219,7 +222,7 @@
   {:else if view.games.length === 0}
     <section class="card stack empty">
       <p class="empty-title">{t.emptyList}</p>
-      <p class="muted">{t.emptyListHelp}</p>
+      <p class="muted">{view.untracked.length > 0 ? t.emptyListChoose : t.emptyListHelp}</p>
       <div class="actions">
         <button onclick={() => (adding = { kind: 'add' })}><Icon name="plus" />{t.addGame}</button>
         <button onclick={onSettings}>{t.openSettings}</button>
@@ -278,30 +281,50 @@
     </section>
   {/if}
 
-  {#if view && view.games.length > 0}
-    <button class="ghost add" onclick={() => (adding = { kind: 'add' })}>
-      <Icon name="plus" />
-      {t.addGame}
-    </button>
-  {/if}
-
-  {#if view && view.untracked.length > 0}
-    <details class="untracked">
-      <summary>{t.untracked(view.untracked.length)}</summary>
-      <ul class="card">
-        {#each view.untracked as row (row.key)}
-          <li>
-            <span class="name">{row.name}</span>
-            <span class="muted small">{row.reason}</span>
-          </li>
-        {/each}
-      </ul>
-    </details>
+  {#if view && (view.games.length > 0 || view.untracked.length > 0)}
+    <section class="stack tight">
+      {#if view.untracked.length > 0}
+        <h2 class="section-title">{t.missingGame}</h2>
+        {#if view.games.length > 0}<p class="muted small">{t.missingGameHelp}</p>{/if}
+        <details class="untracked" open={view.games.length === 0}>
+          <summary>{t.untracked(view.untracked.length)}</summary>
+          <ul class="card">
+            {#each view.untracked as row (row.key)}
+              <li>
+                <button class="ghost open" onclick={() => onOpenGame(row.key)}>
+                  <span class="name">{row.name}</span>
+                  <span class="muted small">{row.reason}</span>
+                </button>
+                {#if row.canChoose}
+                  <button
+                    aria-label={t.chooseFolderFor(row.name)}
+                    onclick={() => (choosing = { key: row.key, name: row.name })}
+                  >
+                    <Icon name="folder" size={16} />
+                    {t.chooseFolder}
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </details>
+      {/if}
+      {#if view.games.length > 0}
+        <button class="ghost add" onclick={() => (adding = { kind: 'add' })}>
+          <Icon name="plus" />
+          {t.addGame}
+        </button>
+      {/if}
+    </section>
   {/if}
 </main>
 
 {#if adding}
   <AddGame mode={adding} onClose={closeAdd} />
+{/if}
+
+{#if choosing}
+  <ChooseFolder gameKey={choosing.key} name={choosing.name} onClose={closeAdd} />
 {/if}
 
 <style>
@@ -521,9 +544,21 @@
 
   .untracked li {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 0;
+    gap: 8px 12px;
+    padding: 6px 0;
+  }
+
+  .untracked .open {
+    flex: 1;
+    min-width: 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+    padding: 6px 8px;
+    text-align: left;
   }
 
   .untracked li + li {

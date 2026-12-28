@@ -38,6 +38,7 @@ impl Presence {
             && !game.key_collision
             && !game.truncated
             && !has_saves(game)
+            && !game.shared.released
             && (based || self.last_seen_ms.is_some())
             && self.empty_scans >= MISSING_AFTER_SCANS
     }
@@ -356,9 +357,11 @@ pub fn scan_remembering(mut options: ScanOptions<'_>, state: &LocalState) -> Sca
             let _ = state.set_presence(&game.key, &new);
         }
     }
+    // Relu : un dossier a pu être choisi ou retiré pendant le scan.
+    let current = state.known_locations().unwrap_or_default();
     for game in &report.games {
         let new = from_game(game, &options, at);
-        let old = options.known.get(&game.key).map(Vec::as_slice).unwrap_or_default();
+        let old = current.get(&game.key).map(Vec::as_slice).unwrap_or_default();
         if let Some(all) = merged(old, new)
             && let Err(error) = state.set_known_locations(&game.key, &all)
         {
@@ -378,11 +381,12 @@ pub(crate) fn shared_inputs(state: &LocalState) -> BTreeMap<GameKey, SharedInput
     shared
         .into_iter()
         .map(|(key, shared)| {
-            let base = if shared.unfollowed == Unfollowed::default() {
-                Vec::new()
-            } else {
-                state.head(&key).ok().flatten().map(|b| b.entries).unwrap_or_default()
-            };
+            let base =
+                if shared.unfollowed == Unfollowed::default() && shared.withdrawn.is_empty() && !shared.only_chosen {
+                    Vec::new()
+                } else {
+                    state.head(&key).ok().flatten().map(|b| b.entries).unwrap_or_default()
+                };
             (key, SharedInput { state: shared, base })
         })
         .collect()
@@ -416,7 +420,10 @@ fn note_shared(game: &mut DetectedGame, options: &ScanOptions<'_>, state: &Local
                 shared.unfollowed.except.extend(meanwhile.except);
                 shared.unfollowed.here.extend(meanwhile.here);
             }
-            shared.followed.extend(fresh);
+            let withdrawn = &shared.withdrawn;
+            shared
+                .followed
+                .extend(fresh.into_iter().filter(|text| !withdrawn.contains(text)));
         });
     }
 }

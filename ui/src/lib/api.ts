@@ -66,6 +66,7 @@ export interface UntrackedRow {
   key: string;
   name: string;
   reason: string;
+  canChoose: boolean;
 }
 
 export interface AssociateRow {
@@ -136,6 +137,22 @@ export interface PlaceToConfirm {
   foundHere: boolean;
 }
 
+export interface ChosenFolder {
+  pattern: string;
+  path: string;
+  kept: boolean;
+}
+
+export interface FolderPreview {
+  folder: string;
+  files: number;
+  size: number;
+  names: string[];
+  newestMs: number | null;
+  onServer: boolean;
+  replaces: boolean;
+}
+
 export interface GameDetailView {
   key: string;
   name: string;
@@ -151,6 +168,9 @@ export interface GameDetailView {
   steamCloud: boolean;
   needsConfirmation: boolean;
   toConfirm: PlaceToConfirm[];
+  chosen: ChosenFolder[];
+  canChoose: boolean;
+  tooManyFiles: boolean;
   untracked: string | null;
   lastRestore: LastRestoreView | null;
   retrieved: RetrievedView | null;
@@ -332,7 +352,7 @@ export const api = {
   restoreAll: (keys: string[] | null) => invoke<BatchSummary>('restore_all', { keys }),
   listGames: () => invoke<DashboardView>('list_games'),
   gameDetail: (key: string) => invoke<GameDetailView>('game_detail', { key }),
-  pickFolder: () => invoke<string | null>('pick_folder'),
+  pickFolder: (key: string | null = null) => invoke<string | null>('pick_folder', { key }),
   addGame: (name: string, folder: string) => invoke<ActionDone>('add_game', { name, folder }),
   associateGame: (key: string, folder: string) => invoke<ActionDone>('associate_game', { key, folder }),
   removeGame: (key: string) => invoke<ActionDone>('remove_game', { key }),
@@ -347,6 +367,9 @@ export const api = {
   takeAside: (key: string) => invoke<ActionDone>('take_aside', { key }),
   forgetAside: (key: string) => invoke<ActionDone>('forget_aside', { key }),
   confirmPlace: (key: string, pattern: string) => invoke<ActionDone>('confirm_place', { key, pattern }),
+  checkFolder: (key: string, folder: string) => invoke<FolderPreview>('check_folder', { key, folder }),
+  chooseFolder: (key: string, folder: string) => invoke<ActionDone>('choose_folder', { key, folder }),
+  withdrawFolder: (key: string, pattern: string) => invoke<ActionDone>('withdraw_folder', { key, pattern }),
   hideMissing: (key: string) => invoke<ActionDone>('hide_missing', { key }),
   updateVersion: (key: string, version: string, pinned: boolean | null, label: string | null) =>
     invoke<VersionView>('update_version', { key, version, pinned, label }),

@@ -52,6 +52,7 @@ pub(super) fn games(manifests: &Path, errors: &mut FileErrors) -> Vec<LauncherGa
             store_game_id: Some(app.to_owned()),
             gog_id: None,
             lutris_slug: None,
+            saves: Vec::new(),
         });
     }
     found

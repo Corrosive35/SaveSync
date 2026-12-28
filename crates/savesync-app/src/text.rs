@@ -132,6 +132,28 @@ pub const PLACE_CONFIRMED: &str = "Emplacement confirmé : ses fichiers seront s
 pub const PLACE_RETRIEVED: &str = "Emplacement confirmé : la dernière version y a été mise en place.";
 pub const PLACE_BOTH_KEPT: &str = "Emplacement confirmé. Il contient déjà une autre partie de ce jeu : les deux sont gardées, vous pourrez choisir \
      laquelle continuer.";
+pub const FOLDER_GONE: &str = "Ce dossier a déjà été retiré de ce jeu.";
+pub const FOLDER_WITHDRAWN: &str =
+    "Dossier retiré : il n'est plus sauvegardé depuis cet appareil. Rien n'a été supprimé.";
+pub const FOLDER_STILL_SAVED: &str = "Votre ajout est retiré, mais SaveSync connaît déjà ce dossier pour ce jeu : il \
+     continue d'y sauvegarder les fichiers qu'il reconnaît. Rien n'a été supprimé.";
+
+pub fn folder_empty(game: &str) -> String {
+    format!("Dossier choisi pour « {game} » : SaveSync prendra ses sauvegardes dès qu'il y en aura.")
+}
+
+pub fn folder_not_saved(game: &str) -> String {
+    format!("Dossier choisi, mais « {game} » n'a pas pu être sauvegardé : ouvrez sa fiche pour savoir pourquoi.")
+}
+
+pub fn folder_saved(game: &str) -> String {
+    format!("Dossier choisi : « {game} » est sauvegardé.")
+}
+
+pub fn folder_offline(game: &str) -> String {
+    format!("Dossier choisi : « {game} » sera sauvegardé dès le retour du serveur.")
+}
+
 pub const RULES_CHANGED: &str = "Sauvegardes trouvées à leur ancien emplacement. Si une mise à jour du jeu les a \
      déplacées, exportez le diagnostic.";
 pub const SD_CARD: &str = "la carte SD";

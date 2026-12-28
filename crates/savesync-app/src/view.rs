@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use savesync_agent::custom;
+use savesync_agent::detect::shared::shown;
 use savesync_agent::detect::{Confidence, DetectedGame, FileClass, GameSource, Host, Presence};
 use savesync_agent::registry;
 use savesync_agent::restore::{Blocker, FileAction, NewDeviceOverview, OverviewStatus, RestorePlan, UnusualReason};
@@ -93,6 +94,7 @@ pub struct UntrackedRow {
     pub key: String,
     pub name: String,
     pub reason: String,
+    pub can_choose: bool,
 }
 
 /// Jeu ajouté à la main sur un autre appareil : son dossier reste à choisir ici.
@@ -141,6 +143,7 @@ pub fn retrieved_view(game: &GameKey, server: Option<&GameSummary>, facts: &Game
 pub fn tracked_here(game: &DetectedGame, facts: &GameFacts) -> bool {
     game.installed
         && game.source != GameSource::Manual
+        && !game.shared.released
         && (facts.local_heads.contains_key(&game.key)
             || facts.presence.get(&game.key).is_some_and(|p| p.last_seen_ms.is_some()))
 }
@@ -220,11 +223,19 @@ pub fn untracked_reason(game: &DetectedGame) -> Option<&'static str> {
         Some(text::REASON_COLLISION)
     } else if game.truncated {
         Some(text::REASON_TOO_MANY)
-    } else if game.files.is_empty() && game.source != GameSource::Manual && game.shared.to_confirm.is_empty() {
+    } else if game.files.is_empty()
+        && game.source != GameSource::Manual
+        && game.shared.to_confirm.is_empty()
+        && game.shared.chosen.is_empty()
+    {
         Some(text::REASON_NO_SAVES)
     } else {
         None
     }
+}
+
+pub fn can_choose_folder(game: &DetectedGame) -> bool {
+    game.source != GameSource::Manual && !game.key_collision
 }
 
 pub fn server_game<'a>(server: &'a [GameSummary], game: &GameKey) -> Option<&'a GameSummary> {
@@ -289,6 +300,7 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
                 key: game.key.to_string(),
                 name: game.name.clone(),
                 reason: reason.into(),
+                can_choose: can_choose_folder(game),
             });
             continue;
         }
@@ -406,6 +418,43 @@ pub fn places_to_confirm(game: &DetectedGame, host: &Host, versions: &[SnapshotS
         .collect()
 }
 
+/// Dossier choisi ou confirmé ici, qui peut être retiré.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChosenView {
+    pub pattern: String,
+    pub path: String,
+    /// Sauvegardé même une fois retiré : SaveSync le connaît déjà pour ce jeu.
+    pub kept: bool,
+}
+
+pub fn chosen_folders(game: &DetectedGame, host: &Host) -> Vec<ChosenView> {
+    game.shared
+        .chosen
+        .iter()
+        .map(|pattern| ChosenView {
+            pattern: pattern.clone(),
+            path: shown(pattern, game, host),
+            kept: game.shared.kept.contains(pattern),
+        })
+        .collect()
+}
+
+/// Ce qui sera sauvegardé si ce dossier est choisi. Rien n'est encore enregistré.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderPreviewView {
+    pub folder: String,
+    pub files: usize,
+    pub size: u64,
+    pub names: Vec<String>,
+    pub newest_ms: Option<i64>,
+    /// Le serveur a déjà une version de ce jeu.
+    pub on_server: bool,
+    /// Le jeu avait trop de fichiers : ce dossier prend la place de ce qui était trouvé.
+    pub replaces: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LastRestoreView {
@@ -477,6 +526,9 @@ pub struct GameDetailView {
     pub needs_confirmation: bool,
     /// Emplacements proposés par un autre appareil ou trouvés par déduction : suivis après accord ici.
     pub to_confirm: Vec<PlaceView>,
+    pub chosen: Vec<ChosenView>,
+    pub can_choose: bool,
+    pub too_many_files: bool,
     pub untracked: Option<String>,
     pub last_restore: Option<LastRestoreView>,
     pub retrieved: Option<RetrievedView>,

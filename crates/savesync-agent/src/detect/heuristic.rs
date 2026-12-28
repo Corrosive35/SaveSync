@@ -25,16 +25,17 @@ pub const EXCLUDED_PATHS: &[&str] = &[
     "downloads",
 ];
 
+pub(super) fn excluded_name(name: &str) -> bool {
+    HEURISTIC_NAMES
+        .iter()
+        .any(|pattern| component_matches(pattern, name, true))
+}
+
 pub fn excluded(parts: &[&str]) -> bool {
     let Some(name) = parts.last() else {
         return false;
     };
-    if super::classes::is_junk_name(name, false)
-        || super::classes::is_junk_name(name, true)
-        || HEURISTIC_NAMES
-            .iter()
-            .any(|pattern| component_matches(pattern, name, true))
-    {
+    if super::classes::is_junk_name(name, false) || super::classes::is_junk_name(name, true) || excluded_name(name) {
         return true;
     }
     let rel = parts.join("/").to_lowercase();

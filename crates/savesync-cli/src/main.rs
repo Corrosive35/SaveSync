@@ -13,7 +13,9 @@ use savesync_agent::client::{
     ClientError, DISCOVERY_TIMEOUT, DeviceIdentity, PairingOutcome, Probe, ServerAddress, ServerClient, discover, probe,
 };
 use savesync_agent::custom;
+use savesync_agent::detect::chosen;
 use savesync_agent::detect::install_fingerprint;
+use savesync_agent::detect::shared::shown;
 use savesync_agent::detect::{
     DetectedGame, GameSource, Host, MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestCache, ScanOptions,
     scan_remembering,
@@ -58,6 +60,10 @@ Utilisation :
   savesync undo <jeu>                  Annule la dernière restauration d'un jeu
   savesync add <dossier> [--name nom]  Ajoute un jeu à la main : ses sauvegardes sont prises dans ce dossier.
                                        Même nom qu'un jeu ajouté sur un autre appareil : ce dossier lui est associé
+  savesync folder <jeu> <dossier> [--yes]
+                                       Choisit le dossier de sauvegarde d'un jeu trouvé par SaveSync
+  savesync folder <jeu> [--remove <dossier>]
+                                       Liste les dossiers choisis ainsi, ou en retire un (rien n'est supprimé)
   savesync remove <jeu>                Retire un jeu ajouté à la main (rien n'est supprimé, ni ici ni sur le serveur)
   savesync unlink                      Délie cet appareil du serveur (rien n'est supprimé sur le serveur)
   savesync diagnose [--game <jeu>]     Affiche un diagnostic à joindre à une demande d'aide : noms des jeux et de
@@ -120,6 +126,12 @@ enum Command {
     Remove {
         game: String,
     },
+    Folder {
+        game: String,
+        folder: Option<PathBuf>,
+        remove: Option<String>,
+        yes: bool,
+    },
     Unlink,
     RemoveLaunchOptions,
     Diagnose {
@@ -176,6 +188,7 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut version = None;
     let mut flags = RestoreFlags::default();
     let mut remove_all = false;
+    let mut remove = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--steam" => steam.push(PathBuf::from(args.next().ok_or("--steam : dossier attendu")?)),
@@ -195,6 +208,7 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--yes" | "-y" => flags.yes = true,
             "--steam-cloud" => flags.steam_cloud = true,
             "--remove-all" => remove_all = true,
+            "--remove" => remove = Some(args.next().ok_or("--remove : dossier attendu")?),
             "-h" | "--help" | "help" => return Err(String::new()),
             other if other.starts_with("--") => return Err(format!("option inconnue : {other}")),
             _ => positional.push(arg),
@@ -203,9 +217,18 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut positional = positional.into_iter();
     let verb = positional.next().ok_or_else(String::new)?;
     let rest: Vec<String> = positional.collect();
-    if verb != "restore" && (version.is_some() || flags != RestoreFlags::default()) {
+    let only_yes = RestoreFlags {
+        yes: flags.yes,
+        ..RestoreFlags::default()
+    };
+    let expected = if verb == "folder" {
+        only_yes
+    } else {
+        RestoreFlags::default()
+    };
+    if verb != "restore" && (version.is_some() || flags != expected) {
         return Err(format!(
-            "{verb} : --version, --dry-run, --yes et --steam-cloud ne servent qu'à restore"
+            "{verb} : --version, --dry-run et --steam-cloud ne servent qu'à restore, --yes à restore et à folder"
         ));
     }
     let one = |rest: &[String], what: &str| -> Result<String, String> {
@@ -217,6 +240,9 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             )),
         }
     };
+    if verb != "folder" && remove.is_some() {
+        return Err(format!("{verb} : --remove ne sert qu'à folder"));
+    }
     if verb != "launch-options" && remove_all {
         return Err(format!("{verb} : --remove-all ne sert qu'à launch-options"));
     }
@@ -270,6 +296,19 @@ fn parse_words(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         "remove" => Command::Remove {
             game: one(&rest, "jeu")?,
         },
+        "folder" => {
+            let mut rest = rest.into_iter();
+            let (game, folder) = (rest.next(), rest.next().map(PathBuf::from));
+            if rest.next().is_some() || folder.is_some() && remove.is_some() {
+                return Err("folder : arguments en trop (guillemets autour d'un nom qui contient des espaces)".into());
+            }
+            Command::Folder {
+                game: game.ok_or("folder : jeu attendu")?,
+                folder,
+                remove,
+                yes: flags.yes,
+            }
+        }
         "unlink" if rest.is_empty() => Command::Unlink,
         "launch-options" if remove_all && rest.is_empty() => Command::RemoveLaunchOptions,
         "launch-options" => return Err("launch-options : --remove-all attendu".into()),
@@ -327,6 +366,12 @@ async fn main() -> ExitCode {
             Command::Undo { game } => app.undo(&game).await,
             Command::Add { folder, name } => app.add(folder, name).await,
             Command::Remove { game } => app.remove(&game).await,
+            Command::Folder {
+                game,
+                folder,
+                remove,
+                yes,
+            } => app.folder(&game, folder, remove, yes).await,
             Command::Unlink => app.unlink().await,
             Command::RemoveLaunchOptions => app.remove_launch_options(),
             Command::Diagnose { game } => app.diagnose(game).await,
@@ -687,6 +732,77 @@ impl App {
             game.name
         );
         Ok(ExitCode::SUCCESS)
+    }
+
+    async fn folder(&self, query: &str, folder: Option<PathBuf>, remove: Option<String>, yes: bool) -> CliResult {
+        let (games, _) = self.scan().await?;
+        let game = pick_game(&games, query)?;
+        let places: Vec<(&String, String)> = game
+            .shared
+            .chosen
+            .iter()
+            .map(|pattern| (pattern, shown(pattern, game, &self.host)))
+            .collect();
+        if let Some(wanted) = remove {
+            let full = std::env::current_dir()?.join(&wanted).display().to_string();
+            let found = places.iter().find(|(pattern, path)| {
+                **pattern == wanted || path.trim_end_matches(['/', '\\']) == full.trim_end_matches(['/', '\\'])
+            });
+            let Some((pattern, _)) = found else {
+                return Err(Fail(format!(
+                    "ce dossier n'est pas parmi ceux choisis pour « {} » : `savesync folder <jeu>` les liste.",
+                    game.name
+                )));
+            };
+            chosen::withdraw(&self.state, &game.key, pattern)?;
+            if game.shared.kept.contains(*pattern) {
+                println!(
+                    "Votre ajout est retiré, mais SaveSync connaît déjà ce dossier pour ce jeu : il continue d'y \
+                     sauvegarder les fichiers qu'il reconnaît. Rien n'a été supprimé."
+                );
+            } else {
+                println!("Dossier retiré : il n'est plus sauvegardé depuis cet appareil. Rien n'a été supprimé.");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        let Some(folder) = folder else {
+            if places.is_empty() {
+                println!("Aucun dossier choisi pour « {} » sur cet appareil.", game.name);
+            }
+            for (_, path) in places {
+                println!("  {path}");
+            }
+            return Ok(ExitCode::SUCCESS);
+        };
+        let folder = std::env::current_dir()?.join(folder);
+        let found = chosen::check(&self.state, &self.host, &games, game, &folder)?;
+        if found.files == 0 {
+            println!("{}", found.folder.display());
+            println!("Aucune sauvegarde dans ce dossier pour l'instant.");
+        } else {
+            println!(
+                "{} : {}, {}",
+                found.folder.display(),
+                text::plural(found.files, "fichier", "fichiers"),
+                text::size(found.size)
+            );
+        }
+        for name in &found.names {
+            println!("  {name}");
+        }
+        if game.truncated {
+            println!("Seul ce dossier sera sauvegardé pour ce jeu depuis cet appareil.");
+        }
+        if !yes && !confirm(&format!("Sauvegarder ce dossier avec « {} » ?", game.name)) {
+            println!("Rien n'a été changé.");
+            return Ok(ExitCode::FAILURE);
+        }
+        chosen::choose(&self.state, &self.host, &games, game, &folder)?;
+        println!("Dossier choisi pour « {} ».", game.name);
+        if self.state.server_link()?.is_none() {
+            return Ok(ExitCode::SUCCESS);
+        }
+        self.sync(Some(game.key.to_string())).await
     }
 
     async fn backup(&self, query: Option<String>) -> CliResult {
@@ -1621,6 +1737,24 @@ mod tests {
             Command::Restore { flags, .. } if flags.steam_cloud && flags.yes
         ));
         assert!(parse("restore").is_err());
+        assert!(matches!(
+            parse("folder hades /saves/hades --yes").unwrap().command,
+            Command::Folder { game, folder: Some(f), remove: None, yes: true }
+                if game == "hades" && f == Path::new("/saves/hades")
+        ));
+        assert!(matches!(
+            parse("folder hades --remove /saves/hades").unwrap().command,
+            Command::Folder {
+                folder: None,
+                remove: Some(_),
+                yes: false,
+                ..
+            }
+        ));
+        assert!(parse("folder").is_err());
+        assert!(parse("folder hades /a /b").is_err());
+        assert!(parse("folder hades --dry-run").is_err());
+        assert!(parse("backup hades --remove /a").is_err());
         assert!(parse("restore --all --version 2").is_err());
         assert!(parse("restore celeste --version deux").is_err());
         assert!(parse("restore --all celeste").is_err());

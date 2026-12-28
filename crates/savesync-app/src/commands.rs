@@ -13,8 +13,8 @@ use crate::agent::launch_options::LaunchOptionsView;
 use crate::settings::{self, NotifyMode, Theme};
 use crate::status::StatusView;
 use crate::view::{
-    ActionDone, BatchSummary, DashboardView, FirstRunView, FoundServer, GameDetailView, PairingView, PreviewView,
-    ReviewView, ServerChoice, VersionView,
+    ActionDone, BatchSummary, DashboardView, FirstRunView, FolderPreviewView, FoundServer, GameDetailView, PairingView,
+    PreviewView, ReviewView, ServerChoice, VersionView,
 };
 
 type Agents<'a> = State<'a, Arc<Agent>>;
@@ -125,12 +125,18 @@ pub async fn list_games(agent: Agents<'_>) -> Res<DashboardView> {
 
 /// `None` si la fenêtre est fermée sans choix.
 #[tauri::command]
-pub async fn pick_folder(agent: Agents<'_>, app: AppHandle, window: tauri::WebviewWindow) -> Res<Option<String>> {
+pub async fn pick_folder(
+    agent: Agents<'_>,
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    key: Option<String>,
+) -> Res<Option<String>> {
+    let start = agent.folder_start(key.as_deref()).await;
     let (sender, chosen) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
         .set_title(crate::text::PICK_FOLDER)
-        .set_directory(agent.home())
+        .set_directory(start)
         .set_parent(&window)
         .pick_folder(move |folder| {
             let _ = sender.send(folder);
@@ -162,6 +168,21 @@ pub async fn take_aside(agent: Agents<'_>, key: String) -> Res<ActionDone> {
 #[tauri::command]
 pub async fn hide_missing(agent: Agents<'_>, key: String) -> Res<ActionDone> {
     agent.hide_missing(&key).await
+}
+
+#[tauri::command]
+pub async fn check_folder(agent: Agents<'_>, key: String, folder: String) -> Res<FolderPreviewView> {
+    agent.check_folder(&key, &folder).await
+}
+
+#[tauri::command]
+pub async fn choose_folder(agent: Agents<'_>, key: String, folder: String) -> Res<ActionDone> {
+    agent.choose_folder(&key, &folder).await
+}
+
+#[tauri::command]
+pub async fn withdraw_folder(agent: Agents<'_>, key: String, pattern: String) -> Res<ActionDone> {
+    agent.withdraw_folder(&key, &pattern).await
 }
 
 #[tauri::command]

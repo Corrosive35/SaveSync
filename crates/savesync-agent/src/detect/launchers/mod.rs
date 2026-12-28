@@ -7,7 +7,7 @@ use savesync_core::{GameKey, LogicalPath};
 
 use super::host::{Host, real_path};
 use super::manifest::{Manifest, ManifestGame, name_key};
-use super::steam::{Packaging, SteamInstall};
+use super::steam::SteamInstall;
 use super::{Confidence, DetectedGame, GameContext, GameSource, ScanOptions, ScanReport, ScanWarning, build_game};
 
 mod epic;
@@ -96,6 +96,15 @@ pub(crate) struct LauncherGame {
     pub store_game_id: Option<String>,
     pub gog_id: Option<u64>,
     pub lutris_slug: Option<String>,
+    pub saves: Vec<SaveDir>,
+}
+
+/// Dossier de sauvegarde qu'un lanceur a noté pour un jeu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveDir {
+    Path(PathBuf),
+    /// Tel qu'Epic l'écrit : `{AppData}/Jeu/Saved`
+    Epic(String),
 }
 
 type FileErrors = Vec<(PathBuf, String)>;
@@ -155,7 +164,8 @@ fn store_key(kind: GameKeyKind, id: &str, name: &str) -> GameKey {
         .unwrap_or_else(|_| GameKey::non_steam_from_name(name))
 }
 
-pub(super) fn scan(options: &ScanOptions<'_>, report: &mut ScanReport) {
+/// Rend les dossiers de sauvegarde que les lanceurs ont notés.
+pub(super) fn scan(options: &ScanOptions<'_>, report: &mut ScanReport) -> BTreeMap<GameKey, Vec<SaveDir>> {
     let roots = options
         .launchers
         .clone()
@@ -188,17 +198,15 @@ pub(super) fn scan(options: &ScanOptions<'_>, report: &mut ScanReport) {
     for prefix in found.iter().filter_map(|g| g.prefix.clone()) {
         *prefixes.entry(prefix).or_default() += 1;
     }
-    let none = SteamInstall {
-        root: PathBuf::new(),
-        packaging: Packaging::Native,
-        sandbox_home: None,
-        libraries: Vec::new(),
-        users: Vec::new(),
-        cloud_off: BTreeMap::new(),
-        cloud_unread: Default::default(),
-        compat_tools: None,
-    };
+    let none = SteamInstall::none();
+    let mut saves: BTreeMap<GameKey, Vec<SaveDir>> = BTreeMap::new();
     for game in found {
+        if !game.saves.is_empty() {
+            saves
+                .entry(game.key.clone())
+                .or_default()
+                .extend(game.saves.iter().cloned());
+        }
         let shared = game.prefix.as_ref().is_some_and(|p| prefixes[p] > 1);
         let candidates = options.manifest.map(|m| candidates(m, &game)).unwrap_or_default();
         let ctx = GameContext {
@@ -225,6 +233,7 @@ pub(super) fn scan(options: &ScanOptions<'_>, report: &mut ScanReport) {
         }
         report.games.push(detected);
     }
+    saves
 }
 
 fn folder_name(path: &Path) -> Option<&str> {

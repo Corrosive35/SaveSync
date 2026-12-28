@@ -199,6 +199,7 @@ pub(super) fn games(dirs: &LutrisDirs, home: &Path, errors: &mut FileErrors) -> 
             store_game_id: None,
             gog_id,
             lutris_slug: row.slug,
+            saves: Vec::new(),
         });
     }
     found
