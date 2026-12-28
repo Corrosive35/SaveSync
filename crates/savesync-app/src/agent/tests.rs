@@ -1376,7 +1376,8 @@ async fn the_folder_picker_starts_in_the_proton_folder_of_the_game() {
     let user = pfx.join("drive_c/users/steamuser");
     fs::create_dir_all(&user).unwrap();
     agent.rescan().await;
-    assert_eq!(agent.folder_start(Some(UNKNOWN)).await, user);
+    let start = agent.folder_start(Some(UNKNOWN)).await;
+    assert_eq!(start.canonicalize().unwrap(), user.canonicalize().unwrap());
     for key in [None, Some("steam:1"), Some("pas une clé")] {
         assert_eq!(agent.folder_start(key).await, agent.home());
     }
