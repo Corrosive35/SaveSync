@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-agent"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.2"
 dependencies = [
  "fs4",
  "keyring-core",
@@ -3845,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-app"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.2"
 dependencies = [
  "axum",
  "getrandom 0.4.3",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-cli"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.2"
 dependencies = [
  "savesync-agent",
  "savesync-core",
@@ -3881,7 +3881,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-core"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.2"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-run"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.2"
 dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
@@ -3906,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "savesync-server"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.2"
 dependencies = [
  "axum",
  "bytes",
