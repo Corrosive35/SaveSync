@@ -1,8 +1,10 @@
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 
+import { backend } from './backend';
+import { capsules, coverLoader } from './covers';
 import { hue, initial } from './format';
-import type { Tone } from './logic';
-import { capsule } from './steam';
+import { steamAppId, type Tone } from './logic';
+import type { Game } from './types';
 
 export const COLORS: Record<Tone, string> = {
   ok: '#59bf40',
@@ -22,28 +24,62 @@ export function Glyph({ tone }: { tone: Tone }) {
   );
 }
 
-export function Thumb({ name, appId, size = 40 }: { name: string; appId: number | null; size?: number }) {
-  const [failed, setFailed] = useState(false);
-  const url = failed ? null : capsule(appId);
-  const box = { width: Math.round(size * 0.67), height: size, borderRadius: 4, flex: 'none' as const };
-  if (url) {
-    return <img src={url} alt="" style={{ ...box, objectFit: 'cover' }} onError={() => setFailed(true)} />;
-  }
+const loadCover = coverLoader(async (key) => {
+  const result = await backend.cover(key);
+  return result.ok && result.data?.startsWith('data:image/') ? result.data : null;
+});
+
+interface ThumbProps {
+  game: Pick<Game, 'key' | 'name' | 'steamAppId'>;
+  size?: number;
+  /** Change à chaque ouverture du menu : une image refusée au réveil, sans réseau, est alors réessayée. */
+  opening?: number;
+}
+
+export function Thumb({ game, size = 40, opening = 0 }: ThumbProps) {
+  const turn = `${opening} ${game.key}`;
+  const [failures, setFailures] = useState<{ turn: string; urls: string[] }>({ turn, urls: [] });
+  const [cover, setCover] = useState<{ key: string; url: string } | null>(null);
+  const failed = failures.turn === turn ? failures.urls : [];
+  const fromSteam = capsules(window.appStore, steamAppId(game)).find((url) => !failed.includes(url));
+  const fromApp = cover?.key === game.key && !failed.includes(cover.url) ? cover.url : undefined;
+  const url = fromSteam ?? fromApp;
+  const wanted = fromSteam === undefined;
+
+  useEffect(() => {
+    if (!wanted) return;
+    return loadCover(game.key, (image) => setCover({ key: game.key, url: image }));
+  }, [turn, wanted]);
+
   return (
     <span
       aria-hidden="true"
       style={{
-        ...box,
+        position: 'relative',
+        overflow: 'hidden',
+        width: Math.round(size * 0.67),
+        height: size,
+        borderRadius: 4,
+        flex: 'none',
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
-        background: `hsl(${hue(name)} 48% 38%)`,
+        background: `hsl(${hue(game.name)} 48% 38%)`,
         color: '#fff',
         fontWeight: 700,
         fontSize: Math.round(size * 0.4),
       }}
     >
-      {initial(name)}
+      {initial(game.name)}
+      {url && (
+        <img
+          key={url}
+          src={url}
+          alt=""
+          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }}
+          onError={() => setFailures({ turn, urls: [...failed, url] })}
+        />
+      )}
     </span>
   );
 }

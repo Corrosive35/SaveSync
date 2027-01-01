@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { backend } from './backend';
 import { GameSheet } from './GameSheet';
-import { banner, rowLine, sections } from './logic';
+import { banner, rowLine, sections, steamAppId } from './logic';
 import { Glyph, Note, Thumb } from './parts';
 import { ReviewSheet } from './ReviewSheet';
 import { runningAppId } from './steam';
@@ -24,13 +24,20 @@ function launchInfoAlreadySeen(): boolean {
   }
 }
 
-function GameRow({ game, now, onOpen }: { game: Game; now: number; onOpen: (game: Game) => void }) {
+interface RowProps {
+  game: Game;
+  now: number;
+  opening: number;
+  onOpen: (game: Game) => void;
+}
+
+function GameRow({ game, now, opening, onOpen }: RowProps) {
   const open = () => onOpen(game);
   const warn = game.state === 'review' || game.state === 'error';
   return (
     <PanelSectionRow>
       <Field
-        icon={<Thumb name={game.name} appId={game.steamAppId} />}
+        icon={<Thumb game={game} opening={opening} />}
         label={game.name}
         description={warn ? `⚠ ${rowLine(game, now)}` : rowLine(game, now)}
         focusable
@@ -51,6 +58,7 @@ export function Panel() {
   const [note, setNote] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [launchInfoSeen, setLaunchInfoSeen] = useState(launchInfoAlreadySeen);
+  const [opening, setOpening] = useState(0);
   const alive = useRef(true);
 
   const refresh = async (withGames: boolean) => {
@@ -66,6 +74,7 @@ export function Panel() {
   useEffect(() => {
     alive.current = true;
     if (!visible) return;
+    setOpening((n) => n + 1);
     refresh(true);
     const quick = setInterval(() => refresh(false), STATUS_EVERY);
     const slow = setInterval(() => refresh(true), GAMES_EVERY);
@@ -105,7 +114,7 @@ export function Panel() {
   const open = (game: Game) => {
     const onChanged = () => refresh(true);
     if (game.state === 'review') {
-      showModal(<ReviewSheet gameKey={game.key} appId={game.steamAppId} onChanged={onChanged} />);
+      showModal(<ReviewSheet gameKey={game.key} appId={steamAppId(game)} onChanged={onChanged} />);
     } else {
       showModal(<GameSheet game={game} onChanged={onChanged} />);
     }
@@ -210,7 +219,7 @@ export function Panel() {
       {split.toCheck.length > 0 && (
         <PanelSection title={t.toCheck}>
           {split.toCheck.map((game) => (
-            <GameRow key={game.key} game={game} now={now} onOpen={open} />
+            <GameRow key={game.key} game={game} now={now} opening={opening} onOpen={open} />
           ))}
         </PanelSection>
       )}
@@ -219,7 +228,7 @@ export function Panel() {
           {games === null && <PanelSectionRow>{t.loading}</PanelSectionRow>}
           {games !== null && games.length === 0 && <PanelSectionRow>{t.noGames}</PanelSectionRow>}
           {split.recent.map((game) => (
-            <GameRow key={game.key} game={game} now={now} onOpen={open} />
+            <GameRow key={game.key} game={game} now={now} opening={opening} onOpen={open} />
           ))}
         </PanelSection>
       )}

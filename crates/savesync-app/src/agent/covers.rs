@@ -16,4 +16,11 @@ impl Agent {
             None => CoverTarget::from_key(key, name, &inner.steam_roots),
         }
     }
+
+    /// Une clé inventée ne déclenche ni lecture ni téléchargement.
+    pub async fn known_cover_target(&self, key: &GameKey) -> Option<CoverTarget> {
+        let games = self.games(false).await;
+        let game = games.iter().find(|g| &g.key == key || g.aliases.contains(key))?;
+        Some(CoverTarget::from_game(game, &self.steam_roots()))
+    }
 }

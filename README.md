@@ -140,7 +140,8 @@ En mode Jeu, un plugin [Decky Loader](https://decky.xyz) ajoute SaveSync au menu
 
 - l'état en une ligne (« ✓ Tout est sauvegardé · Tower · il y a 3 min », serveur injoignable, jeux à vérifier) et
   **Sauvegarder maintenant** ;
-- les jeux à vérifier, puis les jeux récents, avec leur jaquette Steam quand elle est disponible ;
+- les jeux à vérifier, puis les jeux récents, avec leur jaquette : celle de Steam, sinon celle que l'application
+  affiche ;
 - pour chaque jeu : **Sauvegarder maintenant**, ses 5 dernières versions avec **Restaurer** (aperçu, puis
   confirmation ; **Annuler la restauration** remet les fichiers d'avant), la version d'un autre appareil qui attend
   d'être vérifiée, et l'écran **Deux parties différentes** pour choisir celle à garder, le tout à la manette ;

@@ -131,7 +131,8 @@ In Game Mode, a [Decky Loader](https://decky.xyz) plugin adds SaveSync to the Qu
 
 - the status in one line ("✓ Tout est sauvegardé · Tower · il y a 3 min", server unreachable, games to check) and
   **Sauvegarder maintenant** (back up now);
-- the games to check, then the recent games, with their Steam artwork when available;
+- the games to check, then the recent games, with their cover art: the one from Steam, otherwise the one the
+  app shows;
 - for each game: back up now, its 5 latest versions with **Restaurer** (preview, then confirmation; **Annuler la
   restauration** puts the previous files back), the version from another device waiting to be checked, and the
   **Deux parties différentes** screen to choose which save to keep, all with the controller;

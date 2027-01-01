@@ -67,8 +67,10 @@ export function sections(games: Game[], recent: number): { toCheck: Game[]; rece
   };
 }
 
+/** Le numéro d'un jeu Steam reste connu par sa clé quand il n'est pas installé ici. */
 export function steamAppId(game: Pick<Game, 'key' | 'steamAppId'>): number | null {
-  return game.key.startsWith('steam:') && game.steamAppId !== null ? game.steamAppId : null;
+  const fromKey = /^steam:(\d+)$/.exec(game.key);
+  return game.steamAppId ?? (fromKey ? Number(fromKey[1]) : null);
 }
 
 export interface Problem {

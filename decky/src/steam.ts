@@ -1,15 +1,5 @@
 import { Router } from '@decky/ui';
 
-export function capsule(appId: number | null): string | null {
-  if (appId === null) return null;
-  try {
-    const overview = window.appStore?.GetAppOverviewByAppID(appId);
-    return overview ? window.appStore.GetVerticalCapsuleURLForApp(overview) || null : null;
-  } catch {
-    return null;
-  }
-}
-
 export function runningAppId(): number | null {
   try {
     return Router.MainRunningApp?.appid ?? null;

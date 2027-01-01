@@ -21,6 +21,7 @@ export const backend = {
   backupAll: callable<[], Result<BatchSummary>>('backup_all'),
   backupGame: callable<[key: string], Result<ActionDone>>('backup_game'),
   game: callable<[key: string], Result<GameDetail>>('game'),
+  cover: callable<[key: string], Result<string | null>>('cover'),
   plan: callable<[key: string, version: string, steamCloud: boolean], Result<Preview>>('plan'),
   apply: callable<[planId: number], Result<ActionDone>>('apply'),
   undo: callable<[key: string], Result<ActionDone>>('undo'),

@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use savesync_agent::client::{ServerAddress, ServerClient, probe};
+use savesync_agent::covers::CoverFetcher;
 use savesync_agent::detect::{Fetched, Host, LinuxDirs, MANIFEST_URL, ManifestCache, ManifestFetcher};
 use savesync_agent::engine::watch::{GameProbe, NoProbe, WatchConfig};
 use savesync_agent::state::TokenStore;
@@ -108,6 +109,17 @@ impl Deck {
         Host::Linux(LinuxDirs::under_home(&self.home, "deck"))
     }
 
+    /// `store` : adresse qui remplace le magasin Steam ; aucun test ne sort de la machine.
+    fn covers(&self, store: Option<&str>) -> Arc<Covers> {
+        let fetcher = store.map(|url| CoverFetcher::new(None).unwrap().with_endpoints(url, None));
+        Arc::new(Covers::with_fetcher(self.host(), fetcher))
+    }
+
+    fn grid(&self) -> PathBuf {
+        self.home
+            .join(".local/share/Steam/userdata/12345/config/grid/504230p.png")
+    }
+
     fn agent(&self) -> (Arc<Agent>, Arc<Recorder>) {
         let data_dir = self.root.path().join("state");
         let config = AgentConfig {
@@ -128,6 +140,8 @@ impl Deck {
 struct Reply {
     status: u16,
     body: Value,
+    head: String,
+    raw: Vec<u8>,
 }
 
 async fn call(port: u16, request: &str, token: Option<&str>, headers: &[(&str, &str)], body: Option<Value>) -> Reply {
@@ -154,12 +168,14 @@ async fn call(port: u16, request: &str, token: Option<&str>, headers: &[(&str, &
     stream.write_all(body.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8(raw).unwrap();
-    let status = text[9..12].parse().unwrap();
-    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let body = raw.split_off(end + 4);
+    let head = String::from_utf8(raw).unwrap();
     Reply {
-        status,
-        body: serde_json::from_str(body).unwrap_or(Value::Null),
+        status: head[9..12].parse().unwrap(),
+        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        head,
+        raw: body,
     }
 }
 
@@ -171,9 +187,13 @@ fn access(agent: &Agent) -> Access {
 async fn only_the_holder_of_the_private_file_gets_in() {
     let deck = Deck::new();
     let (agent, _) = deck.agent();
-    let addr = start(Arc::clone(&agent), Some(PathBuf::from("/opt/SaveSync.AppImage")))
-        .await
-        .unwrap();
+    let addr = start(
+        Arc::clone(&agent),
+        deck.covers(None),
+        Some(PathBuf::from("/opt/SaveSync.AppImage")),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         addr.ip(),
         IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -236,7 +256,7 @@ async fn only_the_holder_of_the_private_file_gets_in() {
     assert_eq!(refused.status, 413);
 
     let before = file.token.clone();
-    let again = start(Arc::clone(&agent), None).await.unwrap();
+    let again = start(Arc::clone(&agent), deck.covers(None), None).await.unwrap();
     let renewed = access(&agent);
     assert_ne!(renewed.token, before, "nouveau jeton à chaque démarrage");
     assert_eq!(renewed.port, again.port());
@@ -252,7 +272,7 @@ async fn only_the_holder_of_the_private_file_gets_in() {
 async fn a_connection_that_never_sends_its_headers_is_closed() {
     let deck = Deck::new();
     let (agent, _) = deck.agent();
-    let addr = start_with(Arc::clone(&agent), None, Duration::from_millis(300))
+    let addr = start_with(Arc::clone(&agent), deck.covers(None), None, Duration::from_millis(300))
         .await
         .unwrap();
     let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -335,7 +355,7 @@ async fn drives_the_same_agent_as_the_window() {
         Some(PairingResult::Approved { .. })
     ));
 
-    let addr = start(Arc::clone(&agent), None).await.unwrap();
+    let addr = start(Arc::clone(&agent), deck.covers(None), None).await.unwrap();
     let token = access(&agent).token;
     let port = addr.port();
     let api = async |request: &str, body: Option<Value>| call(port, request, Some(&token), &[], body).await;
@@ -413,7 +433,10 @@ async fn drives_the_same_agent_as_the_window() {
 async fn the_game_mode_sees_the_card_and_its_actions() {
     let fx = crate::agent::tests::deck_with_leftovers().await;
     let agent = Arc::clone(&fx.deck);
-    let port = start(Arc::clone(&agent), None).await.unwrap().port();
+    let port = start(Arc::clone(&agent), Deck::new().covers(None), None)
+        .await
+        .unwrap()
+        .port();
     let token = access(&agent).token;
     let api = |request: String| {
         let token = token.clone();
@@ -446,4 +469,91 @@ async fn the_game_mode_sees_the_card_and_its_actions() {
     let again = api(format!("POST /v1/games/{CELESTE}/aside/take")).await;
     assert_eq!(again.status, 422);
     assert_eq!(again.body["error"], crate::text::ASIDE_NONE);
+}
+
+const COVER: &str = "GET /v1/games/steam%3A504230/cover";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage d'essai";
+const JPEG: &[u8] = b"\xff\xd8\xff\xe0image d'essai";
+
+/// Un faux magasin Steam : ses réponses et les adresses demandées.
+async fn store(image: Option<&'static [u8]>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let app = Router::new().fallback(move |request: Request| {
+        seen.lock().unwrap().push(request.uri().path().to_owned());
+        async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            image.map_or_else(|| StatusCode::NOT_FOUND.into_response(), IntoResponse::into_response)
+        }
+    });
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cover_of_a_known_game_is_an_image_of_bounded_size() {
+    let deck = Deck::new();
+    let (agent, _) = deck.agent();
+    let (url, asked) = store(None).await;
+    let port = start(Arc::clone(&agent), deck.covers(Some(&url)), None)
+        .await
+        .unwrap()
+        .port();
+    let token = access(&agent).token;
+    let token = Some(token.as_str());
+
+    assert_eq!(call(port, COVER, None, &[], None).await.status, 401);
+    let page = [("Origin", "https://exemple.invalid")];
+    assert_eq!(call(port, COVER, token, &page, None).await.status, 403);
+    for key in ["steam%3A620", "..%2F..%2Fetc%2Fpasswd", "%2Fetc%2Fpasswd"] {
+        let refused = call(port, &format!("GET /v1/games/{key}/cover"), token, &[], None).await;
+        assert_eq!(
+            (refused.status, refused.body["error"].as_str()),
+            (422, Some(text::UNKNOWN_GAME))
+        );
+    }
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "rien n'est demandé pour un jeu inconnu"
+    );
+
+    let none = call(port, COVER, token, &[], None).await;
+    assert_eq!((none.status, none.raw.len()), (404, 0));
+    let count = asked.lock().unwrap().len();
+    write_old(&deck.grid(), b"[secret]\nmot de passe");
+    assert_eq!(call(port, COVER, token, &[], None).await.status, 404);
+    let mut huge = PNG.to_vec();
+    huge.resize(crate::covers::MAX_SENT + 1, 0);
+    write_old(&deck.grid(), &huge);
+    assert_eq!(call(port, COVER, token, &[], None).await.status, 404);
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        count,
+        "une image absente n'est pas redemandée"
+    );
+
+    write_old(&deck.grid(), PNG);
+    let found = call(port, COVER, token, &[], None).await;
+    assert_eq!((found.status, found.raw.as_slice()), (200, PNG));
+    assert!(found.head.contains("content-type: image/png"), "{}", found.head);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cover_is_downloaded_once_and_the_game_mode_waits_for_it() {
+    let deck = Deck::new();
+    let (agent, _) = deck.agent();
+    let (url, asked) = store(Some(JPEG)).await;
+    let port = start(Arc::clone(&agent), deck.covers(Some(&url)), None)
+        .await
+        .unwrap()
+        .port();
+    let token = access(&agent).token;
+    let ask = || call(port, COVER, Some(&token), &[], None);
+    let (first, second) = tokio::join!(ask(), ask());
+    for reply in [first, second, ask().await] {
+        assert_eq!((reply.status, reply.raw.as_slice()), (200, JPEG));
+    }
+    assert_eq!(*asked.lock().unwrap(), ["/504230/library_600x900.jpg"]);
 }

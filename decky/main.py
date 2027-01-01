@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import pwd
@@ -17,6 +18,7 @@ AUTOSTART_FILE = "SaveSync.desktop"
 MAX_ACCESS_SIZE = 64 * 1024
 MAX_REPLY_SIZE = 16 * 1024 * 1024
 MAX_LOG_SIZE = 1024 * 1024
+MAX_COVER_SIZE = 4 * 1024 * 1024
 STEAM_VARIABLES = (
     "DISPLAY",
     "WAYLAND_DISPLAY",
@@ -47,6 +49,10 @@ class Unavailable(Exception):
 
 class Refused(Exception):
     pass
+
+
+class Missing(Refused):
+    """Rien à cette adresse : pas d'image, ou une app plus ancienne qui ne connaît pas l'adresse."""
 
 
 def deck_user():
@@ -186,7 +192,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
 
-def request(access, method, path, body=None, timeout=10):
+def send(access, method, path, body=None, timeout=10, limit=MAX_REPLY_SIZE):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         "http://127.0.0.1:%d%s" % (access["port"], path),
@@ -196,10 +202,10 @@ def request(access, method, path, body=None, timeout=10):
     )
     try:
         with OPENER.open(req, timeout=timeout) as response:
-            raw = response.read(MAX_REPLY_SIZE + 1)
-        if len(raw) > MAX_REPLY_SIZE:
+            raw = response.read(limit + 1)
+        if len(raw) > limit:
             raise Unavailable(NO_ANSWER)
-        return json.loads(raw or b"null")
+        return raw
     except urllib.error.HTTPError as error:
         with error:
             try:
@@ -208,7 +214,8 @@ def request(access, method, path, body=None, timeout=10):
                 message = None
         if not isinstance(message, str):
             message = None
-        raise Refused(message or NO_ANSWER)
+        kind = Missing if error.code == 404 else Refused
+        raise kind(message or NO_ANSWER)
     except TimeoutError:
         raise Unavailable(TOO_LONG)
     except (urllib.error.URLError, ConnectionError, OSError) as error:
@@ -216,6 +223,30 @@ def request(access, method, path, body=None, timeout=10):
         if isinstance(reason, TimeoutError):
             raise Unavailable(TOO_LONG)
         raise Unavailable(NOT_RUNNING)
+
+
+def request(access, method, path, body=None, timeout=10):
+    return json.loads(send(access, method, path, body, timeout) or b"null")
+
+
+def image_kind(raw):
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def cover_url(access, key, timeout=30):
+    """L'image elle-même, pas son adresse : le jeton n'entre jamais dans la page de Steam."""
+    try:
+        raw = send(access, "GET", game_path(key, "/cover"), timeout=timeout, limit=MAX_COVER_SIZE)
+    except Missing:
+        return None
+    kind = image_kind(raw)
+    return kind and "data:%s;base64,%s" % (kind, base64.b64encode(raw).decode("ascii"))
 
 
 def game_path(key, suffix=""):
@@ -377,11 +408,14 @@ class Agent:
     def access(self):
         return read_access(self.access_path(self.steam_env()), self.user.pw_uid)
 
-    def call(self, method, path, body=None, timeout=10):
+    def reachable(self):
         access = self.access()
         if access is None or not app_listens(access, self.user.pw_uid):
             raise Unavailable(NOT_RUNNING)
-        return request(access, method, path, body, timeout)
+        return access
+
+    def call(self, method, path, body=None, timeout=10):
+        return request(self.reachable(), method, path, body, timeout)
 
     def executable(self, steam_env):
         access = read_access(self.access_path(steam_env), self.user.pw_uid)
@@ -456,6 +490,9 @@ class Plugin:
 
     async def game(self, key):
         return await self._run(lambda: self.agent.call("GET", game_path(key), timeout=60))
+
+    async def cover(self, key):
+        return await self._run(lambda: cover_url(self.agent.reachable(), key))
 
     async def plan(self, key, version, steam_cloud=False):
         return await self._run(

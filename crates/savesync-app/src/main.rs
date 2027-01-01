@@ -85,7 +85,8 @@ fn setup(app: &mut App, runtime: tokio::runtime::Handle, hidden: bool) -> Result
     };
     let agent = Agent::new(config, Arc::new(TauriEvents(handle.clone())), runtime)?;
     app.manage(Arc::clone(&agent));
-    app.manage(Arc::new(covers::Covers::new(Host::current()?, &agent)));
+    let covers = Arc::new(covers::Covers::new(Host::current()?, &agent));
+    app.manage(Arc::clone(&covers));
     invite::setup(app);
     let hidden = updates::setup(app, &agent, hidden);
 
@@ -112,7 +113,7 @@ fn setup(app: &mut App, runtime: tokio::runtime::Handle, hidden: bool) -> Result
     if cfg!(target_os = "linux") {
         let local = Arc::clone(&agent);
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = local_api::start(local, commands::executable()).await {
+            if let Err(error) = local_api::start(local, covers, commands::executable()).await {
                 eprintln!("Accès pour le mode Jeu indisponible : {error}");
             }
         });

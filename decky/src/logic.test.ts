@@ -125,9 +125,10 @@ describe('liste des jeux', () => {
     expect(missingNote(null, null)).toBe('Sauvegarde introuvable sur cet appareil.');
   });
 
-  it("ne propose l'option de lancement qu'aux jeux Steam", () => {
-    expect(steamAppId(game())).toBe(1145360);
-    expect(steamAppId(game({ key: 'nonsteam:hades', steamAppId: 3_000_000_000 }))).toBeNull();
+  it('retrouve le numéro Steam dans la clé quand il manque', () => {
+    expect(steamAppId(game({ key: 'nonsteam:hades', steamAppId: 3_000_000_000 }))).toBe(3_000_000_000);
+    expect(steamAppId(game({ key: 'steam:504230', steamAppId: null }))).toBe(504230);
+    expect(steamAppId(game({ key: 'nonsteam:620', steamAppId: null }))).toBeNull();
   });
 });
 

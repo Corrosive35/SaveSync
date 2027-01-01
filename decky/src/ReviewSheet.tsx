@@ -73,7 +73,7 @@ export function ReviewSheet({ gameKey, appId, onChanged, closeModal }: Props) {
         {!review && !error && <p>{t.loading}</p>}
         {review && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-            <Thumb name={review.name} appId={appId} size={48} />
+            <Thumb game={{ key: gameKey, name: review.name, steamAppId: appId }} size={48} />
             <div>
               <div style={{ fontSize: 18, fontWeight: 600 }}>{review.name}</div>
               <div style={{ opacity: 0.8 }}>

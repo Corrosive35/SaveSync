@@ -13,7 +13,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { dayAndTime, fileCounts, relativeTime, versionDate } from './format';
 import { backend } from './backend';
-import { asideParagraph, forgetBody, missingNote, placeLines, rowLine } from './logic';
+import { asideParagraph, forgetBody, missingNote, placeLines, rowLine, steamAppId } from './logic';
 import { Note, Thumb } from './parts';
 import { ReviewSheet } from './ReviewSheet';
 import { syncLaunchOptions } from './launch';
@@ -234,7 +234,7 @@ export function GameSheet({ game, onChanged, closeModal }: Props) {
     showModal(
       <ReviewSheet
         gameKey={game.key}
-        appId={game.steamAppId}
+        appId={steamAppId(game)}
         onChanged={() => {
           onChanged();
           load();
@@ -253,7 +253,7 @@ export function GameSheet({ game, onChanged, closeModal }: Props) {
     <ModalRoot closeModal={closeModal} onCancel={closeModal}>
       <DialogHeader>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <Thumb name={game.name} appId={game.steamAppId} size={48} />
+          <Thumb game={game} size={48} />
           <div>
             <div>{game.name}</div>
             <div style={{ fontSize: 14, opacity: 0.7, textTransform: 'none' }}>{line}</div>

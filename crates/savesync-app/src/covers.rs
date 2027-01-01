@@ -1,8 +1,8 @@
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use savesync_agent::covers::{self, Cover, CoverCache, CoverFetcher, Fetched, LauncherArt};
+use savesync_agent::covers::{self, Cover, CoverCache, CoverFetcher, CoverTarget, Fetched, LauncherArt};
 use savesync_agent::detect::Host;
 use savesync_core::GameKey;
 use serde::Serialize;
@@ -18,6 +18,9 @@ const STEAMGRIDDB_KEY: &str = "app.steamgriddb_key";
 const ART_MAX_AGE: Duration = Duration::from_secs(300);
 const MAX_KEY_LEN: usize = 128;
 const MAX_NAME_CHARS: usize = 200;
+/// Une jaquette fait quelques centaines de Ko ; au-delà, elle encombrerait le menu du mode Jeu pour une vignette.
+pub const MAX_SENT: usize = 4 << 20;
+const MAX_WAIT: Duration = Duration::from_secs(20);
 
 pub struct Covers {
     host: Host,
@@ -40,14 +43,24 @@ struct CoverReady {
     key: String,
 }
 
+enum Lookup {
+    Image(Vec<u8>, &'static str),
+    Download,
+    Nothing,
+}
+
 impl Covers {
     pub fn new(host: Host, agent: &Agent) -> Self {
         let key: Option<String> = settings::get(agent.state(), STEAMGRIDDB_KEY);
+        Self::with_fetcher(host, CoverFetcher::new(key).ok())
+    }
+
+    pub fn with_fetcher(host: Host, fetcher: Option<CoverFetcher>) -> Self {
         Self {
             cache: CoverCache::new(host.cache_dir().join("covers")),
             host,
             art: Mutex::new(None),
-            fetcher: Mutex::new(CoverFetcher::new(key).ok()),
+            fetcher: Mutex::new(fetcher),
             pending: Mutex::new(HashSet::new()),
             downloads: Semaphore::new(3),
         }
@@ -67,6 +80,63 @@ impl Covers {
 
     fn fetcher(&self) -> Option<CoverFetcher> {
         self.fetcher.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn pending(&self) -> MutexGuard<'_, HashSet<GameKey>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn lookup(self: &Arc<Self>, target: &CoverTarget) -> Lookup {
+        let (this, target) = (Arc::clone(self), target.clone());
+        let found = tokio::task::spawn_blocking(move || {
+            match covers::resolve(&target, &this.art(), &this.cache, this.fetcher().as_ref()) {
+                Cover::File(path) => {
+                    covers::read_image(&path).map_or(Lookup::Nothing, |(bytes, mime)| Lookup::Image(bytes, mime))
+                }
+                Cover::Download => Lookup::Download,
+                Cover::None => Lookup::Nothing,
+            }
+        });
+        found.await.unwrap_or(Lookup::Nothing)
+    }
+
+    /// Vrai si l'image est arrivée. Un seul téléchargement à la fois par jeu : les autres demandes l'attendent.
+    async fn fetch(&self, target: &CoverTarget) -> bool {
+        if !self.pending().insert(target.key.clone()) {
+            while self.pending().contains(&target.key) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            return self.cache.get(&target.key).is_some();
+        }
+        let fetched = match (self.downloads.acquire().await, self.fetcher()) {
+            (Ok(_permit), Some(fetcher)) => fetcher.fetch(target, &self.cache).await,
+            _ => Ok(Fetched::Missing),
+        };
+        self.pending().remove(&target.key);
+        match fetched {
+            Ok(fetched) => fetched == Fetched::Stored,
+            Err(error) => {
+                eprintln!("Jaquette de « {} » non téléchargée : {error}", target.name);
+                false
+            }
+        }
+    }
+
+    /// Le mode Jeu ne reçoit pas d'événement : sa demande attend le téléchargement, qui continue si elle abandonne.
+    pub async fn image(self: &Arc<Self>, target: CoverTarget) -> Option<(Vec<u8>, &'static str)> {
+        let mut found = self.lookup(&target).await;
+        if matches!(found, Lookup::Download) {
+            let (this, wanted) = (Arc::clone(self), target.clone());
+            let fetching = tokio::spawn(async move { this.fetch(&wanted).await });
+            if !matches!(tokio::time::timeout(MAX_WAIT, fetching).await, Ok(Ok(true))) {
+                return None;
+            }
+            found = self.lookup(&target).await;
+        }
+        match found {
+            Lookup::Image(bytes, mime) if bytes.len() <= MAX_SENT => Some((bytes, mime)),
+            _ => None,
+        }
     }
 }
 
@@ -125,60 +195,29 @@ async fn answer<R: Runtime>(app: &AppHandle<R>, uri: &tauri::http::Uri) -> Respo
         .take(MAX_NAME_CHARS)
         .collect();
     let target = agent.cover_target(&key, &name);
-    let covers = Arc::clone(&covers);
-    let lookup = Arc::clone(&covers);
-    let found = tokio::task::spawn_blocking(move || {
-        let fetcher = lookup.fetcher();
-        match covers::resolve(&target, &lookup.art(), &lookup.cache, fetcher.as_ref()) {
-            Cover::File(path) => Ok(covers::read_image(&path)),
-            other => Err((other, target)),
-        }
-    })
-    .await;
-    match found {
-        Ok(Ok(Some((bytes, mime)))) => Response::builder()
+    match covers.lookup(&target).await {
+        Lookup::Image(bytes, mime) => Response::builder()
             .header(header::CONTENT_TYPE, mime)
             .header(header::CACHE_CONTROL, "no-cache")
             .body(bytes)
             .unwrap_or_else(|_| empty(StatusCode::INTERNAL_SERVER_ERROR)),
-        Ok(Err((Cover::Download, target))) => {
-            download(app.clone(), covers, target);
+        Lookup::Download => {
+            download(app.clone(), Arc::clone(&covers), target);
             empty(StatusCode::NOT_FOUND)
         }
-        _ => empty(StatusCode::NOT_FOUND),
+        Lookup::Nothing => empty(StatusCode::NOT_FOUND),
     }
 }
 
-fn download<R: Runtime>(app: AppHandle<R>, covers: Arc<Covers>, target: covers::CoverTarget) {
-    if !covers
-        .pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(target.key.clone())
-    {
-        return;
-    }
+fn download<R: Runtime>(app: AppHandle<R>, covers: Arc<Covers>, target: CoverTarget) {
     tauri::async_runtime::spawn(async move {
-        let fetched = match (covers.downloads.acquire().await, covers.fetcher()) {
-            (Ok(_permit), Some(fetcher)) => fetcher.fetch(&target, &covers.cache).await,
-            _ => Ok(Fetched::Missing),
-        };
-        covers
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&target.key);
-        match fetched {
-            Ok(Fetched::Stored) => {
-                let _ = app.emit(
-                    "cover-ready",
-                    CoverReady {
-                        key: target.key.to_string(),
-                    },
-                );
-            }
-            Ok(Fetched::Missing) => {}
-            Err(error) => eprintln!("Jaquette de « {} » non téléchargée : {error}", target.name),
+        if covers.fetch(&target).await {
+            let _ = app.emit(
+                "cover-ready",
+                CoverReady {
+                    key: target.key.to_string(),
+                },
+            );
         }
     });
 }

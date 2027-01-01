@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib.util
 import json
 import logging
@@ -40,6 +41,7 @@ def write(path, text, mode=0o600):
 class FakeAgent(BaseHTTPRequestHandler):
     seen = []
     redirect = None
+    covers = {}
 
     def log_message(self, *args):
         pass
@@ -60,6 +62,13 @@ class FakeAgent(BaseHTTPRequestHandler):
             return self.reply(401, {"error": "Accès refusé."})
         if self.path == "/v1/status":
             return self.reply(200, {"health": "up_to_date"})
+        if self.path in FakeAgent.covers:
+            raw = FakeAgent.covers[self.path]
+            self.send_response(404 if raw is None else 200)
+            self.send_header("Content-Length", str(len(raw or b"")))
+            self.end_headers()
+            self.wfile.write(raw or b"")
+            return None
         if self.path == "/v1/redirect" and FakeAgent.redirect:
             self.send_response(302)
             self.send_header("Location", FakeAgent.redirect)
@@ -157,6 +166,33 @@ class Requests(unittest.TestCase):
             backend.request(self.access, "POST", backend.game_path("steam:1", "/plan"),
                             backend.version_body("01J", True), timeout=5)
         self.assertEqual(FakeAgent.seen[-1][3], {"version": "01J", "steamCloud": True})
+
+    def test_a_cover_is_relayed_as_an_image_without_the_token(self):
+        png = b"\x89PNG\r\n\x1a\nimage"
+        FakeAgent.covers = {
+            "/v1/games/steam%3A1/cover": png,
+            "/v1/games/steam%3A2/cover": b"[secret]",
+            "/v1/games/steam%3A3/cover": png + b"x" * backend.MAX_COVER_SIZE,
+            "/v1/games/steam%3A4/cover": None,
+        }
+        url = backend.cover_url(self.access, "steam:1", timeout=5)
+        self.assertEqual(url, "data:image/png;base64," + base64.b64encode(png).decode("ascii"))
+        self.assertNotIn(TOKEN, url)
+        self.assertEqual(FakeAgent.seen[-1][2]["Authorization"], "Bearer " + TOKEN)
+        self.assertIsNone(backend.cover_url(self.access, "steam:2", timeout=5), "pas une image")
+        with self.assertRaises(backend.Unavailable):
+            backend.cover_url(self.access, "steam:3", timeout=5)
+        self.assertIsNone(backend.cover_url(self.access, "steam:4", timeout=5), "aucune image, ou app plus ancienne")
+        for bad in ("steam:5", None, "x" * 300):
+            with self.assertRaises(backend.Refused) as refused:
+                backend.cover_url(self.access, bad, timeout=5)
+            self.assertEqual(str(refused.exception), "Jeu inconnu.")
+
+    def test_formats_are_read_from_the_content(self):
+        self.assertEqual(backend.image_kind(b"\xff\xd8\xff\xe0"), "image/jpeg")
+        self.assertEqual(backend.image_kind(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp")
+        for other in (b"", b"<svg/>", b"RIFF\0\0\0\0WAVEfmt ", b"GIF89a"):
+            self.assertIsNone(backend.image_kind(other))
 
     def test_a_redirect_never_carries_the_token_elsewhere(self):
         stolen = []

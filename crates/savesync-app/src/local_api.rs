@@ -9,7 +9,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 
 use crate::agent::Agent;
 use crate::agent::launch_options::{CurrentOption, DeckPlan, LaunchOptionsView, PlannedOption};
+use crate::covers::Covers;
 use crate::status::StatusView;
 use crate::view::{
     ActionDone, AsideView, BatchSummary, GameRow, LastRestoreView, PlaceView, PreviewView, RetrievedView, ReviewView,
@@ -123,12 +124,13 @@ struct VersionChoice {
 }
 
 /// Le port est choisi par le système : seul le fichier d'accès, privé, permet de le joindre.
-pub async fn start(agent: Arc<Agent>, executable: Option<PathBuf>) -> io::Result<SocketAddr> {
-    start_with(agent, executable, HEADER_TIMEOUT).await
+pub async fn start(agent: Arc<Agent>, covers: Arc<Covers>, executable: Option<PathBuf>) -> io::Result<SocketAddr> {
+    start_with(agent, covers, executable, HEADER_TIMEOUT).await
 }
 
 async fn start_with(
     agent: Arc<Agent>,
+    covers: Arc<Covers>,
     executable: Option<PathBuf>,
     header_timeout: Duration,
 ) -> io::Result<SocketAddr> {
@@ -151,7 +153,7 @@ async fn start_with(
             format!("localhost:{}", addr.port()),
         ],
     });
-    tokio::spawn(serve(listener, router(agent, guard), header_timeout));
+    tokio::spawn(serve(listener, router(agent, covers, guard), header_timeout));
     Ok(addr)
 }
 
@@ -177,12 +179,13 @@ async fn serve(listener: TcpListener, app: Router, header_timeout: Duration) {
     }
 }
 
-fn router(agent: Arc<Agent>, guard: Arc<Guard>) -> Router {
+fn router(agent: Arc<Agent>, covers: Arc<Covers>, guard: Arc<Guard>) -> Router {
     Router::new()
         .route("/v1/status", get(status))
         .route("/v1/games", get(games))
         .route("/v1/backup", post(backup_all))
         .route("/v1/games/{key}", get(game))
+        .route("/v1/games/{key}/cover", get(cover).layer(Extension(covers)))
         .route("/v1/games/{key}/backup", post(backup_game))
         .route("/v1/games/{key}/plan", post(plan))
         .route("/v1/games/{key}/undo", post(undo))
@@ -335,6 +338,25 @@ async fn game(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) ->
         pending_from: detail.pending_from,
         to_confirm: detail.to_confirm,
     }))
+}
+
+/// 404 sans image, comme une app plus ancienne qui n'a pas cette adresse : le plugin garde alors sa vignette.
+async fn cover(
+    State(agent): State<Arc<Agent>>,
+    Extension(covers): Extension<Arc<Covers>>,
+    Segment(key): Segment<String>,
+) -> Response {
+    let target = match key.parse() {
+        Ok(key) => agent.known_cover_target(&key).await,
+        Err(_) => None,
+    };
+    let Some(target) = target else {
+        return Refusal(StatusCode::UNPROCESSABLE_ENTITY, crate::text::UNKNOWN_GAME.into()).into_response();
+    };
+    match covers.image(target).await {
+        Some((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn backup_game(State(agent): State<Arc<Agent>>, Segment(key): Segment<String>) -> Reply<ActionDone> {
