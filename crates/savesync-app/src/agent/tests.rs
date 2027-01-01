@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use savesync_agent::client::{ServerAddress, ServerClient, probe};
-use savesync_agent::detect::{Fetched, LinuxDirs, ManifestFetcher};
+use savesync_agent::detect::{Fetched, LinuxDirs, ManifestFetcher, observed};
 use savesync_agent::engine::ARCHIVE_LABEL;
 use savesync_agent::engine::watch::NoProbe;
 use savesync_agent::sync::{Checker, Syncer, note_installed};
@@ -553,10 +553,13 @@ async fn another_device_saves_are_retrieved_and_two_games_resolved() {
 
     write_old(&pc_fixture.save(), b"chapitre 2");
     pc.backup_game(CELESTE).await.unwrap();
+    let key: GameKey = CELESTE.parse().unwrap();
+    // Sans lire la save : sous Windows, elle passerait pour utilisée par un autre programme.
     wait_for("récupération automatique", || {
-        (fs::read(deck_fixture.save()).unwrap() == b"chapitre 2").then_some(())
+        deck.state().last_retrieval(&key).unwrap()
     })
     .await;
+    assert_eq!(fs::read(deck_fixture.save()).unwrap(), b"chapitre 2");
     assert!(
         deck_events.notes.lock().unwrap().is_empty(),
         "une récupération réussie ne dérange personne"
@@ -794,6 +797,31 @@ async fn a_stopped_watch_no_longer_counts_as_a_live_stream() {
         refresh_pause(&agent.lock()),
         REFRESH_ONLINE,
         "un nouveau serveur sans flux d'événements est relu toutes les 5 min"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_possible_folder_is_announced_unless_notifications_are_off() {
+    let fixture = Fixture::new();
+    let events = Arc::new(Recorder::default());
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::clone(&events) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    let suggested = || WatchEvent::Suggested {
+        game: UNKNOWN.parse().unwrap(),
+        name: "Sans Règle".into(),
+    };
+    settings::set(agent.state(), settings::NOTIFICATIONS, &NotifyMode::None).unwrap();
+    agent.on_watch_event(suggested());
+    assert!(events.notes.lock().unwrap().is_empty());
+    settings::set(agent.state(), settings::NOTIFICATIONS, &NotifyMode::Problems).unwrap();
+    agent.on_watch_event(suggested());
+    assert_eq!(
+        *events.notes.lock().unwrap(),
+        ["SaveSync a peut-être trouvé les sauvegardes de « Sans Règle » : ouvrez l'app pour vérifier."]
     );
 }
 
@@ -1290,10 +1318,10 @@ async fn a_game_without_saves_gets_its_folder_and_loses_it_without_losing_versio
         .unwrap_err();
     assert!(refused.starts_with("Ce dossier ne convient pas"), "{refused}");
     let used = fixture.save().parent().unwrap().display().to_string();
-    let refused = agent.choose_folder(UNKNOWN, &used).await.unwrap_err();
+    let refused = agent.choose_folder(UNKNOWN, &used, None).await.unwrap_err();
     assert_eq!(refused, "Ce dossier est déjà sauvegardé pour « Celeste ».");
 
-    let done = agent.choose_folder(UNKNOWN, &text).await.unwrap();
+    let done = agent.choose_folder(UNKNOWN, &text, None).await.unwrap();
     assert_eq!(done.message, text::folder_saved("Sans Règle"));
     let detail = agent.game_detail(UNKNOWN).await.unwrap();
     assert_eq!((detail.version_count, detail.untracked), (Some(1), None));
@@ -1305,7 +1333,7 @@ async fn a_game_without_saves_gets_its_folder_and_loses_it_without_losing_versio
     let second = fixture.home.join(".config/Petit Studio");
     fs::create_dir_all(&second).unwrap();
     let done = agent
-        .choose_folder(UNKNOWN, &second.display().to_string())
+        .choose_folder(UNKNOWN, &second.display().to_string(), None)
         .await
         .unwrap();
     assert_eq!(done.message, text::folder_empty("Sans Règle"));
@@ -1335,6 +1363,238 @@ async fn a_game_without_saves_gets_its_folder_and_loses_it_without_losing_versio
     assert!(notes.iter().all(|n| !n.contains("ne trouve plus")), "{notes:?}");
 }
 
+/// Une partie de dix minutes, finie il y a cinq minutes, qui a écrit ces fichiers.
+async fn play(agent: &Agent, written: &[PathBuf]) {
+    let now = SystemTime::now();
+    let ago = |minutes: u64| now - Duration::from_secs(minutes * 60);
+    for path in written {
+        write_old(path, b"partie");
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(ago(8)).unwrap();
+    }
+    let games = agent.games(true).await;
+    let game = games.iter().find(|g| g.key.to_string() == UNKNOWN).unwrap();
+    let (state, host) = (agent.state(), &agent.host);
+    let walked = observed::walk(state, host, game, ago(15), ago(5), ago(5), Default::default());
+    observed::record_part(state, &game.key, walked, ago(5)).unwrap();
+    let announced = observed::second_look(state, host, &games, &|_| false, now).unwrap();
+    assert_eq!(announced.len(), 1);
+    agent.rescan().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_changed_during_a_part_are_offered_then_leave_the_list_once_one_is_chosen() {
+    let fixture = Fixture::new();
+    unknown_game(&fixture);
+    let server = start_server(&fixture.root.path().join("server"), None).await;
+    let (agent, _) = linked_agent(&fixture, &server, "PC Salon").await;
+    agent.first_run().await.unwrap();
+    agent.finish_first_run().unwrap();
+    let before = agent.suggested_folders(UNKNOWN).await.unwrap();
+    assert!(before.folders.is_empty() && before.watched && before.from_steam && !before.found_nothing);
+    assert!(
+        !agent.suggested_folders(CELESTE).await.unwrap().watched,
+        "déjà sauvegardé"
+    );
+
+    let data = fixture.home.join(".local/share");
+    play(
+        &agent,
+        &[data.join("Petit Studio/Carnet/a.sav"), data.join("Moteur/etat.dat")],
+    )
+    .await;
+    let dashboard = agent.dashboard().await;
+    let row = &dashboard.untracked[0];
+    assert_eq!((row.key.as_str(), row.suggested), (UNKNOWN, true));
+    assert_eq!(row.reason, text::REASON_SUGGESTED);
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert!(detail.suggested);
+    assert_eq!(detail.untracked.as_deref(), Some(text::REASON_SUGGESTED));
+
+    let found = agent.suggested_folders(UNKNOWN).await.unwrap().folders;
+    let mut shorts: Vec<String> = found.iter().map(|f| f.short.replace('\\', "/")).collect();
+    shorts.sort();
+    assert_eq!(shorts, ["Moteur", "Petit Studio/Carnet"]);
+    let wanted = found.iter().find(|f| f.short.ends_with("Carnet")).unwrap();
+    let preview = agent.check_folder(UNKNOWN, &wanted.folder).await.unwrap();
+    assert_eq!((preview.files, preview.names), (1, vec!["a.sav".to_owned()]));
+
+    agent.choose_folder(UNKNOWN, &wanted.folder, None).await.unwrap();
+    assert!(agent.suggested_folders(UNKNOWN).await.unwrap().folders.is_empty());
+    let dashboard = agent.dashboard().await;
+    let row = dashboard.games.iter().find(|r| r.key == UNKNOWN).unwrap();
+    assert_eq!((row.state, row.message.as_deref()), (RowState::Ok, None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_named_after_the_game_is_offered_but_never_saved_alone() {
+    let fixture = Fixture::new();
+    let folder = unknown_game(&fixture);
+    let server = start_server(&fixture.root.path().join("server"), None).await;
+    let (agent, _) = linked_agent(&fixture, &server, "PC Salon").await;
+    agent.first_run().await.unwrap();
+    agent.finish_first_run().unwrap();
+
+    play(&agent, &[folder.join("a.sav")]).await;
+    agent.backup_all().await.unwrap();
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert!(detail.suggested && detail.to_confirm.is_empty() && detail.locations.is_empty());
+    assert_eq!(detail.version_count, None, "rien n'est envoyé sans un choix");
+    assert_eq!(agent.suggested_folders(UNKNOWN).await.unwrap().folders.len(), 1);
+}
+
+/// Deviné d'après les noms que Unity laisse dans le dossier du jeu.
+fn guessed_game(fixture: &Fixture) -> PathBuf {
+    unknown_game(fixture);
+    let info = fixture.steam.join("steamapps/common/Sans Regle/jeu_Data/app.info");
+    write_old(&info, b"Petit Studio\nPetit Jeu");
+    let save = fixture.home.join(".config/unity3d/Petit Studio/Petit Jeu/slot1.sav");
+    write_old(&save, b"partie");
+    save
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_place_stops_alone_and_another_folder_can_be_chosen() {
+    let fixture = Fixture::new();
+    let save = guessed_game(&fixture);
+    let other = save.with_file_name("private.dat");
+    write_old(&other, b"autre");
+    let server = start_server(&fixture.root.path().join("server"), None).await;
+    let (agent, events) = linked_agent(&fixture, &server, "PC Salon").await;
+    agent.first_run().await.unwrap();
+    agent.backup_all().await.unwrap();
+    agent.finish_first_run().unwrap();
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert_eq!((detail.version_count, detail.untracked.as_deref()), (Some(1), None));
+    assert!(
+        detail
+            .to_confirm
+            .iter()
+            .all(|p| p.found_here && p.device_name.is_none())
+    );
+    let place = |ext: &str| detail.to_confirm.iter().find(|p| p.path.ends_with(ext)).unwrap();
+    let (sav, dat) = (place("*.sav").pattern.clone(), place("*.dat").pattern.clone());
+
+    let done = agent.refuse_place(UNKNOWN, &dat).await.unwrap();
+    assert_eq!(done.message, text::PLACE_REFUSED);
+    assert_eq!(agent.refuse_place(UNKNOWN, &dat).await.unwrap_err(), text::PLACE_GONE);
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert_eq!(detail.locations.len(), 1, "{:?}", detail.locations);
+    assert!(detail.resumed.is_empty(), "{:?}", detail.resumed);
+    assert_eq!(detail.to_confirm[0].pattern, sav, "l'autre carte reste");
+
+    agent.refuse_place(UNKNOWN, &sav).await.unwrap();
+    write_old(&save, b"partie suivante");
+    for _ in 0..3 {
+        agent.scan_now();
+        agent.rescan().await;
+        agent.backup_all().await.unwrap();
+    }
+    let dashboard = agent.dashboard().await;
+    let row = dashboard.untracked.iter().find(|r| r.key == UNKNOWN).unwrap();
+    assert!(row.can_choose && !row.suggested);
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert!(detail.to_confirm.is_empty() && detail.locations.is_empty());
+    assert_eq!(
+        detail.version_count,
+        Some(1),
+        "la version envoyée reste, aucune ne suit"
+    );
+    assert_eq!(fs::read(&save).unwrap(), b"partie suivante");
+    let notes = events.notes.lock().unwrap().clone();
+    assert!(notes.iter().all(|n| !n.contains("ne trouve plus")), "{notes:?}");
+
+    let good = fixture.home.join(".local/share/Bon Dossier");
+    write_old(&good.join("a.sav"), b"la bonne partie");
+    agent
+        .choose_folder(UNKNOWN, &good.display().to_string(), None)
+        .await
+        .unwrap();
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert_eq!((detail.version_count, detail.untracked.as_deref()), (Some(2), None));
+    assert_eq!(detail.locations.len(), 1, "{:?}", detail.locations);
+    assert!(agent.dashboard().await.games.iter().any(|r| r.key == UNKNOWN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_folder_only_replaces_the_place_it_was_asked_from() {
+    let good = |fixture: &Fixture| {
+        let folder = fixture.home.join(".local/share/Bon Dossier");
+        write_old(&folder.join("a.sav"), b"la bonne partie");
+        folder.display().to_string()
+    };
+    for replaces in [false, true] {
+        let fixture = Fixture::new();
+        let save = guessed_game(&fixture);
+        write_old(&save.with_file_name("private.dat"), b"autre");
+        let agent = Agent::new(
+            fixture.config(),
+            Arc::new(Recorder::default()) as Arc<dyn Events>,
+            Handle::current(),
+        )
+        .unwrap();
+        let places = agent.game_detail(UNKNOWN).await.unwrap().to_confirm;
+        assert_eq!(places.len(), 2, "{places:?}");
+        let dat = places.iter().find(|p| p.path.ends_with("*.dat")).unwrap();
+        let replaced = replaces.then_some(dat.pattern.as_str());
+        agent.choose_folder(UNKNOWN, &good(&fixture), replaced).await.unwrap();
+        let detail = agent.game_detail(UNKNOWN).await.unwrap();
+        let kept = detail.locations.iter().any(|l| l.path.ends_with("private.dat"));
+        assert_eq!(kept, !replaces, "{:?}", detail.locations);
+        for name in ["slot1.sav", "a.sav"] {
+            assert!(detail.locations.iter().any(|l| l.path.ends_with(name)), "{name}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_place_known_later_by_the_manifest_is_announced() {
+    let fixture = Fixture::new();
+    guessed_game(&fixture);
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::new(Recorder::default()) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    let place = agent.game_detail(UNKNOWN).await.unwrap().to_confirm.remove(0);
+    agent.refuse_place(UNKNOWN, &place.pattern).await.unwrap();
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert!(detail.locations.is_empty() && detail.resumed.is_empty());
+
+    let yaml = "Sans Règle:\n  files:\n    \"<xdgConfig>/unity3d/Petit Studio/Petit Jeu\":\n      tags:\n        - save\n  \
+                steam:\n    id: 700009\n";
+    let manifest = Manifest::from_yaml(yaml.as_bytes()).unwrap().manifest;
+    *agent.manifest.write().unwrap() = Some(Arc::new(manifest));
+    agent.rescan().await;
+    let detail = agent.game_detail(UNKNOWN).await.unwrap();
+    assert_eq!(detail.locations.len(), 1, "{:?}", detail.locations);
+    assert_eq!(detail.resumed, [place.path]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_waits_for_the_backup_in_progress() {
+    let fixture = Fixture::new();
+    guessed_game(&fixture);
+    let agent = Agent::new(
+        fixture.config(),
+        Arc::new(Recorder::default()) as Arc<dyn Events>,
+        Handle::current(),
+    )
+    .unwrap();
+    let pattern = agent.game_detail(UNKNOWN).await.unwrap().to_confirm[0].pattern.clone();
+    let key: GameKey = UNKNOWN.parse().unwrap();
+    let lock = agent.state().try_lock_game(&key).unwrap().unwrap();
+    let asked = {
+        let (agent, pattern) = (Arc::clone(&agent), pattern.clone());
+        tokio::spawn(async move { agent.refuse_place(UNKNOWN, &pattern).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!asked.is_finished());
+    drop(lock);
+    assert_eq!(asked.await.unwrap().unwrap().message, text::PLACE_REFUSED);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn withdrawing_a_folder_that_savesync_knows_says_it_is_still_saved() {
     let fixture = Fixture::new();
@@ -1345,11 +1605,11 @@ async fn withdrawing_a_folder_that_savesync_knows_says_it_is_still_saved() {
     )
     .unwrap();
     let known = fixture.save().parent().unwrap().to_path_buf();
-    let refused = agent.choose_folder(CELESTE, &known.display().to_string()).await;
+    let refused = agent.choose_folder(CELESTE, &known.display().to_string(), None).await;
     assert_eq!(refused.unwrap_err(), "Ce dossier est déjà sauvegardé pour ce jeu.");
 
     let around = known.parent().unwrap().display().to_string();
-    agent.choose_folder(CELESTE, &around).await.unwrap();
+    agent.choose_folder(CELESTE, &around, None).await.unwrap();
     let detail = agent.game_detail(CELESTE).await.unwrap();
     assert!(detail.chosen[0].kept, "l'avertissement précède la confirmation");
     let done = agent.withdraw_folder(CELESTE, &detail.chosen[0].pattern).await.unwrap();
@@ -1397,7 +1657,9 @@ async fn a_chosen_folder_receives_the_part_of_the_server_or_keeps_both() {
     let folder = unknown_game(&pc_fixture);
     write_old(&folder.join("a.sav"), b"partie du PC");
     let pc = start(&pc_fixture, "PC Salon").await;
-    pc.choose_folder(UNKNOWN, &folder.display().to_string()).await.unwrap();
+    pc.choose_folder(UNKNOWN, &folder.display().to_string(), None)
+        .await
+        .unwrap();
 
     let empty_fixture = Fixture::new();
     let folder = unknown_game(&empty_fixture);
@@ -1406,7 +1668,7 @@ async fn a_chosen_folder_receives_the_part_of_the_server_or_keeps_both() {
     let text = folder.display().to_string();
     let preview = empty.check_folder(UNKNOWN, &text).await.unwrap();
     assert_eq!((preview.files, preview.on_server), (0, true));
-    let done = empty.choose_folder(UNKNOWN, &text).await.unwrap();
+    let done = empty.choose_folder(UNKNOWN, &text, None).await.unwrap();
     assert_eq!(done.message, text::associated_restored("Sans Règle"));
     assert_eq!(fs::read(folder.join("a.sav")).unwrap(), b"partie du PC");
 
@@ -1415,7 +1677,7 @@ async fn a_chosen_folder_receives_the_part_of_the_server_or_keeps_both() {
     write_old(&folder.join("a.sav"), b"une autre partie");
     let other = start(&other_fixture, "Steam Deck").await;
     let done = other
-        .choose_folder(UNKNOWN, &folder.display().to_string())
+        .choose_folder(UNKNOWN, &folder.display().to_string(), None)
         .await
         .unwrap();
     assert_eq!(done.message, text::associated_both("Sans Règle"));

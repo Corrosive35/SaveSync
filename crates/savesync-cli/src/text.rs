@@ -1,8 +1,11 @@
+use std::time::UNIX_EPOCH;
+
+use savesync_agent::detect::observed::Suggestion;
 use savesync_agent::engine::{BackupOutcome, SentVersion, SkipReason};
 use savesync_agent::launch::{describe, hold_text};
 use savesync_agent::restore::{Blocker, NewDeviceOverview, OverviewStatus};
 use savesync_agent::sync::SyncOutcome;
-use savesync_core::{SnapshotReason, UnixMillis};
+use savesync_core::{GameKey, SnapshotReason, UnixMillis};
 
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["o", "Ko", "Mo", "Go"];
@@ -37,6 +40,78 @@ pub fn agreed(count: usize, one: &str, many: &str, participle: &str) -> String {
 
 pub fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count > 1 { many } else { one })
+}
+
+pub fn suggestions(game: &GameKey, found: &[Suggestion]) -> String {
+    let mut lines = vec![
+        "Dossiers modifiés pendant que ce jeu était ouvert. Pour en choisir un, tapez la commande qui le suit :"
+            .to_owned(),
+    ];
+    for suggestion in found {
+        let modified = suggestion
+            .modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
+        lines.push(format!(
+            "  {} ({}, {})",
+            plain(&suggestion.folder.display().to_string()),
+            plural(suggestion.files, "fichier modifié", "fichiers modifiés"),
+            ago(UnixMillis(modified))
+        ));
+        let folder = pasted(&suggestion.folder.display().to_string());
+        lines.push(format!("    savesync folder {game} {folder}"));
+    }
+    lines.join("\n")
+}
+
+pub fn guessed(game: &GameKey, path: &str) -> String {
+    format!(
+        "Emplacement deviné par SaveSync, sauvegardé dès que possible :\n  {}\n    Si ce n'est pas le bon : savesync folder \
+         {game} --remove {}",
+        plain(path),
+        pasted(path)
+    )
+}
+
+pub fn no_folder(found_nothing: bool, from_steam: bool, windows: bool) -> String {
+    if found_nothing {
+        let places = if windows {
+            "dans ProgramData et dans les dossiers publics (Users\\Public)"
+        } else {
+            "puis dans les dossiers cachés de votre dossier personnel"
+        };
+        return format!(
+            "SaveSync n'a rien trouvé après votre dernière partie. Choisissez le dossier vous-même : regardez dans celui \
+             du jeu, {places}."
+        );
+    }
+    let steam = if from_steam { " depuis Steam" } else { "" };
+    format!(
+        "Vous ne savez pas où chercher ? Laissez ouverte l'app SaveSync, ou `savesync watch`. Lancez le jeu{steam}, \
+         sauvegardez, fermez-le, puis relancez cette commande quelques minutes après : SaveSync pourra vous proposer les \
+         dossiers modifiés."
+    )
+}
+
+/// Un nom de dossier ne doit pas piloter le terminal qui l'affiche.
+fn plain(text: &str) -> String {
+    text.replace(char::is_control, "\u{fffd}")
+}
+
+fn pasted(text: &str) -> String {
+    quoted(text).unwrap_or_else(|| "<dossier>".into())
+}
+
+/// Le nom vient d'un jeu : collé dans un terminal, il ne doit rien lancer. PowerShell exécute `$(…)` entre guillemets ;
+/// fish lit `\'` comme une apostrophe entre apostrophes.
+fn quoted(text: &str) -> Option<String> {
+    if text.chars().any(char::is_control) {
+        None
+    } else if cfg!(windows) {
+        (!text.contains(['"', '$', '`', '%', '“', '”', '„'])).then(|| format!("\"{text}\""))
+    } else {
+        (!text.contains('\\')).then(|| format!("'{}'", text.replace('\'', "'\\''")))
+    }
 }
 
 pub fn reason(reason: SnapshotReason) -> &'static str {
@@ -239,6 +314,59 @@ mod tests {
         assert_eq!(plural(3, "jeu", "jeux"), "3 jeux");
         assert_eq!(agreed(1, "jeu", "jeux", "détecté"), "1 jeu détecté");
         assert_eq!(agreed(2, "jeu", "jeux", "détecté"), "2 jeux détectés");
+    }
+
+    #[test]
+    fn suggested_folders_come_with_a_command_safe_to_paste() {
+        let found = |folder: &str, files| Suggestion {
+            folder: folder.into(),
+            pattern: "<home>/Jeu".into(),
+            files,
+            modified: std::time::SystemTime::now() - std::time::Duration::from_secs(300),
+        };
+        let game = "steam:700009".parse().unwrap();
+        let shown = suggestions(&game, &[found("/jeux/L'Autre $(id)", 3), found("/jeux/b", 1)]);
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        let lines: Vec<&str> = shown.lines().skip(1).collect();
+        assert_eq!(lines[0], "  /jeux/L'Autre $(id) (3 fichiers modifiés, il y a 5 min)");
+        assert_eq!(
+            lines[1],
+            if cfg!(windows) {
+                "    savesync folder steam:700009 <dossier>"
+            } else {
+                r"    savesync folder steam:700009 '/jeux/L'\''Autre $(id)'"
+            }
+        );
+        assert_eq!(lines[2], "  /jeux/b (1 fichier modifié, il y a 5 min)");
+        assert_eq!(
+            lines[3],
+            format!("    savesync folder steam:700009 {quote}/jeux/b{quote}")
+        );
+        assert_eq!(quoted("a\nb"), None);
+        let trapped = suggestions(&game, &[found("/jeux/a\u{1b}[2J", 1)]);
+        assert!(!trapped.contains('\u{1b}') && trapped.ends_with(" <dossier>"));
+        assert_eq!(quoted(r"/jeux/x\'; touch y; '").is_none(), !cfg!(windows));
+        assert_eq!(quoted("/jeux/fin\\").is_none(), !cfg!(windows));
+    }
+
+    #[test]
+    fn a_guessed_folder_comes_with_the_command_that_refuses_it() {
+        let shown = guessed(&"steam:700009".parse().unwrap(), "/jeux/Studio/*.sav");
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        assert!(
+            shown.ends_with(&format!(
+                "savesync folder steam:700009 --remove {quote}/jeux/Studio/*.sav{quote}"
+            )),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_vain_part_does_not_invite_to_play_again() {
+        assert!(no_folder(false, true, true).contains("Lancez le jeu depuis Steam,"));
+        let vain = no_folder(true, true, true);
+        assert!(!vain.contains("Lancez") && vain.contains("ProgramData"));
+        assert!(!no_folder(true, true, false).contains("ProgramData"));
     }
 
     #[test]

@@ -194,6 +194,9 @@ fn game_section(
     for hint in hints {
         let _ = writeln!(out, "  indice : {hint}");
     }
+    if let Some(line) = detect::observed::describe(state, game) {
+        let _ = writeln!(out, "  parties observées : {line}");
+    }
     for file in &game.files {
         let class = match game.classes.class(&file.logical) {
             FileClass::Save => "sauvegarde",

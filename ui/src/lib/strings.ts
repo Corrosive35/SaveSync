@@ -85,6 +85,7 @@ export const t = {
 
   upToDateGames: 'Vos jeux',
   untracked: (count: number) => `${plural(count, 'jeu', 'jeux')} sans sauvegarde trouvée`,
+  untrackedToCheck: (count: number) => `${count} à vérifier`,
   missingGame: 'Un jeu manque ?',
   missingGameHelp: "S'il est dans la liste ci-dessous, choisissez son dossier. Sinon, ajoutez-le à la main.",
   emptyList: 'Aucun jeu avec des sauvegardes trouvé',
@@ -94,6 +95,7 @@ export const t = {
     'SaveSync a trouvé des jeux, mais pas leurs sauvegardes. Lancez un jeu et sauvegardez, ou choisissez son dossier dans la liste ci-dessous.',
   untrackedHelp:
     "Vous n'y avez pas encore joué ? Il n'y a rien à faire, SaveSync vérifiera tout seul. Sinon, indiquez où ce jeu range ses sauvegardes.",
+  untrackedAgainHelp: 'Indiquez où ce jeu range ses sauvegardes.',
   tooManyHelp:
     "Rien n'est sauvegardé pour ce jeu. Choisissez le dossier où il range ses sauvegardes : seul ce dossier sera sauvegardé.",
   openSettings: 'Ouvrir les réglages',
@@ -161,21 +163,41 @@ export const t = {
     'Steam Cloud suit aussi ce jeu : SaveSync en garde une copie, sans la remettre en place automatiquement.',
   placesTitle: 'Emplacements à confirmer',
   placesHelp:
-    'Confirmez seulement si vous reconnaissez le dossier de ce jeu : ses fichiers seront ensuite sauvegardés et récupérés avec lui. Dans le doute, ne faites rien. Avant de confirmer, mettez SaveSync à jour sur tous vos appareils.',
+    'Regardez si vous reconnaissez le dossier de ce jeu. Avant de confirmer, mettez SaveSync à jour sur tous vos appareils.',
   placeFrom: (device: string | null, foundHere: boolean) => {
     if (!foundHere)
-      return `Proposé par ${device ?? 'un autre de vos appareils'}. Rien n'y est lu ni envoyé avant votre confirmation.`;
-    return device
-      ? `Proposé par ${device}. SaveSync pense aussi que ce jeu y range ses sauvegardes sur cet appareil.`
-      : 'Trouvé sur cet appareil : SaveSync pense que ce jeu y range ses sauvegardes et les sauvegarde déjà. Confirmé, il servira aussi à vos autres appareils.';
+      return `Proposé par ${device ?? 'un autre de vos appareils'}. Rien n'y est lu ni envoyé avant votre confirmation : dans le doute, ne faites rien.`;
+    const found = device
+      ? `Proposé par ${device}, et trouvé aussi sur cet appareil`
+      : 'Emplacement deviné par SaveSync sur cet appareil';
+    return `${found}. Il est sauvegardé dès que possible, sans attendre votre réponse. Si ce sont bien les sauvegardes du jeu, confirmez : vos autres appareils s'en serviront aussi. Sinon, refusez : il ne sera plus sauvegardé.`;
   },
+  placesEach: 'Chaque emplacement se confirme ou se refuse séparément.',
+  placeFiles: (pattern: string) => {
+    if (/^\*+$/.test(pattern)) return 'tous les fichiers';
+    return `les fichiers ${/^\*(\.[^*?]+)$/.exec(pattern)?.[1] ?? pattern}`;
+  },
+  placeFilesHere: (files: string, deep: boolean) =>
+    `${files.charAt(0).toUpperCase()}${files.slice(1)} de ce dossier${deep ? ' et de ses sous-dossiers' : ''} :`,
+  placeFilesOf: (files: string, folder: string) => `${files} du dossier «\u00a0${folder}\u00a0»`,
+  placeFolder: (folder: string) => `«\u00a0${folder}\u00a0»`,
   confirmPlace: 'Confirmer cet emplacement',
+  refusePlace: "Ce n'est pas le bon dossier",
+  refuseFiles: 'Ce ne sont pas les bons fichiers',
+  refuseTitle: (place: string) => `Ne plus sauvegarder ${place} ?`,
+  refuseBody:
+    "Cet emplacement ne sera plus sauvegardé depuis cet appareil. Rien n'est supprimé : ses fichiers restent ici. S'ils ont déjà été envoyés, ou attendent de l'être, votre serveur les garde dans les versions existantes et les suivantes.",
+  refuseConfirm: 'Ne plus sauvegarder',
+  placeResumed:
+    "SaveSync connaît maintenant ce dossier pour ce jeu : il y sauvegarde les fichiers qu'il reconnaît, même si vous l'aviez écarté.",
 
   folderTitle: (name: string) => `Dossier de sauvegarde de « ${name} »`,
   folderHelp:
     'Choisissez le dossier où ce jeu range ses sauvegardes. Il porte souvent le nom du jeu ou de son studio, dans Documents, Parties enregistrées (Saved Games) ou AppData.',
   addFolderHelp:
     'Ce jeu range aussi des sauvegardes ailleurs ? Choisissez cet autre dossier : il sera sauvegardé avec les fichiers déjà trouvés.',
+  replaceGuessHelp: (place: string) =>
+    `Choisissez le dossier où ce jeu range ses sauvegardes. SaveSync arrêtera de sauvegarder ${place}, à moins que cela ne fasse partie du dossier choisi.`,
   folderContent: (files: number, total: string) =>
     `${plural(files, 'fichier sera sauvegardé', 'fichiers seront sauvegardés')} (${total}) :`,
   folderMore: (count: number) => `et ${plural(count, 'autre fichier', 'autres fichiers')}`,
@@ -187,6 +209,15 @@ export const t = {
     "Aucune sauvegarde dans ce dossier. Si c'est le bon, la dernière version de votre serveur y sera restaurée.",
   folderOnServer:
     'Votre serveur a déjà une version de ce jeu. Si ce dossier contient une autre partie, les deux seront gardées et vous choisirez laquelle continuer.',
+  suggestedReason: 'Dossier possible trouvé : à vérifier',
+  suggestedHelp:
+    "Dossiers modifiés pendant que ce jeu était ouvert. Choisissez-en un pour voir ce qu'il contient.",
+  suggestedLine: (files: number, when: string) =>
+    [plural(files, 'fichier modifié', 'fichiers modifiés'), when].filter(Boolean).join(' · '),
+  suggestedNone: (fromSteam: boolean) =>
+    `Vous ne savez pas où chercher ? Lancez le jeu${fromSteam ? ' depuis Steam' : ''}, sauvegardez, fermez-le, puis revenez ici quelques minutes après : SaveSync pourra vous proposer les dossiers modifiés.`,
+  suggestedNothing: (windows: boolean) =>
+    `SaveSync n'a rien trouvé après votre dernière partie. Choisissez le dossier vous-même : regardez dans celui du jeu, ${windows ? 'dans ProgramData et dans les dossiers publics (Users\\Public)' : 'puis dans les dossiers cachés de votre dossier personnel'}.`,
   chooseSaveFolder: 'Choisir le dossier de sauvegarde',
   addSaveFolder: 'Ajouter un dossier de sauvegarde',
   chooseOtherFolder: 'Choisir un autre dossier',

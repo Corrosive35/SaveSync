@@ -25,13 +25,16 @@ export const t = {
   missingSeen: (date: string) => `Trouvée ici pour la dernière fois le ${date}.`,
   putBackServer: 'Remettre la partie du serveur',
   placesHelp:
-    'Emplacements à confirmer : confirmez seulement si vous reconnaissez le dossier de ce jeu. Dans le doute, ne faites rien. Avant de confirmer, mettez SaveSync à jour sur tous vos appareils.',
+    'Emplacements à confirmer : regardez si vous reconnaissez le dossier de ce jeu. Avant de confirmer, mettez SaveSync à jour sur tous vos appareils.',
   placeFrom: (device: string | null, foundHere: boolean) => {
     if (!foundHere)
-      return `Proposé par ${device ?? 'un autre de vos appareils'}. Rien n'y est lu ni envoyé avant votre confirmation.`;
-    return device
-      ? `Proposé par ${device}. SaveSync pense aussi que ce jeu y range ses sauvegardes sur cet appareil.`
-      : 'Trouvé sur cet appareil : SaveSync pense que ce jeu y range ses sauvegardes et les sauvegarde déjà. Confirmé, il servira aussi à vos autres appareils.';
+      return `Proposé par ${device ?? 'un autre de vos appareils'}. Rien n'y est lu ni envoyé avant votre confirmation : dans le doute, ne faites rien.`;
+    const found = device ? `Proposé par ${device}, et trouvé aussi sur cet appareil` : 'Emplacement deviné sur cet appareil';
+    return `${found}. Il est sauvegardé dès que possible, sans attendre votre réponse. Confirmez si ce sont bien les sauvegardes du jeu. Sinon, refusez-le dans SaveSync, en mode Bureau.`;
+  },
+  placeFiles: (pattern: string, deep: boolean) => {
+    const files = /^\*+$/.test(pattern) ? 'Tous les fichiers' : `Les fichiers ${pattern.replace(/^\*(?=\.[^*?]+$)/, '')}`;
+    return `${files} de ce dossier${deep ? ' et de ses sous-dossiers' : ''} :`;
   },
   confirmPlace: 'Confirmer cet emplacement',
   confirming: "Confirmation de l'emplacement…",

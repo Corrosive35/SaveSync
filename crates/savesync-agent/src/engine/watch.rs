@@ -8,7 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use savesync_core::{GameKey, SnapshotReason, UnixMillis};
 
 use super::{BackupOutcome, Engine, FlushReport, SkipReason};
-use crate::detect::{DetectedGame, GameSource, Host};
+use crate::detect::{DetectedGame, GameSource, Host, observed};
+use crate::state::LocalState;
 use crate::sync::aside::keep_uninstalled;
 use crate::sync::live::{self, Live, LiveConfig};
 use crate::sync::{CHECK_INTERVAL, CheckReport, Checker, Hold, SyncOutcome, Syncer, note_installed};
@@ -25,6 +26,11 @@ pub trait GameProbe: Send {
     /// Faux si `running_from` ne voit rien ici : un jeu lancé hors de Steam n'est alors jamais récupéré tout seul.
     fn sees_processes(&self) -> bool {
         false
+    }
+
+    /// Plusieurs jeux en un passage : une sonde qui le peut ne liste les processus qu'une fois.
+    fn running_among(&mut self, games: &[ProcessHints]) -> io::Result<Vec<bool>> {
+        games.iter().map(|h| self.running_from(&h.dirs, &h.prefixes)).collect()
     }
 }
 
@@ -127,6 +133,7 @@ pub struct Scheduler {
     last_check: Option<Instant>,
     played: BTreeMap<u32, SystemTime>,
     started: BTreeMap<u32, SystemTime>,
+    ended: BTreeMap<u32, SystemTime>,
 }
 
 impl Scheduler {
@@ -142,12 +149,18 @@ impl Scheduler {
             last_check: None,
             played: BTreeMap::new(),
             started: BTreeMap::new(),
+            ended: BTreeMap::new(),
         }
     }
 
     /// Une partie a été vue ouverte puis fermée depuis la dernière sauvegarde de ce jeu : quand elle a commencé.
     pub fn take_played(&mut self, appid: u32) -> Option<SystemTime> {
         self.played.remove(&appid)
+    }
+
+    /// Fin de la dernière partie vue de ce jeu.
+    pub fn take_ended(&mut self, appid: u32) -> Option<SystemTime> {
+        self.ended.remove(&appid)
     }
 
     pub fn running(&self) -> &BTreeSet<u32> {
@@ -173,6 +186,7 @@ impl Scheduler {
             self.due.insert(*appid, now + self.config.quiet);
             let started = self.started.remove(appid).unwrap_or_else(SystemTime::now);
             self.played.insert(*appid, started);
+            self.ended.insert(*appid, SystemTime::now());
             actions.push(WatchAction::Stopped(*appid));
         }
         self.running = running;
@@ -258,6 +272,11 @@ pub enum WatchEvent {
     Live(bool),
     ProbeFailed(String),
     ScanFailed(String),
+    /// Des dossiers sont proposés pour un jeu sans sauvegarde trouvée : une fois au plus par jeu, après sa fermeture.
+    Suggested {
+        game: GameKey,
+        name: String,
+    },
 }
 
 pub type Scan = Arc<dyn Fn() -> Vec<DetectedGame> + Send + Sync>;
@@ -315,6 +334,7 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
     }
     let mut probe_failed = false;
     let state = engine.state();
+    let mut observing = Observing::new(Instant::now(), sync.as_ref().map(|s| (s.probe)()));
     let mut live = false;
     let check_gap = sync
         .as_ref()
@@ -346,17 +366,25 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
         let actions = scheduler.observe(Instant::now(), running);
         for action in actions {
             match action {
-                WatchAction::Started(appid) => on_event(WatchEvent::GameStarted(appid)),
+                WatchAction::Started(appid) => {
+                    observing.started(state, |g| g.steam_appid == Some(appid));
+                    on_event(WatchEvent::GameStarted(appid));
+                }
                 WatchAction::Stopped(appid) => on_event(WatchEvent::GameStopped(appid)),
                 WatchAction::Backup(appid) => {
                     let played = scheduler.take_played(appid);
+                    let ended = scheduler.take_ended(appid);
                     let Some(games) = scan_games(&scan, &mut on_event).await else {
                         continue;
                     };
+                    observing.seen(&games);
                     checker.saw_appeared(note_installed(state, &games).unwrap_or_default());
                     for game in games.iter().filter(|g| g.steam_appid == Some(appid)) {
                         if let Some(started) = played {
                             let _ = engine.note_session(game, Some(started)).await;
+                            if let Some(sync) = &sync {
+                                observing.walk(state, &sync.host, game, started, ended.unwrap_or_else(SystemTime::now));
+                            }
                         }
                         let pending = state.pending_pull(&game.key).ok().flatten().is_some();
                         if backup(engine, game, &mut on_event).await || pending {
@@ -404,6 +432,7 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                 }
                 WatchAction::CatchUp => {
                     if let Some(games) = scan_games(&scan, &mut on_event).await {
+                        observing.seen(&games);
                         checker.saw_appeared(note_installed(state, &games).unwrap_or_default());
                         let mut examine = false;
                         for game in &games {
@@ -441,6 +470,11 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                 }
             }
         }
+        if let Some(sync) = &sync {
+            for (game, name) in observing.upkeep(state, &sync.host, scheduler.running()).await {
+                on_event(WatchEvent::Suggested { game, name });
+            }
+        }
         let waiting = engine.state().queue_len().map(|n| n > 0).unwrap_or(false);
         scheduler.set_waiting(Instant::now(), waiting);
         // Un jeu ajouté pendant une partie est noté à sa fin, avec le scan de la sauvegarde.
@@ -452,6 +486,7 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
             () = tokio::time::sleep(config.poll) => {}
             done = installs.scanned() => {
                 if let Some((print, at, games)) = done {
+                    observing.seen(&games);
                     let appeared = note_installed(state, &games).unwrap_or_default();
                     if !appeared.is_empty() {
                         checker.saw_appeared(appeared);
@@ -488,6 +523,132 @@ pub async fn run(engine: &Engine, watch: Watch, mut on_event: impl FnMut(WatchEv
                 None => signals = None,
             },
         }
+    }
+}
+
+/// Jeu lancé hors de Steam : la sonde est plus coûteuse que `running`, elle passe moins souvent.
+const OUTSIDE_POLL: Duration = Duration::from_secs(15);
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+
+type OutsidePass = (
+    observed::OutsideSteam,
+    Box<dyn GameProbe>,
+    Vec<GameKey>,
+    Vec<(GameKey, SystemTime)>,
+);
+
+/// Dossiers modifiés pendant une partie, pour les jeux sans sauvegarde trouvée : tout se lit hors de la boucle, la
+/// sonde des jeux lancés hors de Steam comprise. Elle a sa propre instance : `running` reste à la boucle.
+struct Observing {
+    games: Arc<Vec<DetectedGame>>,
+    /// Absent pendant un passage : il n'y en a jamais deux à la fois.
+    outside: Option<(observed::OutsideSteam, Box<dyn GameProbe>)>,
+    passing: Option<tokio::task::JoinHandle<OutsidePass>>,
+    open: BTreeSet<GameKey>,
+    next_outside: Instant,
+    next_look: Instant,
+    looking: Option<tokio::task::JoinHandle<Vec<(GameKey, String)>>>,
+}
+
+impl Observing {
+    fn new(now: Instant, probe: Option<Box<dyn GameProbe>>) -> Self {
+        Self {
+            games: Arc::new(Vec::new()),
+            outside: probe
+                .filter(|p| p.sees_processes())
+                .map(|p| (observed::OutsideSteam::default(), p)),
+            passing: None,
+            open: BTreeSet::new(),
+            next_outside: now + OUTSIDE_POLL,
+            next_look: now + LOOK_EVERY,
+            looking: None,
+        }
+    }
+
+    fn seen(&mut self, games: &[DetectedGame]) {
+        self.games = Arc::new(games.to_vec());
+    }
+
+    fn started(&self, state: &Arc<LocalState>, which: impl Fn(&DetectedGame) -> bool) {
+        for game in self.games.iter().filter(|g| which(g) && observed::eligible(g)) {
+            let _ = observed::started(state, &game.key);
+        }
+    }
+
+    fn walk(&self, state: &Arc<LocalState>, host: &Host, game: &DetectedGame, started: SystemTime, ended: SystemTime) {
+        if !observed::eligible(game) {
+            return;
+        }
+        let (state, host, game) = (Arc::clone(state), host.clone(), game.clone());
+        tokio::task::spawn_blocking(move || {
+            let walked = observed::walk(
+                &state,
+                &host,
+                &game,
+                started,
+                ended,
+                SystemTime::now(),
+                observed::WalkLimits::default(),
+            );
+            let _ = observed::record_part(&state, &game.key, walked, ended);
+        });
+    }
+
+    async fn upkeep(
+        &mut self,
+        state: &Arc<LocalState>,
+        host: &Host,
+        steam_running: &BTreeSet<u32>,
+    ) -> Vec<(GameKey, String)> {
+        let now = Instant::now();
+        if self.passing.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
+            && let Some(task) = self.passing.take()
+            && let Ok((outside, probe, opened, ended)) = task.await
+        {
+            self.open = outside.open_games();
+            self.outside = Some((outside, probe));
+            self.started(state, |g| opened.contains(&g.key));
+            let games = Arc::clone(&self.games);
+            for (key, started) in ended {
+                if let Some(game) = games.iter().find(|g| g.key == key) {
+                    self.walk(state, host, game, started, SystemTime::now());
+                }
+            }
+        }
+        if now >= self.next_outside
+            && let Some((mut outside, mut probe)) = self.outside.take()
+        {
+            self.next_outside = now + OUTSIDE_POLL;
+            let (host, games) = (host.clone(), Arc::clone(&self.games));
+            self.passing = Some(tokio::task::spawn_blocking(move || {
+                let (opened, ended) = outside.poll(
+                    &host,
+                    &games,
+                    &mut |hints| probe.running_among(hints).ok(),
+                    SystemTime::now(),
+                );
+                (outside, probe, opened, ended)
+            }));
+        }
+        let mut announce = Vec::new();
+        if self.looking.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
+            && let Some(task) = self.looking.take()
+        {
+            announce = task.await.unwrap_or_default();
+        }
+        if self.looking.is_none() && now >= self.next_look && !self.games.is_empty() {
+            self.next_look = now + LOOK_EVERY;
+            let (state, host, games) = (Arc::clone(state), host.clone(), Arc::clone(&self.games));
+            let running = steam_running.clone();
+            let open = self.open.clone();
+            self.looking = Some(tokio::task::spawn_blocking(move || {
+                let busy = |game: &DetectedGame| {
+                    game.steam_appid.is_some_and(|id| running.contains(&id)) || open.contains(&game.key)
+                };
+                observed::second_look(&state, &host, &games, &busy, SystemTime::now()).unwrap_or_default()
+            }));
+        }
+        announce
     }
 }
 
@@ -660,7 +821,7 @@ pub mod proc {
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
-    use super::{GameProbe, appid_from_environ};
+    use super::{GameProbe, ProcessHints, appid_from_environ};
 
     /// L'environnement n'est lu qu'une fois par processus ; la date de démarrage déjoue la réutilisation d'un pid.
     #[derive(Debug)]
@@ -722,6 +883,10 @@ pub mod proc {
         fn sees_processes(&self) -> bool {
             true
         }
+
+        fn running_among(&mut self, games: &[ProcessHints]) -> io::Result<Vec<bool>> {
+            running_among(&self.root, games)
+        }
     }
 
     fn real(path: &Path) -> PathBuf {
@@ -730,11 +895,32 @@ pub mod proc {
 
     /// Programme ou dossier courant sous `dirs` (jeu natif, Java, scripts), ou `WINEPREFIX` sur l'un des `prefixes`.
     pub fn running_from(root: &Path, dirs: &[PathBuf], prefixes: &[PathBuf]) -> io::Result<bool> {
-        if dirs.is_empty() && prefixes.is_empty() {
-            return Ok(false);
+        let hints = ProcessHints {
+            dirs: dirs.to_vec(),
+            prefixes: prefixes.to_vec(),
+        };
+        Ok(running_among(root, std::slice::from_ref(&hints))?[0])
+    }
+
+    /// Une seule lecture de `root` pour tous les jeux.
+    pub fn running_among(root: &Path, games: &[ProcessHints]) -> io::Result<Vec<bool>> {
+        let mut found = vec![false; games.len()];
+        if games.iter().all(ProcessHints::is_empty) {
+            return Ok(found);
         }
-        let dirs: Vec<PathBuf> = dirs.iter().flat_map(|d| [d.clone(), real(d)]).collect();
-        let prefixes: Vec<PathBuf> = prefixes.iter().flat_map(|p| [real(p), real(&p.join("pfx"))]).collect();
+        let wanted: Vec<(Vec<PathBuf>, Vec<PathBuf>)> = games
+            .iter()
+            .map(|h| {
+                let dirs = h.dirs.iter().flat_map(|d| [d.clone(), real(d)]).collect();
+                let prefixes = h
+                    .prefixes
+                    .iter()
+                    .flat_map(|p| [real(p), real(&p.join("pfx"))])
+                    .collect();
+                (dirs, prefixes)
+            })
+            .collect();
+        let any_prefix = wanted.iter().any(|(_, p)| !p.is_empty());
         let me = std::process::id();
         // Lancés par Steam, ce processus et ses parents ont le dossier du jeu pour dossier courant.
         let ancestors = ancestors(root, me);
@@ -746,27 +932,29 @@ pub mod proc {
                 continue;
             }
             let dir = entry.path();
-            let under = |link: &str| {
-                fs::read_link(dir.join(link)).is_ok_and(|target| dirs.iter().any(|d| target.starts_with(d)))
-            };
-            if under("exe") || under("cwd") {
-                return Ok(true);
+            let links: Vec<PathBuf> = ["exe", "cwd"]
+                .iter()
+                .filter_map(|link| fs::read_link(dir.join(link)).ok())
+                .collect();
+            let prefix = any_prefix
+                .then(|| fs::read(dir.join("environ")).ok())
+                .flatten()
+                .and_then(|environ| {
+                    environ
+                        .split(|b| *b == 0)
+                        .find_map(|var| var.strip_prefix(b"WINEPREFIX="))
+                        .filter(|value| !value.is_empty())
+                        .map(|value| real(Path::new(OsStr::from_bytes(value))))
+                });
+            for (index, (dirs, prefixes)) in wanted.iter().enumerate() {
+                found[index] |= links.iter().any(|t| dirs.iter().any(|d| t.starts_with(d)))
+                    || prefix.as_ref().is_some_and(|p| prefixes.contains(p));
             }
-            if prefixes.is_empty() {
-                continue;
-            }
-            let Ok(environ) = fs::read(dir.join("environ")) else {
-                continue;
-            };
-            let prefix = environ
-                .split(|b| *b == 0)
-                .find_map(|var| var.strip_prefix(b"WINEPREFIX="))
-                .filter(|value| !value.is_empty());
-            if prefix.is_some_and(|value| prefixes.contains(&real(Path::new(OsStr::from_bytes(value))))) {
-                return Ok(true);
+            if found.iter().all(|f| *f) {
+                break;
             }
         }
-        Ok(false)
+        Ok(found)
     }
 
     fn ancestors(root: &Path, me: u32) -> BTreeSet<u32> {
@@ -808,7 +996,7 @@ pub mod registry {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
 
-    use super::{GameProbe, exe_names, tasklist_names};
+    use super::{GameProbe, ProcessHints, exe_names, tasklist_names};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -816,6 +1004,8 @@ pub mod registry {
     #[derive(Debug, Default)]
     pub struct SteamRegistryProbe {
         processes: Option<(Instant, BTreeSet<String>)>,
+        /// Programmes de chaque dossier de jeu : relus au plus toutes les dix minutes, pas à chaque passage.
+        exes: std::collections::HashMap<Vec<PathBuf>, (Instant, BTreeSet<String>)>,
     }
 
     impl SteamRegistryProbe {
@@ -875,12 +1065,31 @@ pub mod registry {
         fn sees_processes(&self) -> bool {
             true
         }
+
+        fn running_among(&mut self, games: &[ProcessHints]) -> io::Result<Vec<bool>> {
+            let mut names = Vec::with_capacity(games.len());
+            for hints in games {
+                let fresh = self
+                    .exes
+                    .get(&hints.dirs)
+                    .filter(|(at, _)| at.elapsed() <= Duration::from_secs(600))
+                    .map(|(_, names)| names.clone());
+                let found = fresh.unwrap_or_else(|| {
+                    let found = exe_names(&hints.dirs);
+                    self.exes.insert(hints.dirs.clone(), (Instant::now(), found.clone()));
+                    found
+                });
+                names.push(found);
+            }
+            let processes = self.processes()?;
+            Ok(names.iter().map(|n| !processes.is_disjoint(n)).collect())
+        }
     }
 }
 
-/// Présents dans le dossier de presque chaque jeu Unity ou Unreal : ils trahiraient n'importe quel autre jeu ouvert.
+/// Présents dans le dossier de presque chaque jeu Unity, Unreal ou Chromium : ils trahiraient n'importe quel autre jeu ouvert.
 #[cfg(any(windows, test))]
-const SHARED_HELPERS: &[&str] = &["unitycrashhandler", "crashreportclient", "unins0"];
+const SHARED_HELPERS: &[&str] = &["unitycrashhandler", "crashreportclient", "unins0", "crashpad_handler"];
 
 /// Le nom suffit : aucune poignée n'est ouverte sur le processus du jeu (anti-triche).
 #[cfg(any(windows, test))]
@@ -920,6 +1129,97 @@ fn tasklist_names(csv: &str) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sonde des jeux hors de Steam qui ne rend la main que libérée : la boucle ne doit jamais l'attendre.
+    struct Stuck {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        free: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl GameProbe for Stuck {
+        fn running(&mut self) -> io::Result<BTreeSet<u32>> {
+            Ok(BTreeSet::new())
+        }
+
+        fn sees_processes(&self) -> bool {
+            true
+        }
+
+        fn running_among(&mut self, games: &[ProcessHints]) -> io::Result<Vec<bool>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (lock, freed) = &*self.free;
+            let mut free = lock.lock().unwrap();
+            while !*free {
+                free = freed.wait(free).unwrap();
+            }
+            Ok(vec![false; games.len()])
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_outside_probe_never_holds_the_loop() {
+        use crate::detect::fixtures::SteamTree;
+        use crate::detect::{LauncherRoots, ScanOptions, scan};
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = SteamTree::linux(tmp.path());
+        tree.game(700_100, "Hollow Dream", None);
+        let host = Host::Linux(tree.linux_dirs());
+        let state = Arc::new(LocalState::open(&tmp.path().join("etat")).unwrap());
+        let mut options = ScanOptions::new(host.clone());
+        options.steam_roots = Some(vec![tree.root.clone()]);
+        options.launchers = Some(LauncherRoots::default());
+        let mut game = scan(&options)
+            .games
+            .into_iter()
+            .find(|g| g.steam_appid == Some(700_100))
+            .unwrap();
+        game.steam_appid = None;
+        game.source = GameSource::HeroicGog;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let free = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let probe = Stuck {
+            calls: Arc::clone(&calls),
+            free: Arc::clone(&free),
+        };
+        let mut observing = Observing::new(Instant::now(), Some(Box::new(probe)));
+        observing.seen(&[game]);
+        let none = BTreeSet::new();
+        for _ in 0..3 {
+            observing.next_outside = Instant::now();
+            let pass = observing.upkeep(&state, &host, &none);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), pass).await.is_ok(),
+                "la boucle attend la sonde"
+            );
+        }
+        for _ in 0..5_000 {
+            if calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "jamais deux passages à la fois");
+        assert!(observing.outside.is_none() && observing.passing.is_some());
+
+        *free.0.lock().unwrap() = true;
+        free.1.notify_all();
+        for _ in 0..5_000 {
+            if observing
+                .passing
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        observing.next_outside = Instant::now() + OUTSIDE_POLL;
+        observing.upkeep(&state, &host, &none).await;
+        assert!(observing.outside.is_some(), "la sonde revient pour le passage suivant");
+    }
 
     fn set(ids: &[u32]) -> BTreeSet<u32> {
         ids.iter().copied().collect()

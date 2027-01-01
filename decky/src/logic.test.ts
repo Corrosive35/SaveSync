@@ -6,6 +6,7 @@ import {
   forgetBody,
   missingNote,
   fresh,
+  placeLines,
   problems,
   progressToast,
   rowLine,
@@ -13,6 +14,7 @@ import {
   steamAppId,
   worthChecking,
 } from './logic';
+import { t } from './strings';
 import type { Aside, Game, Status } from './types';
 
 const NOW = new Date(2026, 11, 1, 20, 0).getTime();
@@ -213,5 +215,26 @@ describe('carte des fichiers qui étaient sur cet appareil', () => {
       "La copie de ces fichiers que SaveSync garde sur cet appareil sera effacée. Votre partie actuelle n'est pas touchée. Le serveur ne les garde plus : vous ne pourrez plus les reprendre.",
     );
     expect(forgetBody(aside())).toContain('(12 Mo)');
+  });
+});
+
+describe('emplacements à confirmer', () => {
+  it("ne conseille de ne rien faire que si rien n'est encore sauvegardé", () => {
+    expect(t.placeFrom('PC Salon', false)).toContain('ne faites rien');
+    for (const text of [t.placesHelp, t.placeFrom(null, true), t.placeFrom('PC Salon', true)]) {
+      expect(text).not.toContain('ne faites rien');
+    }
+    expect(t.placeFrom(null, true)).toContain('refusez-le dans SaveSync, en mode Bureau');
+  });
+
+  it('nomme les fichiers quand le chemin finit par un motif', () => {
+    expect(placeLines('/jeux/Petit Jeu/*.dat')).toEqual(['Les fichiers .dat de ce dossier :', '/jeux/Petit Jeu']);
+    expect(placeLines('/jeux/Petit Jeu/**/*.sav')).toEqual([
+      'Les fichiers .sav de ce dossier et de ses sous-dossiers :',
+      '/jeux/Petit Jeu',
+    ]);
+    expect(placeLines('/jeux/Petit Jeu/**')).toEqual(['Tous les fichiers de ce dossier :', '/jeux/Petit Jeu']);
+    expect(placeLines('/jeux/Petit Jeu/slot*.dat')[0]).toBe('Les fichiers slot*.dat de ce dossier :');
+    expect(placeLines('/jeux/Petit Jeu/Saves')).toEqual(['/jeux/Petit Jeu/Saves']);
   });
 });

@@ -13,7 +13,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { dayAndTime, fileCounts, relativeTime, versionDate } from './format';
 import { backend } from './backend';
-import { asideParagraph, forgetBody, missingNote, rowLine } from './logic';
+import { asideParagraph, forgetBody, missingNote, placeLines, rowLine } from './logic';
 import { Note, Thumb } from './parts';
 import { ReviewSheet } from './ReviewSheet';
 import { syncLaunchOptions } from './launch';
@@ -342,7 +342,11 @@ export function GameSheet({ game, onChanged, closeModal }: Props) {
               <Note tone="warn">{t.placesHelp}</Note>
               {detail.toConfirm.map((place) => (
                 <div key={place.pattern}>
-                  <p style={{ margin: 0, overflowWrap: 'anywhere' }}>{place.path}</p>
+                  {placeLines(place.path).map((line) => (
+                    <p key={line} style={{ margin: 0, overflowWrap: 'anywhere' }}>
+                      {line}
+                    </p>
+                  ))}
                   <p style={{ margin: '0 0 6px', opacity: 0.7 }}>{t.placeFrom(place.deviceName, place.foundHere)}</p>
                   <DialogButton
                     disabled={working !== null}

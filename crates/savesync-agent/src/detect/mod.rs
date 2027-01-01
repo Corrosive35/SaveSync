@@ -15,6 +15,7 @@ pub mod known;
 pub mod launchers;
 pub mod manifest;
 pub mod manifest_cache;
+pub mod observed;
 pub mod paths;
 pub mod shared;
 pub mod steam;

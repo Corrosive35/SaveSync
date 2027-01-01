@@ -94,7 +94,7 @@ impl Device {
 
     fn choose(&self, folder: &Path) -> ChosenFolder {
         let games = self.scan();
-        chosen::choose(&self.linked.state, &self.host, &games, find(&games, GAME), folder).unwrap()
+        chosen::choose(&self.linked.state, &self.host, &games, find(&games, GAME), folder, None).unwrap()
     }
 
     fn withdraw(&self, pattern: &str) {
@@ -758,5 +758,311 @@ async fn a_withdrawn_folder_known_by_a_rule_is_said_to_be_still_saved() {
             "trop de fichiers : rien n'est sauvegardé"
         );
     }
+    stop(server).await;
+}
+
+fn asked(device: &Device) -> Vec<String> {
+    device
+        .game()
+        .shared
+        .to_confirm
+        .iter()
+        .map(|p| p.pattern.clone())
+        .collect()
+}
+
+fn followed(device: &Device) -> Vec<String> {
+    device.game().files.iter().map(|f| f.logical.to_string()).collect()
+}
+
+fn refuse(device: &Device, pattern: &str) {
+    let game = device.game();
+    let refused = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(chosen::refuse(&device.linked.state, &game, pattern))
+    });
+    assert!(refused.unwrap(), "{pattern} n'est plus à confirmer");
+}
+
+fn card(device: &Device, suffix: &str) -> String {
+    let asked = asked(device);
+    asked
+        .iter()
+        .find(|p| p.ends_with(suffix))
+        .unwrap_or_else(|| panic!("aucune carte {suffix} : {asked:?}"))
+        .clone()
+}
+
+fn kept_and_asked(device: &Device, refused: &str, save: &str, save_card: &str) {
+    let asked = asked(device);
+    assert!(!asked.iter().any(|p| p == refused), "{asked:?}");
+    assert!(asked.iter().any(|p| p == save_card), "{asked:?}");
+    assert!(followed(device).iter().any(|p| p == save), "{:?}", followed(device));
+}
+
+async fn server_has_nothing(device: &Device) -> bool {
+    let list = device
+        .linked
+        .engine
+        .client()
+        .snapshots(&key(), &Default::default())
+        .await;
+    match list {
+        Ok(list) => list.snapshots.is_empty(),
+        Err(_) => true,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_pattern_leaves_its_neighbours_followed_and_to_confirm() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    const LOW: &str = "<winLocalAppDataLow>/Studio/Petit Jeu";
+
+    let pc = Device::windows(&server).await;
+    let folder = hinted(&pc);
+    write_old(&folder.join("Autre/cache.dat"), b"cache");
+    write_old(&folder.join("Saves/slot1.sav"), b"partie");
+    let refused = card(&pc, "Autre/*.dat");
+    refuse(&pc, &refused);
+    kept_and_asked(
+        &pc,
+        &refused,
+        &format!("{LOW}/Saves/slot1.sav"),
+        &format!("{LOW}/Saves/*.sav"),
+    );
+
+    let deck = Device::proton(&server).await;
+    write_old(&deck.app_data.join("Studio/stats.dat"), b"autre");
+    write_old(&deck.save(), b"partie");
+    let refused = card(&deck, "Studio/*.dat");
+    refuse(&deck, &refused);
+    kept_and_asked(
+        &deck,
+        &refused,
+        &format!("{PATTERN}/slot1.sav"),
+        &format!("{PATTERN}/*.sav"),
+    );
+
+    let pc = Device::windows(&server).await;
+    let folder = hinted(&pc);
+    write_old(&folder.join("cache.dat"), b"cache");
+    write_old(&folder.join("slot1.sav"), b"partie");
+    let games = pc.scan();
+    let good = card(&pc, "*.sav");
+    assert!(confirm(&pc.linked.state, &pc.host, &games, find(&games, GAME), &good).unwrap());
+    let bad = card(&pc, "*.dat");
+    refuse(&pc, &bad);
+    assert!(asked(&pc).is_empty(), "{:?}", asked(&pc));
+    assert_eq!(followed(&pc), [format!("{LOW}/slot1.sav")]);
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_prepared_before_a_refusal_leaves_the_refused_files_out() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let server = start_server(&data, None).await;
+    let bind = server.local_addr;
+
+    let pc = Device::windows(&server).await;
+    write_old(&hinted(&pc).join("impots.dat"), b"prive");
+    let before = pc.game();
+    refuse(&pc, &card(&pc, "*.dat"));
+    let outcome = pc.linked.engine.backup(&before, SnapshotReason::Auto).await.unwrap();
+    assert!(
+        matches!(outcome, BackupOutcome::Skipped(SkipReason::NoSaves)),
+        "{outcome:?}"
+    );
+    assert!(server_has_nothing(&pc).await);
+
+    let pc = Device::windows(&server).await;
+    write_old(&hinted(&pc).join("impots.dat"), b"prive, hors ligne");
+    let before = pc.game();
+    stop(server).await;
+    refuse(&pc, &card(&pc, "*.dat"));
+    let outcome = pc.linked.engine.backup(&before, SnapshotReason::Manual).await.unwrap();
+    assert!(
+        matches!(outcome, BackupOutcome::Skipped(SkipReason::NoSaves)),
+        "{outcome:?}"
+    );
+    assert_eq!(pc.linked.state.queue_len().unwrap(), 0);
+    let server = start_server(&data, Some(bind)).await;
+    assert!(pc.linked.engine.flush_queue().await.unwrap().sent.is_empty());
+    assert!(server_has_nothing(&pc).await);
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_keeps_the_steps_played_offline() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let server = start_server(&data, None).await;
+    let bind = server.local_addr;
+    let pc = Device::windows(&server).await;
+    let folder = hinted(&pc);
+    let good = pc.folder();
+    write_old(&good.join("slot1.sav"), b"bonne 0");
+    pc.choose(&good);
+    write_old(&folder.join("impots.dat"), b"prive");
+    sent(pc.backup(SnapshotReason::Auto).await);
+    stop(server).await;
+    for step in 1..=3 {
+        write_old(
+            &good.join("slot1.sav"),
+            format!("bonne {step}{}", "+".repeat(step)).as_bytes(),
+        );
+        let _ = pc.backup(SnapshotReason::Auto).await;
+    }
+    assert_eq!(pc.linked.state.queue_len().unwrap(), 3);
+    refuse(&pc, &card(&pc, "*.dat"));
+    assert_eq!(pc.linked.state.queue_len().unwrap(), 3, "la file ne bouge pas");
+
+    let server = start_server(&data, Some(bind)).await;
+    assert_eq!(pc.linked.engine.flush_queue().await.unwrap().sent.len(), 3);
+    let _ = pc.backup(SnapshotReason::Auto).await;
+    let mut sizes = Vec::new();
+    for version in versions(&pc.linked, GAME).await {
+        let detail = pc.linked.engine.client().snapshot(&key(), &version.id).await.unwrap();
+        let entries = detail.manifest.entries.iter();
+        sizes.extend(
+            entries
+                .filter(|e| e.path.as_str().ends_with("slot1.sav"))
+                .map(|e| e.size),
+        );
+    }
+    sizes.sort_unstable();
+    assert_eq!(sizes, [7, 8, 9, 10]);
+    assert_eq!(read(&good.join("slot1.sav")), "bonne 3+++");
+    stop(server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_played_offline_reaches_the_server_after_a_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let server = start_server(&data, None).await;
+    let bind = server.local_addr;
+    let pc = Device::windows(&server).await;
+    let folder = hinted(&pc);
+    write_old(&folder.join("journal.dat"), b"journal");
+    write_old(&folder.join("slot1.sav"), b"partie en ligne");
+    sent(pc.backup(SnapshotReason::Auto).await);
+    stop(server).await;
+    write_old(&folder.join("slot1.sav"), b"partie hors ligne");
+    let _ = pc.backup(SnapshotReason::Auto).await;
+    assert_eq!(pc.linked.state.queue_len().unwrap(), 1);
+    refuse(&pc, &card(&pc, "*.dat"));
+    assert_eq!(pc.linked.state.queue_len().unwrap(), 1);
+    assert!(followed(&pc).iter().any(|p| p.ends_with("slot1.sav")));
+
+    let server = start_server(&data, Some(bind)).await;
+    assert_eq!(pc.linked.engine.flush_queue().await.unwrap().sent.len(), 1);
+    let head = pc.summary().await.head.unwrap();
+    let detail = pc.linked.engine.client().snapshot(&key(), &head.id).await.unwrap();
+    let slot = detail
+        .manifest
+        .entries
+        .iter()
+        .find(|e| e.path.as_str().ends_with("slot1.sav"));
+    assert_eq!(slot.unwrap().size, "partie hors ligne".len() as u64);
+    stop(server).await;
+}
+
+async fn head_sizes(device: &Device) -> Vec<(String, u64)> {
+    let head = device.summary().await.head.unwrap();
+    let detail = device.linked.engine.client().snapshot(&key(), &head.id).await.unwrap();
+    let entries = detail.manifest.entries.iter();
+    entries.map(|e| (e.path.file_name().to_owned(), e.size)).collect()
+}
+
+fn confirm_all(device: &Device) {
+    let games = device.scan();
+    for card in asked(device) {
+        assert!(confirm(&device.linked.state, &device.host, &games, find(&games, GAME), &card).unwrap());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_confirmed_elsewhere_and_refused_here_stays_on_the_other_device() {
+    const PART: &str = "vraie partie de B";
+    for listed_before in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let server = start_server(&root.path().join("data"), None).await;
+        let mut b = Device::windows(&server).await;
+        let theirs = hinted(&b);
+        write_old(&theirs.join("slot1.sav"), PART.as_bytes());
+        write_old(&theirs.join("profil.dat"), b"profil 1");
+        confirm_all(&b);
+        sent(b.backup(SnapshotReason::Manual).await);
+
+        let mut a = Device::windows(&server).await;
+        let mine = hinted(&a);
+        write_old(&mine.join("slot1.sav"), PART.as_bytes());
+        write_old(&mine.join("profil.dat"), b"profil 1");
+        for _ in 0..3 {
+            a.check().await;
+            let _ = a.backup(SnapshotReason::Auto).await;
+        }
+        write_old(&mine.join("profil.dat"), b"profil 2, plus long");
+        let before = a.game();
+        refuse(&a, &card(&a, "*.sav"));
+        let game = if listed_before { before } else { a.game() };
+        sent(a.linked.engine.backup(&game, SnapshotReason::Manual).await.unwrap());
+        let head = head_sizes(&a).await;
+        assert!(head.contains(&("slot1.sav".to_owned(), PART.len() as u64)), "{head:?}");
+        assert!(head.contains(&("profil.dat".to_owned(), 19)), "{head:?}");
+
+        b.check().await;
+        assert_eq!(read(&theirs.join("slot1.sav")), PART);
+        assert!(!b.summary().await.needs_review);
+        stop(server).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_file_waiting_to_join_is_never_sent() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start_server(&root.path().join("data"), None).await;
+    let mut b = Device::windows(&server).await;
+    let theirs = hinted(&b);
+    write_old(&theirs.join("slot1.sav"), b"partie de B");
+    confirm_all(&b);
+    sent(b.backup(SnapshotReason::Manual).await);
+
+    let mut a = Device::windows(&server).await;
+    let other = a.app_data.join("Ailleurs");
+    write_old(&other.join("autre.sav"), b"partie d'ici");
+    a.choose(&other);
+    for _ in 0..3 {
+        a.check().await;
+        let _ = a.backup(SnapshotReason::Auto).await;
+    }
+    let mine = hinted(&a);
+    write_old(&mine.join("slot1.sav"), b"prive de A, plus long");
+    let before = a.game();
+    let here: Vec<String> = before
+        .shared
+        .to_confirm
+        .iter()
+        .filter(|c| c.found_here)
+        .map(|c| c.pattern.clone())
+        .collect();
+    assert!(!here.is_empty());
+    for card in &here {
+        refuse(&a, card);
+    }
+    let _ = a.linked.engine.backup(&before, SnapshotReason::Manual).await.unwrap();
+    let head = head_sizes(&a).await;
+    assert!(!head.contains(&("slot1.sav".to_owned(), 21)), "{head:?}");
+
+    for _ in 0..3 {
+        b.check().await;
+        let _ = b.backup(SnapshotReason::Auto).await;
+    }
+    assert_eq!(read(&theirs.join("slot1.sav")), "partie de B");
+    assert_eq!(read(&mine.join("slot1.sav")), "prive de A, plus long");
+    assert!(!b.summary().await.needs_review);
+    let head = head_sizes(&b).await;
+    assert!(head.contains(&("slot1.sav".to_owned(), 11)), "{head:?}");
     stop(server).await;
 }

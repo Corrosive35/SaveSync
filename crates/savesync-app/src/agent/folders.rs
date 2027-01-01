@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::Arc;
 
 use savesync_agent::detect::chosen::{self, ChosenFolder};
+use savesync_agent::detect::observed;
 use savesync_agent::engine::{BackupOutcome, SkipReason};
 use savesync_agent::sync::{SyncMode, SyncOutcome, Syncer};
 use savesync_core::{GameKey, RootToken, SnapshotReason};
@@ -9,7 +10,7 @@ use savesync_core::{GameKey, RootToken, SnapshotReason};
 use super::games::parse_key;
 use super::{Agent, Origin};
 use crate::text;
-use crate::view::{ActionDone, FolderPreviewView, server_game_for};
+use crate::view::{ActionDone, FolderPreviewView, SuggestionsView, server_game_for, suggestion_views, unix_ms};
 
 fn backup_message(name: &str, empty: bool, result: &Result<BackupOutcome, String>) -> String {
     match result {
@@ -27,6 +28,27 @@ fn backup_message(name: &str, empty: bool, result: &Result<BackupOutcome, String
 }
 
 impl Agent {
+    pub async fn suggested_folders(&self, key: &str) -> Result<SuggestionsView, String> {
+        let key = parse_key(key)?;
+        let games = self.games(false).await;
+        let (state, host, linked) = (Arc::clone(&self.state), self.host.clone(), self.is_linked());
+        // Chaque dossier est relu : trop long pour un fil partagé avec la synchro.
+        tokio::task::spawn_blocking(move || {
+            let game = games.iter().find(|g| g.key == key).ok_or(text::UNKNOWN_GAME)?;
+            let found =
+                observed::suggestions(&state, &host, &games, game).map_err(|e| text::sentence(&e.to_string()))?;
+            Ok(SuggestionsView {
+                folders: suggestion_views(game, &found),
+                watched: linked && observed::watched(&host, game),
+                found_nothing: observed::found_nothing(&state, game),
+                from_steam: game.steam_appid.is_some(),
+                windows: cfg!(windows) || game.proton_prefix.is_some(),
+            })
+        })
+        .await
+        .map_err(|e| text::sentence(&e.to_string()))?
+    }
+
     pub async fn check_folder(&self, key: &str, folder: &str) -> Result<FolderPreviewView, String> {
         let key = parse_key(key)?;
         let games = self.games(false).await;
@@ -47,9 +69,7 @@ impl Agent {
             files,
             size,
             names,
-            newest_ms: newest
-                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-                .and_then(|since| i64::try_from(since.as_millis()).ok()),
+            newest_ms: newest.and_then(unix_ms),
             on_server,
             replaces: game.truncated,
         })
@@ -75,11 +95,12 @@ impl Agent {
         .unwrap_or(home)
     }
 
-    pub async fn choose_folder(&self, key: &str, folder: &str) -> Result<ActionDone, String> {
+    /// `replaced` : emplacement deviné que ce dossier remplace.
+    pub async fn choose_folder(&self, key: &str, folder: &str, replaced: Option<&str>) -> Result<ActionDone, String> {
         let key = parse_key(key)?;
         let games = self.games(true).await;
         let game = games.iter().find(|g| g.key == key).ok_or(text::UNKNOWN_GAME)?;
-        let chosen = chosen::choose(&self.state, &self.host, &games, game, Path::new(folder))
+        let chosen = chosen::choose(&self.state, &self.host, &games, game, Path::new(folder), replaced)
             .map_err(|e| text::sentence(&e.to_string()))?;
         let done = self.fill_chosen_folder(&key, chosen.files == 0).await;
         self.events.games_changed();
@@ -161,6 +182,29 @@ impl Agent {
         };
         Ok(ActionDone {
             message: message.into(),
+            undo_key: None,
+        })
+    }
+
+    pub async fn refuse_place(&self, key: &str, pattern: &str) -> Result<ActionDone, String> {
+        let key = parse_key(key)?;
+        let games = self.games(true).await;
+        let game = games.iter().find(|g| g.key == key).ok_or(text::UNKNOWN_GAME)?;
+        let here = game
+            .shared
+            .to_confirm
+            .iter()
+            .any(|p| p.found_here && p.pattern == pattern);
+        let refused = here
+            && chosen::refuse(&self.state, game, pattern)
+                .await
+                .map_err(|e| text::sentence(&e.to_string()))?;
+        if !refused {
+            return Err(text::PLACE_GONE.into());
+        }
+        self.rescan().await;
+        Ok(ActionDone {
+            message: text::PLACE_REFUSED.into(),
             undo_key: None,
         })
     }

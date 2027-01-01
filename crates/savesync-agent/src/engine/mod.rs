@@ -415,6 +415,9 @@ impl Engine {
         reason: SnapshotReason,
         _lock: &GameLock,
     ) -> Result<BackupOutcome, EngineError> {
+        let declined = self.state.shared_of(&game.key)?.declined;
+        let fresh = crate::detect::shared::without_declined(game, &declined);
+        let game = fresh.as_ref().unwrap_or(game);
         if game.key_collision {
             return Ok(BackupOutcome::Skipped(SkipReason::KeyCollision));
         }

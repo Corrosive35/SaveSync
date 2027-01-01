@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use savesync_agent::custom;
+use savesync_agent::detect::observed::Suggestion;
 use savesync_agent::detect::shared::shown;
 use savesync_agent::detect::{Confidence, DetectedGame, FileClass, GameSource, Host, Presence};
 use savesync_agent::registry;
@@ -10,7 +12,7 @@ use savesync_agent::state::{Retrieval, SetAside};
 use savesync_agent::sync::ReviewSides;
 use savesync_core::api::{GameSummary, SnapshotSummary};
 use savesync_core::game_key::GameKeyKind;
-use savesync_core::{GameKey, SnapshotId, SnapshotReason};
+use savesync_core::{GameKey, RootToken, SnapshotId, SnapshotReason};
 use serde::Serialize;
 
 use crate::text;
@@ -95,6 +97,7 @@ pub struct UntrackedRow {
     pub name: String,
     pub reason: String,
     pub can_choose: bool,
+    pub suggested: bool,
 }
 
 /// Jeu ajouté à la main sur un autre appareil : son dossier reste à choisir ici.
@@ -126,6 +129,8 @@ pub struct GameFacts {
     /// Présence des saves sur cet appareil, scan après scan.
     pub presence: BTreeMap<GameKey, Presence>,
     pub pending: BTreeMap<GameKey, (Option<String>, String)>,
+    /// Un dossier trouvé pendant une partie est à vérifier.
+    pub suggested: BTreeSet<GameKey>,
 }
 
 /// Seulement tant que la version récupérée est encore l'actuelle : sinon le message serait trompeur.
@@ -234,6 +239,10 @@ pub fn untracked_reason(game: &DetectedGame) -> Option<&'static str> {
     }
 }
 
+pub fn untracked_text(game: &DetectedGame, suggested: bool) -> Option<&'static str> {
+    untracked_reason(game).map(|reason| if suggested { text::REASON_SUGGESTED } else { reason })
+}
+
 pub fn can_choose_folder(game: &DetectedGame) -> bool {
     game.source != GameSource::Manual && !game.key_collision
 }
@@ -277,6 +286,8 @@ pub fn row_state(
     }
     let note = if game.shared.to_confirm.iter().any(|p| p.added_by.is_some()) {
         Some(text::PLACE_TO_CONFIRM.to_owned())
+    } else if facts.suggested.contains(&game.key) {
+        Some(text::REASON_SUGGESTED.to_owned())
     } else {
         rules_changed(game).then(|| text::RULES_CHANGED.to_owned())
     };
@@ -293,7 +304,8 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
     };
     for game in games {
         let summary = server_game_for(server, game);
-        if let Some(reason) = untracked_reason(game)
+        let suggested = facts.suggested.contains(&game.key);
+        if let Some(reason) = untracked_text(game, suggested)
             && !tracked_here(game, facts)
         {
             view.untracked.push(UntrackedRow {
@@ -301,6 +313,7 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
                 name: game.name.clone(),
                 reason: reason.into(),
                 can_choose: can_choose_folder(game),
+                suggested,
             });
             continue;
         }
@@ -318,6 +331,7 @@ pub fn dashboard(games: &[DetectedGame], server: &[GameSummary], facts: &GameFac
                 .flatten(),
         });
     }
+    view.untracked.sort_by_key(|row| !row.suggested);
     view.to_associate = custom::waiting(server, games)
         .into_iter()
         .map(|s| AssociateRow {
@@ -428,6 +442,16 @@ pub struct ChosenView {
     pub kept: bool,
 }
 
+/// Écartés ici, mais connus depuis de SaveSync : le manifeste l'emporte sur un refus.
+pub fn resumed_places(game: &DetectedGame, host: &Host) -> Vec<String> {
+    game.shared
+        .kept
+        .iter()
+        .filter(|pattern| !game.shared.chosen.contains(pattern))
+        .map(|pattern| shown(pattern, game, host))
+        .collect()
+}
+
 pub fn chosen_folders(game: &DetectedGame, host: &Host) -> Vec<ChosenView> {
     game.shared
         .chosen
@@ -453,6 +477,80 @@ pub struct FolderPreviewView {
     pub on_server: bool,
     /// Le jeu avait trop de fichiers : ce dossier prend la place de ce qui était trouvé.
     pub replaces: bool,
+}
+
+pub fn unix_ms(at: SystemTime) -> Option<i64> {
+    let since = at.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
+}
+
+/// Dossier modifié pendant que le jeu était ouvert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestionView {
+    pub folder: String,
+    pub short: String,
+    pub files: usize,
+    pub modified_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestionsView {
+    pub folders: Vec<SuggestionView>,
+    /// La prochaine partie de ce jeu sera observée.
+    pub watched: bool,
+    /// La dernière partie l'a été, sans rien à proposer.
+    pub found_nothing: bool,
+    pub from_steam: bool,
+    /// Le jeu range ses fichiers comme sous Windows, Proton compris.
+    pub windows: bool,
+}
+
+pub fn suggestion_views(game: &DetectedGame, found: &[Suggestion]) -> Vec<SuggestionView> {
+    let shorts: Vec<Option<String>> = found.iter().map(|s| short_folder(game, s)).collect();
+    found
+        .iter()
+        .zip(&shorts)
+        .map(|(suggestion, short)| {
+            let folder = suggestion.folder.display().to_string();
+            let unique = shorts.iter().filter(|other| *other == short).count() == 1;
+            SuggestionView {
+                short: short.clone().filter(|_| unique).unwrap_or_else(|| folder.clone()),
+                folder,
+                files: suggestion.files,
+                modified_ms: unix_ms(suggestion.modified),
+            }
+        })
+        .collect()
+}
+
+/// Sans le dossier personnel, ni celui de Proton, ni AppData. Le motif dit où commence le reste ; ses noms sont lus
+/// dans le vrai chemin.
+fn short_folder(game: &DetectedGame, suggestion: &Suggestion) -> Option<String> {
+    let mut pattern = suggestion.pattern.split('/');
+    let root = pattern.next()?.strip_prefix('<')?.strip_suffix('>')?;
+    let label = match RootToken::from_name(root).ok()? {
+        RootToken::Home
+        | RootToken::WinAppData
+        | RootToken::WinLocalAppData
+        | RootToken::WinLocalAppDataLow
+        | RootToken::XdgData
+        | RootToken::XdgConfig => None,
+        RootToken::WinDocuments => Some("Documents".to_owned()),
+        RootToken::WinPublic => Some("Public".to_owned()),
+        RootToken::WinProgramData => Some("ProgramData".to_owned()),
+        RootToken::Base => Some(game.install_dir.as_deref()?.file_name()?.to_string_lossy().into_owned()),
+        _ => return None,
+    };
+    let names: Vec<String> = suggestion
+        .folder
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let rest = &names[names.len().checked_sub(pattern.count())?..];
+    let parts: Vec<String> = label.into_iter().chain(rest.iter().cloned()).collect();
+    (!parts.is_empty()).then(|| parts.join(MAIN_SEPARATOR_STR))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -527,9 +625,11 @@ pub struct GameDetailView {
     /// Emplacements proposés par un autre appareil ou trouvés par déduction : suivis après accord ici.
     pub to_confirm: Vec<PlaceView>,
     pub chosen: Vec<ChosenView>,
+    pub resumed: Vec<String>,
     pub can_choose: bool,
     pub too_many_files: bool,
     pub untracked: Option<String>,
+    pub suggested: bool,
     pub last_restore: Option<LastRestoreView>,
     pub retrieved: Option<RetrievedView>,
     pub aside: Option<AsideView>,

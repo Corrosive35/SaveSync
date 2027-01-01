@@ -14,7 +14,7 @@ use crate::settings::{self, NotifyMode, Theme};
 use crate::status::StatusView;
 use crate::view::{
     ActionDone, BatchSummary, DashboardView, FirstRunView, FolderPreviewView, FoundServer, GameDetailView, PairingView,
-    PreviewView, ReviewView, ServerChoice, VersionView,
+    PreviewView, ReviewView, ServerChoice, SuggestionsView, VersionView,
 };
 
 type Agents<'a> = State<'a, Arc<Agent>>;
@@ -176,8 +176,18 @@ pub async fn check_folder(agent: Agents<'_>, key: String, folder: String) -> Res
 }
 
 #[tauri::command]
-pub async fn choose_folder(agent: Agents<'_>, key: String, folder: String) -> Res<ActionDone> {
-    agent.choose_folder(&key, &folder).await
+pub async fn suggested_folders(agent: Agents<'_>, key: String) -> Res<SuggestionsView> {
+    agent.suggested_folders(&key).await
+}
+
+#[tauri::command]
+pub async fn choose_folder(
+    agent: Agents<'_>,
+    key: String,
+    folder: String,
+    replaced: Option<String>,
+) -> Res<ActionDone> {
+    agent.choose_folder(&key, &folder, replaced.as_deref()).await
 }
 
 #[tauri::command]
@@ -188,6 +198,11 @@ pub async fn withdraw_folder(agent: Agents<'_>, key: String, pattern: String) ->
 #[tauri::command]
 pub async fn confirm_place(agent: Agents<'_>, key: String, pattern: String) -> Res<ActionDone> {
     agent.confirm_place(&key, &pattern).await
+}
+
+#[tauri::command]
+pub async fn refuse_place(agent: Agents<'_>, key: String, pattern: String) -> Res<ActionDone> {
+    agent.refuse_place(&key, &pattern).await
 }
 
 #[tauri::command]

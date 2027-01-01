@@ -120,6 +120,16 @@ export function missingNote(lastSeenMs: number | null, serverNote: string | null
   return [`${t.stateMissing}.`, seen, serverNote ?? ''].filter(Boolean).join(' ');
 }
 
+/** Un même dossier peut avoir une carte par type de fichiers : chacune dit lesquels. */
+export function placeLines(path: string): string[] {
+  const parts = path.split('/');
+  const last = parts.pop() ?? '';
+  if (!last.includes('*')) return [path];
+  const deep = last !== '**' && parts[parts.length - 1] === '**';
+  if (deep) parts.pop();
+  return [t.placeFiles(last, deep), parts.join('/')];
+}
+
 /** Une récupération instantanée ne dit rien : seulement au-delà de 2 s, ou en cas d'échec. */
 export const SHOW_AFTER = 2_000;
 

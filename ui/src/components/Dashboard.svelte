@@ -40,6 +40,7 @@
   let backingUp = $state(false);
   let adding = $state<AddMode | null>(null);
   let choosing = $state<{ key: string; name: string } | null>(null);
+  let unfolded = $state(false);
   let now = $state(Date.now());
   let launchOffer = $state(false);
 
@@ -130,6 +131,14 @@
     }
   });
 
+  const toCheck = $derived(view?.untracked.filter((row) => row.suggested).length ?? 0);
+  const worthOpening = $derived(view !== null && (view.games.length === 0 || toCheck > 0));
+
+  // Une seule fois : chaque actualisation de la liste rouvrirait ou refermerait ce que l'utilisateur a choisi.
+  $effect(() => {
+    if (worthOpening) unfolded = true;
+  });
+
   function subline(row: GameRow): string {
     switch (row.state) {
       case 'busy':
@@ -139,7 +148,7 @@
       case 'pending':
         return `${t.pendingTitle(row.pendingFrom)}. ${row.message ?? ''}`.trim();
       case 'new':
-        return t.stateNew;
+        return row.message ?? t.stateNew;
       case 'missing':
         return `${t.stateMissing}. ${missingLine(row.lastSeenMs, row.message)}`.trim();
       case 'error':
@@ -285,15 +294,18 @@
     <section class="stack tight">
       {#if view.untracked.length > 0}
         <h2 class="section-title">{t.missingGame}</h2>
-        {#if view.games.length > 0}<p class="muted small">{t.missingGameHelp}</p>{/if}
-        <details class="untracked" open={view.games.length === 0}>
-          <summary>{t.untracked(view.untracked.length)}</summary>
+        {#if view.games.length > 0}<p class="muted small section-help">{t.missingGameHelp}</p>{/if}
+        <details class="untracked" bind:open={unfolded}>
+          <summary>
+            {t.untracked(view.untracked.length)}
+            {#if toCheck > 0}<span class="state choose pill">{t.untrackedToCheck(toCheck)}</span>{/if}
+          </summary>
           <ul class="card">
             {#each view.untracked as row (row.key)}
               <li>
                 <button class="ghost open" onclick={() => onOpenGame(row.key)}>
                   <span class="name">{row.name}</span>
-                  <span class="muted small">{row.reason}</span>
+                  <span class="muted small" class:found={row.suggested}>{row.reason}</span>
                 </button>
                 {#if row.canChoose}
                   <button
@@ -512,6 +524,10 @@
     color: var(--muted);
   }
 
+  .section-help {
+    padding: 0 8px;
+  }
+
   .tight {
     gap: 6px;
   }
@@ -559,6 +575,14 @@
     gap: 0;
     padding: 6px 8px;
     text-align: left;
+  }
+
+  .untracked .open .small {
+    font-weight: 400;
+  }
+
+  .untracked .found {
+    color: var(--accent);
   }
 
   .untracked li + li {

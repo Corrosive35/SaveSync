@@ -67,6 +67,7 @@ export interface UntrackedRow {
   name: string;
   reason: string;
   canChoose: boolean;
+  suggested: boolean;
 }
 
 export interface AssociateRow {
@@ -153,6 +154,24 @@ export interface FolderPreview {
   replaces: boolean;
 }
 
+export interface SuggestedFolder {
+  folder: string;
+  short: string;
+  files: number;
+  modifiedMs: number | null;
+}
+
+export interface Suggestions {
+  folders: SuggestedFolder[];
+  /** La prochaine partie de ce jeu sera observée. */
+  watched: boolean;
+  /** La dernière partie l'a été, sans rien à proposer. */
+  foundNothing: boolean;
+  fromSteam: boolean;
+  /** Le jeu range ses fichiers comme sous Windows, Proton compris. */
+  windows: boolean;
+}
+
 export interface GameDetailView {
   key: string;
   name: string;
@@ -169,9 +188,12 @@ export interface GameDetailView {
   needsConfirmation: boolean;
   toConfirm: PlaceToConfirm[];
   chosen: ChosenFolder[];
+  /** Écartés ici, mais connus depuis de SaveSync : de nouveau sauvegardés. */
+  resumed: string[];
   canChoose: boolean;
   tooManyFiles: boolean;
   untracked: string | null;
+  suggested: boolean;
   lastRestore: LastRestoreView | null;
   retrieved: RetrievedView | null;
   aside: AsideView | null;
@@ -367,8 +389,11 @@ export const api = {
   takeAside: (key: string) => invoke<ActionDone>('take_aside', { key }),
   forgetAside: (key: string) => invoke<ActionDone>('forget_aside', { key }),
   confirmPlace: (key: string, pattern: string) => invoke<ActionDone>('confirm_place', { key, pattern }),
+  refusePlace: (key: string, pattern: string) => invoke<ActionDone>('refuse_place', { key, pattern }),
   checkFolder: (key: string, folder: string) => invoke<FolderPreview>('check_folder', { key, folder }),
-  chooseFolder: (key: string, folder: string) => invoke<ActionDone>('choose_folder', { key, folder }),
+  suggestedFolders: (key: string) => invoke<Suggestions>('suggested_folders', { key }),
+  chooseFolder: (key: string, folder: string, replaced: string | null) =>
+    invoke<ActionDone>('choose_folder', { key, folder, replaced }),
   withdrawFolder: (key: string, pattern: string) => invoke<ActionDone>('withdraw_folder', { key, pattern }),
   hideMissing: (key: string) => invoke<ActionDone>('hide_missing', { key }),
   updateVersion: (key: string, version: string, pinned: boolean | null, label: string | null) =>

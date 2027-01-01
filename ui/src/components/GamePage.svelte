@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
 
-  import { api, errorText, on, type ActionDone, type ChosenFolder, type GameDetailView, type VersionView } from '../lib/api';
+  import { api, errorText, on, type ActionDone, type ChosenFolder, type GameDetailView, type PlaceToConfirm, type VersionView } from '../lib/api';
   import { asideParagraph, forgetBody } from '../lib/aside';
   import { groupByDay, plural, relativeTime, size, timeOfDay, versionDate } from '../lib/format';
   import { copyDiagnostic, exportDiagnostic } from '../lib/diagnostic';
+  import { placeTarget } from '../lib/folder';
   import { missingLine, t } from '../lib/strings';
   import { showToast } from '../lib/toast.svelte';
   import ChooseFolder from './ChooseFolder.svelte';
@@ -29,9 +30,11 @@
   let asking = $state<'take' | 'forget' | null>(null);
   let taking = $state(false);
   let choosing = $state(false);
-  let confirming = $state<string | null>(null);
+  let answering = $state<{ pattern: string; refused: boolean } | null>(null);
   let addingFolder = $state(false);
+  let replaced = $state<PlaceToConfirm | null>(null);
   let withdrawing = $state<ChosenFolder | null>(null);
+  let refusing = $state<PlaceToConfirm | null>(null);
   let now = $state(Date.now());
 
   const groups = $derived(groupByDay(versions, (v) => v.createdAtMs, now));
@@ -154,16 +157,21 @@
   }
 
   async function confirmPlace(pattern: string) {
-    confirming = pattern;
+    answering = { pattern, refused: false };
     try {
       const done = await api.confirmPlace(key, pattern);
       showToast({ message: done.message, action: done.undoKey ? { label: t.undo, run: undo } : undefined });
     } catch (error) {
       showToast({ message: errorText(error), error: true });
     } finally {
-      confirming = null;
+      answering = null;
     }
     await load();
+  }
+
+  function openFolder(place: PlaceToConfirm | null = null) {
+    replaced = place;
+    addingFolder = true;
   }
 
   function closeFolder(done: ActionDone | null) {
@@ -183,6 +191,23 @@
       showToast({ message: errorText(error), error: true });
     }
     load();
+  }
+
+  async function refusePlace() {
+    const pattern = refusing?.pattern;
+    refusing = null;
+    if (pattern === undefined) return;
+    answering = { pattern, refused: true };
+    try {
+      showToast({ message: (await api.refusePlace(key, pattern)).message });
+    } catch (error) {
+      showToast({ message: errorText(error), error: true });
+    } finally {
+      answering = null;
+    }
+    await load();
+    await tick();
+    document.querySelector<HTMLElement>('main .primary')?.focus();
   }
 
   async function hideMissing() {
@@ -307,13 +332,24 @@
         {#if detail.untracked}
           <p class="notice">{detail.untracked}.</p>
           {#if detail.canChoose}
-            <p class="muted small">{detail.tooManyFiles ? t.tooManyHelp : t.untrackedHelp}</p>
-            <button class="primary wide" onclick={() => (addingFolder = true)}>
+            {#if detail.tooManyFiles || !detail.suggested}
+              <p class="muted small">
+                {detail.tooManyFiles ? t.tooManyHelp : detail.versionCount ? t.untrackedAgainHelp : t.untrackedHelp}
+              </p>
+            {/if}
+            <button class="primary wide" onclick={() => openFolder()}>
               <Icon name="folder" />
               {t.chooseSaveFolder}
             </button>
           {/if}
         {:else if detail.state !== 'missing'}
+          {#if detail.suggested && detail.canChoose}
+            <p class="notice">{t.suggestedReason}.</p>
+            <button class="wide" onclick={() => openFolder()}>
+              <Icon name="folder" />
+              {t.chooseSaveFolder}
+            </button>
+          {/if}
           <button
             class="wide"
             class:primary={detail.state !== 'review'}
@@ -370,22 +406,44 @@
       {#if detail.toConfirm.length > 0}
         <section class="card aside stack">
           <h2 id="places-title">{t.placesTitle}</h2>
-          <p class="muted small">{t.placesHelp}</p>
+          <p class="muted small">{t.placesHelp}{detail.toConfirm.length > 1 ? ` ${t.placesEach}` : ''}</p>
           {#each detail.toConfirm as place, index (place.pattern)}
+            {@const target = placeTarget(place.path)}
+            {@const working = answering?.pattern === place.pattern ? answering : null}
             <div class="stack">
-              <p id="place-{index}"><code>{place.path}</code></p>
+              <p id="place-{index}">
+                {#if target.files}<strong class="files">{target.files}</strong>{/if}
+                <code>{target.folder}</code>
+              </p>
               <p class="muted small">{t.placeFrom(place.deviceName, place.foundHere)}</p>
               <div class="actions">
                 <button
                   aria-describedby="place-{index}"
-                  disabled={confirming !== null}
+                  disabled={answering !== null}
                   onclick={() => confirmPlace(place.pattern)}
                 >
-                  {#if confirming === place.pattern}<span class="spinner"></span>{/if}
+                  {#if working && !working.refused}<span class="spinner"></span>{/if}
                   {t.confirmPlace}
                 </button>
-                {#if place.foundHere && !place.deviceName && detail.canChoose}
-                  <button class="ghost" onclick={() => (addingFolder = true)}>{t.chooseOtherFolder}</button>
+                {#if place.foundHere}
+                  <button
+                    aria-describedby="place-{index}"
+                    disabled={answering !== null}
+                    onclick={() => (refusing = place)}
+                  >
+                    {#if working?.refused}<span class="spinner"></span>{/if}
+                    {target.files ? t.refuseFiles : t.refusePlace}
+                  </button>
+                  {#if detail.canChoose}
+                    <button
+                      class="ghost"
+                      aria-describedby="place-{index}"
+                      disabled={answering !== null}
+                      onclick={() => openFolder(place)}
+                    >
+                      {t.chooseOtherFolder}
+                    </button>
+                  {/if}
                 {/if}
               </div>
             </div>
@@ -523,6 +581,9 @@
             {#if detail.moreLocations > 0}
               <p class="muted small">{t.moreLocations(detail.moreLocations)}</p>
             {/if}
+            {#each detail.resumed as path (path)}
+              <p class="small"><span class="mono">{path}</span><br />{t.placeResumed}</p>
+            {/each}
           </div>
           {#if detail.chosen.length > 0}
             <div class="stack tight">
@@ -544,7 +605,7 @@
             </div>
           {/if}
           {#if detail.canChoose && !detail.untracked}
-            <button onclick={() => (addingFolder = true)}>
+            <button onclick={() => openFolder()}>
               <Icon name="plus" />
               {t.addSaveFolder}
             </button>
@@ -593,6 +654,7 @@
     gameKey={key}
     name={detail.name}
     adding={!detail.untracked && !detail.tooManyFiles}
+    {replaced}
     onClose={closeFolder}
   />
 {/if}
@@ -604,6 +666,16 @@
     confirmLabel={t.withdrawFolder}
     onConfirm={withdrawFolder}
     onCancel={() => (withdrawing = null)}
+  />
+{/if}
+
+{#if refusing !== null}
+  <Confirm
+    title={t.refuseTitle(placeTarget(refusing.path).name)}
+    body={t.refuseBody}
+    confirmLabel={t.refuseConfirm}
+    onConfirm={refusePlace}
+    onCancel={() => (refusing = null)}
   />
 {/if}
 
@@ -671,6 +743,10 @@
   .last-restore {
     padding: 8px 8px 8px 16px;
     color: var(--muted);
+  }
+
+  .files {
+    display: block;
   }
 
   .aside-text {

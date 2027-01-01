@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use savesync_agent::client::ClientError;
-use savesync_agent::detect::DetectedGame;
 use savesync_agent::detect::shared::confirm;
+use savesync_agent::detect::{DetectedGame, observed};
 use savesync_agent::engine::{ARCHIVE_LABEL, BackupOutcome, SkipReason, is_archive_version};
 use savesync_agent::restore::{self, Blocker, RestoreError, RestoreOptions, Restorer, SafetyCause, VersionChoice};
 use savesync_agent::sync::{SyncMode, SyncOutcome, Syncer, aside};
@@ -16,7 +16,7 @@ use crate::text;
 use crate::view::{
     self, ActionDone, AsideView, DashboardView, GameDetailView, GameFacts, LastRestoreView, PreviewView, ReviewView,
     VersionView, aside_view, last_seen, preview_view, retrieved_view, review_view, row_state, server_game,
-    tracked_here, untracked_reason, version_view,
+    tracked_here, untracked_text, version_view,
 };
 
 pub const VERSIONS_PAGE: u32 = 30;
@@ -81,6 +81,11 @@ impl Agent {
             retrievals,
             presence,
             pending,
+            suggested: games
+                .iter()
+                .filter(|game| observed::has_suggestions(&self.state, game))
+                .map(|game| game.key.clone())
+                .collect(),
         }
     }
 
@@ -147,6 +152,7 @@ impl Agent {
             }
         }
         let facts = self.game_facts(std::slice::from_ref(&game));
+        let suggested = facts.suggested.contains(&game.key);
         let (state, last_backup_ms, message) = row_state(&game, summary.as_ref(), &facts);
         let head = summary.as_ref().and_then(|s| s.head.as_ref());
         let head_id = head.map(|h| h.id);
@@ -201,11 +207,13 @@ impl Agent {
             needs_confirmation: game.needs_confirmation(),
             to_confirm: places,
             chosen: view::chosen_folders(&game, &self.host),
+            resumed: view::resumed_places(&game, &self.host),
             can_choose: view::can_choose_folder(&game),
             too_many_files: game.truncated,
             untracked: (!tracked_here(&game, &facts))
-                .then(|| untracked_reason(&game).map(str::to_owned))
+                .then(|| untracked_text(&game, suggested).map(str::to_owned))
                 .flatten(),
+            suggested,
             last_restore,
             retrieved: retrieved_view(&key, summary.as_ref(), &facts),
             aside: self.aside(&game).await,

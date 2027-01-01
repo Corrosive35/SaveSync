@@ -714,6 +714,7 @@ impl Agent {
                 }
                 return;
             }
+            WatchEvent::Suggested { name, .. } => self.notify(Notice::Problem, text::notify_suggested(&name)),
             WatchEvent::ProbeFailed(error) => eprintln!("Surveillance des parties impossible : {error}"),
             WatchEvent::ScanFailed(error) => eprintln!("Recherche des jeux impossible : {error}"),
         }

@@ -15,6 +15,7 @@ use savesync_agent::client::{
 use savesync_agent::custom;
 use savesync_agent::detect::chosen;
 use savesync_agent::detect::install_fingerprint;
+use savesync_agent::detect::observed;
 use savesync_agent::detect::shared::shown;
 use savesync_agent::detect::{
     DetectedGame, GameSource, Host, MANIFEST_ATTRIBUTION, MANIFEST_URL, Manifest, ManifestCache, ScanOptions,
@@ -63,7 +64,8 @@ Utilisation :
   savesync folder <jeu> <dossier> [--yes]
                                        Choisit le dossier de sauvegarde d'un jeu trouvé par SaveSync
   savesync folder <jeu> [--remove <dossier>]
-                                       Liste les dossiers choisis ainsi, ou en retire un (rien n'est supprimé)
+                                       Liste les dossiers choisis ainsi et ceux que SaveSync devine ou propose, ou
+                                       retire un dossier choisi ou deviné (rien n'est supprimé)
   savesync remove <jeu>                Retire un jeu ajouté à la main (rien n'est supprimé, ni ici ni sur le serveur)
   savesync unlink                      Délie cet appareil du serveur (rien n'est supprimé sur le serveur)
   savesync diagnose [--game <jeu>]     Affiche un diagnostic à joindre à une demande d'aide : noms des jeux et de
@@ -743,14 +745,32 @@ impl App {
             .iter()
             .map(|pattern| (pattern, shown(pattern, game, &self.host)))
             .collect();
+        let guesses: Vec<(&String, String)> = game
+            .shared
+            .to_confirm
+            .iter()
+            .filter(|place| place.found_here)
+            .map(|place| (&place.pattern, place.shown(game, &self.host)))
+            .collect();
         if let Some(wanted) = remove {
             let full = std::env::current_dir()?.join(&wanted).display().to_string();
-            let found = places.iter().find(|(pattern, path)| {
-                **pattern == wanted || path.trim_end_matches(['/', '\\']) == full.trim_end_matches(['/', '\\'])
-            });
-            let Some((pattern, _)) = found else {
+            let asked = |pattern: &str, path: &str| {
+                pattern == wanted || path.trim_end_matches(['/', '\\']) == full.trim_end_matches(['/', '\\'])
+            };
+            let Some((pattern, _)) = places.iter().find(|(pattern, path)| asked(pattern, path)) else {
+                let guess = guesses.iter().find(|(pattern, path)| asked(pattern, path));
+                if let Some((pattern, _)) = guess
+                    && chosen::refuse(&self.state, game, pattern).await?
+                {
+                    println!(
+                        "Emplacement refusé : il n'est plus sauvegardé depuis cet appareil. Rien n'a été supprimé : ses \
+                         fichiers restent ici. S'ils ont déjà été envoyés, ou attendent de l'être, votre serveur les \
+                         garde dans les versions existantes et les suivantes."
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
                 return Err(Fail(format!(
-                    "ce dossier n'est pas parmi ceux choisis pour « {} » : `savesync folder <jeu>` les liste.",
+                    "cet emplacement n'est ni choisi ni deviné pour « {} » : `savesync folder <jeu>` les liste.",
                     game.name
                 )));
             };
@@ -771,6 +791,22 @@ impl App {
             }
             for (_, path) in places {
                 println!("  {path}");
+            }
+            for (_, path) in &guesses {
+                println!("{}", text::guessed(&game.key, path));
+            }
+            let found = observed::suggestions(&self.state, &self.host, &games, game)?;
+            if !found.is_empty() {
+                println!("{}", text::suggestions(&game.key, &found));
+            } else if game.files.is_empty() {
+                let found_nothing = observed::found_nothing(&self.state, game);
+                if found_nothing || self.state.server_link()?.is_some() && observed::watched(&self.host, game) {
+                    let windows = cfg!(windows) || game.proton_prefix.is_some();
+                    println!(
+                        "{}",
+                        text::no_folder(found_nothing, game.steam_appid.is_some(), windows)
+                    );
+                }
             }
             return Ok(ExitCode::SUCCESS);
         };
@@ -797,7 +833,7 @@ impl App {
             println!("Rien n'a été changé.");
             return Ok(ExitCode::FAILURE);
         }
-        chosen::choose(&self.state, &self.host, &games, game, &folder)?;
+        chosen::choose(&self.state, &self.host, &games, game, &folder, None)?;
         println!("Dossier choisi pour « {} ».", game.name);
         if self.state.server_link()?.is_none() {
             return Ok(ExitCode::SUCCESS);
@@ -1003,6 +1039,9 @@ impl App {
                 }
             }
             WatchEvent::Live(_) => {}
+            WatchEvent::Suggested { game, name } => {
+                println!("{name} : dossier possible trouvé. Pour le vérifier : savesync folder {game}")
+            }
             WatchEvent::ProbeFailed(error) => println!("Surveillance des parties impossible : {error}"),
             WatchEvent::ScanFailed(error) => println!("Recherche des jeux impossible : {error}"),
         };

@@ -461,6 +461,17 @@ impl LocalState {
         Ok(())
     }
 
+    pub fn settings_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, StateError> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, ?2) = ?1 ORDER BY key")?;
+        let rows = statement.query_map(
+            params![prefix, i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn auto_retrieve(&self) -> Result<bool, StateError> {
         Ok(self.setting(AUTO_RETRIEVE_KEY)?.as_deref() != Some("false"))
     }

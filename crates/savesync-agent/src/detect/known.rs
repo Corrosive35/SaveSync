@@ -346,6 +346,7 @@ pub fn scan_remembering(mut options: ScanOptions<'_>, state: &LocalState) -> Sca
     }
     gone.sort();
     gone.dedup();
+    let _ = super::observed::forget_settled(state, &report.games, std::time::SystemTime::now());
     if !gone.is_empty() {
         let _ = state.forget_known_locations(&gone);
         let _ = state.forget_presence(&gone);

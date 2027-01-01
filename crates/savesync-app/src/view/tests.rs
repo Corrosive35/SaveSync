@@ -477,3 +477,103 @@ fn drives_are_named_as_steam_names_them() {
         "le disque interne"
     );
 }
+
+#[test]
+fn games_with_a_possible_folder_come_first_and_say_so() {
+    let hades = game("steam:1145360", "Hades", &["/home/deck/hades/Profile1.sav"]);
+    let quiet = game("steam:400", "Avant", &[]);
+    let found = game("steam:700009", "Petit Jeu", &[]);
+    let mut facts = GameFacts::default();
+    facts.suggested.insert(found.key.clone());
+    let view = dashboard(&[hades, quiet, found], &[], &facts);
+    let rows: Vec<(&str, &str, bool)> = view
+        .untracked
+        .iter()
+        .map(|r| (r.name.as_str(), r.reason.as_str(), r.suggested))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Petit Jeu", "Dossier possible trouvé : à vérifier", true),
+            ("Avant", "Aucune sauvegarde trouvée", false),
+        ]
+    );
+}
+
+fn suggestion(folder: &Path, pattern: &str) -> Suggestion {
+    Suggestion {
+        folder: folder.to_path_buf(),
+        pattern: pattern.into(),
+        files: 2,
+        modified: UNIX_EPOCH + std::time::Duration::from_millis(1_800_000_000_000),
+    }
+}
+
+#[test]
+fn suggested_folders_are_shown_without_the_proton_or_personal_folder() {
+    let game = game("steam:700009", "Petit Jeu", &[]);
+    let user = Path::new("/home/deck/.local/share/Steam/steamapps/compatdata/700009/pfx/drive_c/users/steamuser");
+    let short = |folder: &Path, pattern: &str| {
+        let [view] = suggestion_views(&game, &[suggestion(folder, pattern)])
+            .try_into()
+            .unwrap();
+        assert_eq!(view.folder, folder.display().to_string(), "complet dans l'aperçu");
+        assert_eq!((view.files, view.modified_ms), (2, Some(1_800_000_000_000)));
+        view.short.replace(MAIN_SEPARATOR_STR, "/")
+    };
+    for (folder, pattern, expected) in [
+        (
+            user.join("AppData/LocalLow/Petit Studio/Petit Jeu"),
+            "<winLocalAppDataLow>/Petit Studio/Petit Jeu",
+            "Petit Studio/Petit Jeu",
+        ),
+        (
+            user.join("Documents/My Games/Petit Jeu"),
+            "<winDocuments>/My Games/Petit Jeu",
+            "Documents/My Games/Petit Jeu",
+        ),
+        (
+            user.join("Saved Games/Petit Jeu"),
+            "<home>/Saved Games/Petit Jeu",
+            "Saved Games/Petit Jeu",
+        ),
+        (
+            PathBuf::from("/home/deck/.config/unity3d/Studio"),
+            "<xdgConfig>/unity3d/Studio",
+            "unity3d/Studio",
+        ),
+        (
+            game.install_dir.clone().unwrap().join("Saves"),
+            "<base>/Saves",
+            "Petit Jeu/Saves",
+        ),
+        (game.install_dir.clone().unwrap(), "<base>", "Petit Jeu"),
+    ] {
+        assert_eq!(short(&folder, pattern), expected);
+    }
+    let kept = Path::new("/ailleurs/Saves");
+    assert_eq!(short(kept, "<root>/Saves"), "/ailleurs/Saves");
+}
+
+#[cfg(windows)]
+#[test]
+fn suggested_folders_on_windows_keep_its_separators() {
+    let game = game("steam:700009", "Petit Jeu", &[]);
+    let folder = Path::new(r"D:\Mes documents\My Games\Petit Jeu");
+    let views = suggestion_views(&game, &[suggestion(folder, "<winDocuments>/My Games/Petit Jeu")]);
+    assert_eq!(views[0].short, r"Documents\My Games\Petit Jeu");
+}
+
+#[test]
+fn two_suggested_folders_never_look_the_same() {
+    let game = game("steam:700009", "Petit Jeu", &[]);
+    let data = Path::new("/pfx/drive_c/users/steamuser/AppData");
+    let found = [
+        suggestion(&data.join("Roaming/Petit Jeu"), "<winAppData>/Petit Jeu"),
+        suggestion(&data.join("Local/Petit Jeu"), "<winLocalAppData>/Petit Jeu"),
+    ];
+    let views = suggestion_views(&game, &found);
+    for (view, suggestion) in views.iter().zip(&found) {
+        assert_eq!(view.short, suggestion.folder.display().to_string());
+    }
+}

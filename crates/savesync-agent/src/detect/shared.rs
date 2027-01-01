@@ -37,6 +37,8 @@ pub struct SharedState {
     pub recheck: bool,
     /// Dossiers choisis puis retirés ici : ni suivis, ni proposés à nouveau.
     pub withdrawn: BTreeSet<String>,
+    /// Déductions refusées ici, au motif exact : leurs voisins du même dossier restent suivis et proposés.
+    pub declined: BTreeSet<String>,
     /// Choisis pour un jeu où la détection trouvait trop de fichiers : ils la remplacent, tant qu'il en reste un.
     pub only_chosen: bool,
 }
@@ -384,13 +386,16 @@ fn kept_anyway(
         .filter_map(|k| Some((k.pattern.as_str(), Pattern::parse(&k.pattern)?)))
         .collect();
     let withdrawn = input.state.withdrawn.iter();
-    let withdrawn = withdrawn.filter_map(|text| Some((text.as_str(), Pattern::parse(text)?)));
+    let withdrawn = withdrawn.filter_map(|text| Some((text.as_str(), Pattern::parse(text)?, false)));
+    let declined = input.state.declined.iter();
+    let declined = declined.filter_map(|text| Some((text.as_str(), Pattern::parse(text)?, true)));
     let rules = game.classes.save_rules();
     chosen
         .iter()
-        .cloned()
+        .map(|(text, pattern)| (*text, pattern.clone(), false))
         .chain(withdrawn)
-        .filter(|(text, pattern)| {
+        .chain(declined)
+        .filter(|(text, pattern, exact)| {
             let mut others = chosen.iter().filter(|(other, _)| other != text).peekable();
             let detected = !game.truncated && (!only_chosen || others.peek().is_none());
             if (detected || only_chosen) && others.any(|(_, other)| other.covers(pattern)) {
@@ -403,7 +408,11 @@ fn kept_anyway(
                         && (shared && vouches(rule, envs, host) || game.within_own_locations(pattern, envs, host))
                 })
             };
-            let folder = pattern.folder(false).unwrap_or_else(|| pattern.clone());
+            let folder = if *exact {
+                pattern.clone()
+            } else {
+                pattern.folder(false).unwrap_or_else(|| pattern.clone())
+            };
             let partly = || {
                 game.files.iter().any(|f| {
                     folder.matches(&f.logical)
@@ -412,7 +421,7 @@ fn kept_anyway(
             };
             detected && (whole() || partly())
         })
-        .map(|(text, _)| text.to_owned())
+        .map(|(text, _, _)| text.to_owned())
         .collect()
 }
 
@@ -435,6 +444,7 @@ fn left_folders(
             pattern.folder(is_file).unwrap_or(pattern)
         })
         .collect();
+    left.extend(input.state.declined.iter().filter_map(|text| Pattern::parse(text)));
     if options.custom_games.is_empty() || paths().next().is_none() {
         return left;
     }
@@ -443,6 +453,39 @@ fn left_folders(
         left.extend(folder_pattern(&envs, &custom.folder).filter(|folder| paths().any(|p| folder.matches(p))));
     }
     left
+}
+
+/// Refus noté après le scan qui a donné `game` : ses fichiers ne partent pas, et la version garde ceux qu'elle avait.
+pub(crate) fn without_declined(game: &DetectedGame, declined: &BTreeSet<String>) -> Option<DetectedGame> {
+    let patterns: Vec<Pattern> = declined.iter().filter_map(|text| Pattern::parse(text)).collect();
+    let out = |f: &SaveFile| {
+        f.origin != Confidence::Manifest
+            && !game.classes.settled(&f.logical)
+            && patterns.iter().any(|p| p.matches(&f.logical))
+    };
+    let gone: Vec<&SaveFile> = game
+        .files
+        .iter()
+        .chain(&game.shared.joining)
+        .filter(|f| out(f))
+        .collect();
+    if gone.is_empty() {
+        return None;
+    }
+    let mut fresh = game.clone();
+    fresh.files.retain(|f| !out(f));
+    fresh.shared.joining.retain(|f| !out(f));
+    for file in gone {
+        fresh.classes.sharing.here.remove(file.logical.as_str());
+    }
+    fresh.shared.to_confirm.retain(|c| !declined.contains(&c.pattern));
+    for pattern in patterns {
+        let sharing = &mut fresh.classes.sharing;
+        if !sharing.follows(&pattern) && !sharing.elsewhere.contains(&pattern) {
+            sharing.elsewhere.push(pattern);
+        }
+    }
+    Some(fresh)
 }
 
 /// Un dossier d'ici, vu par ce jeu ; `envs` : liens suivis. Une racine du jeu n'a pas de motif.

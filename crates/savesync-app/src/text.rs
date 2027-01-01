@@ -128,6 +128,7 @@ pub const INCOMPLETE_SCAN: &str = "La recherche des sauvegardes n'a pas pu tout 
      bientôt ; en attendant, rien n'est envoyé ni remplacé.";
 pub const PLACE_TO_CONFIRM: &str = "Emplacement à confirmer, proposé par un autre de vos appareils.";
 pub const PLACE_GONE: &str = "Cet emplacement n'est plus proposé pour ce jeu.";
+pub const PLACE_REFUSED: &str = "Cet emplacement n'est plus sauvegardé depuis cet appareil. Rien n'a été supprimé.";
 pub const PLACE_CONFIRMED: &str = "Emplacement confirmé : ses fichiers seront sauvegardés avec ce jeu.";
 pub const PLACE_RETRIEVED: &str = "Emplacement confirmé : la dernière version y a été mise en place.";
 pub const PLACE_BOTH_KEPT: &str = "Emplacement confirmé. Il contient déjà une autre partie de ce jeu : les deux sont gardées, vous pourrez choisir \
@@ -172,6 +173,7 @@ pub fn foreign_prefix(found: &str, installed: &str) -> String {
 pub const MISSING_SERVER_INTACT: &str = "Vos versions sont intactes sur le serveur.";
 
 pub const REASON_NO_SAVES: &str = "Aucune sauvegarde trouvée";
+pub const REASON_SUGGESTED: &str = "Dossier possible trouvé : à vérifier";
 pub const REASON_COLLISION: &str = "Deux jeux portent ce nom";
 pub const REASON_TOO_MANY: &str = "Trop de fichiers";
 
@@ -302,6 +304,10 @@ pub fn notify_missing(game: &str) -> String {
     format!(
         "SaveSync ne trouve plus les sauvegardes de {game} sur cet appareil. Vos versions sont intactes sur le serveur."
     )
+}
+
+pub fn notify_suggested(game: &str) -> String {
+    format!("SaveSync a peut-être trouvé les sauvegardes de « {game} » : ouvrez l'app pour vérifier.")
 }
 
 pub fn notify_stale(game: &str, device: Option<&str>) -> String {

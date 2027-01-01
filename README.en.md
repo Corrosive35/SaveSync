@@ -41,6 +41,8 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   then backs the game up like the others. Your other devices offer the same location, so it must be in your personal
   folders or in the game's own folder, not elsewhere on a disk. For a game marked "Trop de fichiers" (too many files),
   only the chosen folder is backed up.
+  Not sure which folder to choose? Start the game, save, then close it: a few minutes later, SaveSync may offer the
+  folders that changed while you were playing. None is backed up until you choose it.
   **Add a game** is for a game SaveSync does not find at all: choose the folder where it keeps its saves and give it a
   name; everything in that folder is backed up. On your other devices, the game shows up with **Choose the folder**:
   once its folder is chosen, its latest version is restored there (your files are copied first), and it is then backed
@@ -51,7 +53,9 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
   the final boss") and be **pinned**: a pinned version is never deleted automatically. The "Advanced" section opens
   the save folder, lists file locations, shows which launcher found the game, and lets you add a save folder or
   remove one (its files and its versions stay). A game added by hand can be removed
-  from the device there: neither its files nor its versions on the server are deleted.
+  from the device there: neither its files nor its versions on the server are deleted. When SaveSync has guessed where
+  the saves are, the page asks you to confirm or refuse it. Once refused, it is no longer backed up from this device;
+  its files stay here, and those already sent stay in the versions on your server, existing and future ones.
 - **Automatic retrieval**: when another device has backed up more recent progress, SaveSync puts it in place on
   this one, with the game closed, if you have not played here in the meantime ("Récupéré depuis Steam Deck · il y a
   2 min"). The server tells the app as soon as another version arrives (recent server): retrieval happens right away.
@@ -350,10 +354,10 @@ cargo run -p savesync-cli -- find
 | `savesync undo <game>` | Undoes the game's last restore: its previous files are put back. An undo can itself be undone |
 | `savesync add <folder> [--name name]` | Adds a game by hand: everything in the folder is backed up. Without a name, the game folder's is used ("Petit Jeu" for `…/Petit Jeu/Saves`). If a game with the same name was added by hand on another device, this folder is linked to it and its latest version is restored there; `savesync status` lists such games |
 | `savesync folder <game> <folder> [--yes]` | Gives the save folder of a game SaveSync has found: its content is shown, then a confirmation is asked for. If the server already has another playthrough, both are kept |
-| `savesync folder <game> [--remove <folder>]` | Lists the folders given this way for the game, or removes one: neither its files nor its versions on the server are deleted |
+| `savesync folder <game> [--remove <folder>]` | Lists the folders given this way for the game and those SaveSync guesses or offers after you have played. With `--remove`, removes a given folder or refuses a guessed one: it is no longer backed up, but neither its files nor its versions on the server are deleted |
 | `savesync remove <game>` | Removes a game added by hand from this device: neither its files nor its versions on the server are deleted |
 | `savesync unlink` | Unlinks this device from the server: it forgets the server's address and its access. Nothing is deleted on the server |
-| `savesync diagnose [--game <game>]` | Prints a diagnostic to attach to a request for help: names of games, their folders and the files found, end of the logs. Never the content of your files nor the access to the server |
+| `savesync diagnose [--game <game>]` | Prints a diagnostic to attach to a request for help: names of games, their folders, the files found and the folders that changed while playing, end of the logs. Never the content of your files nor the access to the server |
 
 `restore` accepts `--dry-run` (preview only, nothing is written), `--yes` (no question) and `--steam-cloud`: a game
 tracked by Steam Cloud is only restored on this explicit request, since Steam puts its saves back by itself. A restore

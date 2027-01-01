@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use savesync_core::save_location::{PatternError, SavePattern};
 use savesync_core::{GameKey, LogicalPath, RootToken};
@@ -17,6 +17,8 @@ use crate::engine::watch::too_broad;
 use crate::state::{LocalState, StateError};
 
 pub const PREVIEW_NAMES: usize = 5;
+/// Le temps d'un envoi ordinaire ; au-delà, l'utilisateur réessaie plutôt que d'attendre sans savoir.
+pub const REFUSE_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum ChosenError {
@@ -40,6 +42,8 @@ pub enum ChosenError {
          sauvegardé"
     )]
     Sensitive,
+    #[error("une sauvegarde de ce jeu est en cours : réessayez dans un instant")]
+    Busy,
     #[error("ce dossier contient trop de fichiers : choisissez, à l'intérieur, celui où le jeu range ses sauvegardes")]
     TooManyFiles,
 }
@@ -82,10 +86,12 @@ pub fn check(
     // Trop de fichiers : rien n'est sauvegardé, même ce qui est déjà trouvé peut être choisi.
     if !game.truncated {
         let mut own = game.shared.chosen.iter().filter_map(|text| Pattern::parse(text));
-        let withdrawn = state.shared_of(&game.key)?.withdrawn;
-        let mut withdrawn = withdrawn.iter().filter_map(|text| Pattern::parse(text));
-        let again =
-            withdrawn.any(|p| parsed.covers(&p) || p.folder(false).is_some_and(|folder| folder.covers(&parsed)));
+        let shared = state.shared_of(&game.key)?;
+        let mut withdrawn = shared.withdrawn.iter().filter_map(|text| Pattern::parse(text));
+        let mut declined = shared.declined.iter().filter_map(|text| Pattern::parse(text));
+        let again = withdrawn
+            .any(|p| parsed.covers(&p) || p.folder(false).is_some_and(|folder| folder.covers(&parsed)))
+            || declined.any(|p| parsed.covers(&p));
         let ruled = game.classes.save_rules().iter().any(|rule| rule.covers(&parsed));
         if own.any(|p| p.covers(&parsed)) || (ruled || !again) && follows(game, host, &folder) {
             return Err(ChosenError::AlreadyFollowed);
@@ -142,12 +148,14 @@ pub(super) fn ensure_unowned(games: &[DetectedGame], owns: impl Fn(&DetectedGame
     }
 }
 
+/// `replacing` : la déduction que ce dossier remplace, refusée à son motif exact sauf s'il la contient.
 pub fn choose(
     state: &LocalState,
     host: &Host,
     games: &[DetectedGame],
     game: &DetectedGame,
     folder: &Path,
+    replacing: Option<&str>,
 ) -> Result<ChosenFolder, ChosenError> {
     let chosen = check(state, host, games, game, folder)?;
     let parsed = Pattern::parse(&chosen.pattern);
@@ -156,10 +164,18 @@ pub fn choose(
         narrow(state, &game.key, parsed.as_ref())?;
     }
     remember_choice(state, &game.key, &chosen.pattern)?;
+    let covered =
+        |text: &str| Pattern::parse(text).is_some_and(|old| parsed.as_ref().is_some_and(|new| new.covers(&old)));
+    let replaced = replacing
+        .filter(|text| !covered(text) && game.shared.to_confirm.iter().any(|p| p.pattern == *text))
+        .map(str::to_owned);
     state.update_shared(&game.key, |shared| {
-        shared.withdrawn.retain(|text| {
-            !Pattern::parse(text).is_some_and(|old| parsed.as_ref().is_some_and(|new| new.covers(&old)))
-        });
+        shared.withdrawn.retain(|text| !covered(text));
+        shared.declined.retain(|text| !covered(text));
+        if let Some(pattern) = replaced {
+            shared.followed.remove(&pattern);
+            shared.declined.insert(pattern);
+        }
     })?;
     Ok(chosen)
 }
@@ -198,6 +214,33 @@ pub fn withdraw(state: &LocalState, game: &GameKey, pattern: &str) -> Result<boo
         shared.only_chosen &= known.iter().any(|k| k.source == KnownSource::User);
     })?;
     state.set_known_locations(game, &known)?;
+    Ok(true)
+}
+
+/// Refuser un emplacement déduit sur cet appareil, à son motif exact : plus suivi, plus envoyé, plus proposé. Les
+/// fichiers restent sur le disque, dans les versions déjà faites et dans la file ; leur absence ne passe pas pour une
+/// suppression. Faux s'il n'est plus à confirmer. Le choisir plus tard à la main lève le refus.
+pub async fn refuse(state: &LocalState, game: &DetectedGame, pattern: &str) -> Result<bool, ChosenError> {
+    refuse_within(state, game, pattern, REFUSE_WAIT).await
+}
+
+async fn refuse_within(
+    state: &LocalState,
+    game: &DetectedGame,
+    pattern: &str,
+    wait: Duration,
+) -> Result<bool, ChosenError> {
+    if !game.shared.to_confirm.iter().any(|p| p.pattern == pattern) {
+        return Ok(false);
+    }
+    // Une sauvegarde en cours part de la liste d'avant : le refus attend qu'elle finisse.
+    let Some(_lock) = state.lock_game_within(&game.key, wait).await? else {
+        return Err(ChosenError::Busy);
+    };
+    state.update_shared(&game.key, |shared| {
+        shared.followed.remove(pattern);
+        shared.declined.insert(pattern.to_owned());
+    })?;
     Ok(true)
 }
 

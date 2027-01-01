@@ -70,7 +70,19 @@ impl Device {
     }
 
     fn choose(&self, folder: &Path) -> Result<ChosenFolder, ChosenError> {
-        choose(&self.state, &self.host, &self.scan(), &self.game(), folder)
+        self.replace(folder, None)
+    }
+
+    fn replace(&self, folder: &Path, replacing: Option<&str>) -> Result<ChosenFolder, ChosenError> {
+        choose(&self.state, &self.host, &self.scan(), &self.game(), folder, replacing)
+    }
+
+    fn refuse(&self, game: &DetectedGame, pattern: &str) -> bool {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(refuse(&self.state, game, pattern)).unwrap()
     }
 }
 
@@ -296,4 +308,191 @@ fn a_place_is_refused_only_where_it_meets_another_game() {
     custom::remove(&d.state, &custom::list(&d.state).unwrap()[0].key).unwrap();
     custom::add(&d.state, &d.host, "Tout", &studio, &[], &[]).unwrap();
     assert_eq!(used(answer(&[])), "Tout");
+}
+
+const UNITY: &[u8] = b"Studio\nPetit Jeu";
+
+/// Déduction Unity non confirmée : `LocalLow/Studio/Petit Jeu`.
+fn unity_guess(d: &Device) -> std::path::PathBuf {
+    write_files(&d.tmp.path().join("jeux/Petit Jeu"), &[("jeu_Data/app.info", UNITY)]);
+    let folder = d.tree.windows_dirs().local_app_data_low.join("Studio/Petit Jeu");
+    write_files(&folder, &[("slot1.sav", b"partie")]);
+    folder
+}
+
+fn queue_with(d: &Device, game: &DetectedGame, path: &str) {
+    use crate::state::PreparedVersion;
+    use savesync_core::{Entry, Sha256, SnapshotReason, UnixMillis};
+    d.state
+        .enqueue(&PreparedVersion {
+            game: game.key.clone(),
+            game_name: game.name.clone(),
+            reason: SnapshotReason::Auto,
+            captured_at_ms: UnixMillis(1),
+            staging: d.state.staging_root().join("en-attente"),
+            entries: vec![Entry {
+                path: path.parse().unwrap(),
+                sha256: Sha256::digest(b"partie"),
+                size: 6,
+                mtime_ms: UnixMillis(1),
+            }],
+            sources: Vec::new(),
+        })
+        .unwrap();
+}
+
+fn seen(game: &DetectedGame) -> Vec<String> {
+    game.files.iter().map(|f| f.logical.to_string()).collect()
+}
+
+#[test]
+fn a_guessed_location_can_be_refused_and_chosen_again() {
+    let d = Device::windows();
+    let folder = unity_guess(&d);
+    let game = d.game();
+    assert_eq!(game.files.len(), 1);
+    assert_eq!(game.confidence, Confidence::Heuristic);
+    let pattern = game.shared.to_confirm[0].pattern.clone();
+    queue_with(&d, &game, "<winLocalAppDataLow>/Studio/Petit Jeu/slot1.sav");
+    queue_with(&d, &game, "<winAppData>/Autre/a.sav");
+
+    assert!(d.refuse(&game, &pattern));
+    assert_eq!(d.state.queued_for(&game.key).unwrap().len(), 2, "la file ne bouge pas");
+    let game = d.game();
+    assert!(game.files.is_empty(), "plus suivi, plus envoyé");
+    assert!(game.shared.to_confirm.is_empty(), "plus proposé");
+    assert!(game.shared.released, "son absence n'est pas une suppression");
+    assert!(folder.join("slot1.sav").is_file(), "le disque ne bouge pas");
+    assert!(!d.refuse(&game, &pattern), "plus à confirmer");
+    assert!(d.game().files.is_empty(), "ni au scan suivant");
+
+    d.choose(&folder).unwrap();
+    let game = d.game();
+    assert_eq!(game.files.len(), 1, "choisi à la main : le refus est levé");
+    assert_eq!(game.confidence, Confidence::Confirmed);
+}
+
+#[test]
+fn a_refusal_keeps_the_neighbours_of_its_pattern() {
+    let d = Device::windows();
+    let folder = unity_guess(&d);
+    write_files(
+        &folder,
+        &[("journal.dat", b"journal"), ("Saves/slot2.sav", b"partie 2")],
+    );
+    let game = d.game();
+    let mut cards: Vec<String> = game.shared.to_confirm.iter().map(|p| p.pattern.clone()).collect();
+    cards.sort();
+    let dat = cards.iter().find(|p| p.ends_with("*.dat")).unwrap().clone();
+    assert!(d.refuse(&game, &dat));
+    let game = d.game();
+    assert_eq!(
+        seen(&game),
+        [
+            "<winLocalAppDataLow>/Studio/Petit Jeu/Saves/slot2.sav",
+            "<winLocalAppDataLow>/Studio/Petit Jeu/slot1.sav"
+        ]
+    );
+    let left: Vec<&str> = game.shared.to_confirm.iter().map(|p| p.pattern.as_str()).collect();
+    assert!(!left.contains(&dat.as_str()) && !left.is_empty(), "{left:?}");
+    assert!(game.shared.kept.is_empty(), "{:?}", game.shared.kept);
+}
+
+#[test]
+fn the_manifest_overrules_a_refusal_of_the_same_location() {
+    let mut d = Device::windows();
+    unity_guess(&d);
+    let game = d.game();
+    let pattern = game.shared.to_confirm[0].pattern.clone();
+    assert!(d.refuse(&game, &pattern));
+    d.manifest = Manifest::from_yaml(
+        b"Petit Jeu:\n  files:\n    \"<winLocalAppDataLow>/Studio/Petit Jeu\":\n      tags:\n        - save\n",
+    )
+    .unwrap()
+    .manifest;
+    let game = d.game();
+    assert_eq!(game.files.len(), 1, "{:?}", game.files);
+    assert!(game.files.iter().all(|f| f.origin == Confidence::Manifest));
+    assert!(
+        game.shared.kept.contains(&pattern),
+        "l'écran le dit : {:?}",
+        game.shared.kept
+    );
+}
+
+#[test]
+fn another_folder_replaces_only_the_card_it_was_chosen_for() {
+    let d = Device::windows();
+    unity_guess(&d);
+    let game = d.game();
+    let card = game.shared.to_confirm[0].pattern.clone();
+    queue_with(&d, &game, "<winLocalAppDataLow>/Studio/Petit Jeu/slot1.sav");
+    write_files(&other_of(&d), &[("a.sav", b"vraie partie")]);
+    d.choose(&other_of(&d)).unwrap();
+    let game = d.game();
+    assert_eq!(
+        seen(&game),
+        [
+            "<winLocalAppData>/Ailleurs/a.sav",
+            "<winLocalAppDataLow>/Studio/Petit Jeu/slot1.sav"
+        ],
+        "sans carte remplacée, rien n'est retiré"
+    );
+    assert_eq!(game.shared.to_confirm.len(), 1);
+
+    let d = Device::windows();
+    unity_guess(&d);
+    queue_with(&d, &d.game(), "<winLocalAppDataLow>/Studio/Petit Jeu/slot1.sav");
+    write_files(&other_of(&d), &[("a.sav", b"vraie partie")]);
+    d.replace(&other_of(&d), Some(&card)).unwrap();
+    let game = d.game();
+    assert_eq!(seen(&game), ["<winLocalAppData>/Ailleurs/a.sav"]);
+    assert!(game.shared.to_confirm.is_empty());
+    assert_eq!(d.state.queued_for(&game.key).unwrap().len(), 1, "la file ne bouge pas");
+
+    let d = Device::windows();
+    let folder = unity_guess(&d);
+    d.replace(folder.parent().unwrap(), Some(&card)).unwrap();
+    assert_eq!(
+        seen(&d.game()),
+        ["<winLocalAppDataLow>/Studio/Petit Jeu/slot1.sav"],
+        "il fait partie du dossier choisi"
+    );
+}
+
+fn other_of(d: &Device) -> std::path::PathBuf {
+    d.tree.windows_dirs().local_app_data.join("Ailleurs")
+}
+
+#[test]
+fn a_refusal_waits_for_the_backup_under_way() {
+    let d = Device::windows();
+    unity_guess(&d);
+    let game = d.game();
+    let pattern = game.shared.to_confirm[0].pattern.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let lock = d.state.try_lock_game(&game.key).unwrap().unwrap();
+    let waited = runtime.block_on(refuse_within(&d.state, &game, &pattern, Duration::from_millis(200)));
+    assert!(matches!(waited, Err(ChosenError::Busy)), "{waited:?}");
+    assert_eq!(d.game().files.len(), 1, "rien n'a changé");
+
+    let released = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+    });
+    let started = std::time::Instant::now();
+    assert!(
+        runtime
+            .block_on(refuse_within(&d.state, &game, &pattern, Duration::from_secs(5)))
+            .unwrap()
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "pris avant la fin de la sauvegarde"
+    );
+    released.join().unwrap();
+    assert!(d.game().files.is_empty());
 }

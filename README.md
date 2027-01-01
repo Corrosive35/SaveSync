@@ -42,6 +42,8 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   le jeu comme les autres. Vos autres appareils proposent le même emplacement : il doit donc être dans vos dossiers
   personnels ou dans celui du jeu, pas ailleurs sur un disque. Pour un jeu marqué « Trop de fichiers », seul le dossier
   choisi est sauvegardé.
+  Vous ne savez pas quel dossier choisir ? Lancez le jeu, sauvegardez, puis fermez-le : quelques minutes après, SaveSync
+  peut vous proposer les dossiers modifiés pendant la partie. Aucun n'est sauvegardé avant que vous le choisissiez.
   **Ajouter un jeu** sert pour un jeu que SaveSync ne trouve pas du tout : choisissez le dossier où il range ses
   sauvegardes et donnez-lui un nom ; tout ce que contient ce dossier est sauvegardé. Sur vos autres appareils, ce jeu
   apparaît avec **Choisir le dossier** : une fois son dossier choisi, sa dernière version y est restaurée (vos fichiers
@@ -53,7 +55,10 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
   épinglée n'est jamais supprimée automatiquement. La section « Avancé » ouvre le dossier des sauvegardes, liste
   les emplacements des fichiers, indique le lanceur qui a trouvé le jeu et permet d'ajouter un dossier de
   sauvegarde ou d'en retirer un (ses fichiers et ses versions restent). Un jeu ajouté à la main peut y être retiré
-  de l'appareil : ni ses fichiers ni ses versions sur le serveur ne sont supprimés.
+  de l'appareil : ni ses fichiers ni ses versions sur le serveur ne sont supprimés. Quand SaveSync a deviné
+  l'emplacement des sauvegardes, la fiche vous demande de le confirmer ou de le refuser. Refusé, il n'est plus
+  sauvegardé depuis cet appareil ; ses fichiers restent ici, et ceux déjà envoyés restent dans les versions de votre
+  serveur, existantes et suivantes.
 - **Récupération automatique** : quand un autre appareil a sauvegardé une partie plus récente, SaveSync la met en
   place sur celui-ci, jeu fermé, si vous n'y avez pas joué entre-temps (« Récupéré depuis Steam Deck · il y a
   2 min »). Le serveur prévient l'app dès qu'une autre version arrive (serveur récent) : la récupération a lieu tout
@@ -365,10 +370,10 @@ cargo run -p savesync-cli -- find
 | `savesync undo <jeu>` | Annule la dernière restauration du jeu : ses fichiers d'avant sont remis en place. L'annulation peut elle-même être annulée |
 | `savesync add <dossier> [--name nom]` | Ajoute un jeu à la main : tout ce que contient le dossier est sauvegardé. Sans nom donné, celui du dossier du jeu est proposé (« Petit Jeu » pour `…/Petit Jeu/Saves`). Si un jeu du même nom a été ajouté à la main sur un autre appareil, ce dossier lui est associé et sa dernière version y est restaurée ; `savesync status` liste ces jeux |
 | `savesync folder <jeu> <dossier> [--yes]` | Indique le dossier de sauvegarde d'un jeu trouvé par SaveSync : son contenu est affiché, puis une confirmation est demandée. Si le serveur a déjà une autre partie, les deux sont gardées |
-| `savesync folder <jeu> [--remove <dossier>]` | Liste les dossiers indiqués ainsi pour ce jeu, ou en retire un : ni ses fichiers ni ses versions sur le serveur ne sont supprimés |
+| `savesync folder <jeu> [--remove <dossier>]` | Liste les dossiers indiqués ainsi pour ce jeu et ceux que SaveSync devine ou propose après une partie. Avec `--remove`, retire un dossier indiqué ou refuse un dossier deviné : il n'est plus sauvegardé, mais ni ses fichiers ni ses versions sur le serveur ne sont supprimés |
 | `savesync remove <jeu>` | Retire un jeu ajouté à la main de cet appareil : ni ses fichiers ni ses versions sur le serveur ne sont supprimés |
 | `savesync unlink` | Délie cet appareil du serveur : il oublie l'adresse du serveur et son accès. Rien n'est supprimé sur le serveur |
-| `savesync diagnose [--game <jeu>]` | Affiche un diagnostic à joindre à une demande d'aide : noms des jeux, de leurs dossiers et des fichiers trouvés, fin des journaux. Jamais le contenu de vos fichiers ni l'accès au serveur |
+| `savesync diagnose [--game <jeu>]` | Affiche un diagnostic à joindre à une demande d'aide : noms des jeux, de leurs dossiers, des fichiers trouvés et des dossiers modifiés pendant une partie, fin des journaux. Jamais le contenu de vos fichiers ni l'accès au serveur |
 
 `restore` accepte `--dry-run` (aperçu seul, rien n'est écrit), `--yes` (sans question) et `--steam-cloud` : un jeu
 suivi par Steam Cloud n'est restauré que sur cette demande explicite, puisque Steam remet lui-même ses sauvegardes en
