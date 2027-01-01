@@ -6,17 +6,13 @@ Desktop app that **automatically backs up the saves of your PC games**, Steam an
 [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). It keeps their versions and puts everything back
 in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 
-> **Status: version 0.1.0 released; 0.3.0-beta.2 test pre-release** (automatic retrieval between your devices and, as a
-> trial, right before you play, your game picked up on a fresh installation, shared save locations, other launchers,
-> Windows registry, invitations, Steam Deck plugin, automatic updates), to use with SaveSync-Server 0.3.0-beta.2. The
-> app and its graphical interface work end to end: finding and linking your server, backing up each game when it closes,
-> browsing its versions, restoring and undoing, and restoring everything on a new device. It has not been tried on a
-> real Windows PC or a real Steam Deck yet. The `savesync` command (see [The savesync command](#the-savesync-command))
-> does the same from a terminal.
+> **Status: version 0.3.0, stable**, to use with SaveSync-Server 0.3.0. The app and its graphical interface work end to
+> end: finding and linking your server, backing up each game when it closes, browsing its versions, restoring and
+> undoing, and restoring everything on a new device. The `savesync` command (see
+> [The savesync command](#the-savesync-command)) does the same from a terminal.
 >
-> The main branch prepares V1: **automatic retrieval between devices** (PC ↔ Steam Deck), **other launchers**
-> (Heroic, Lutris, Epic Games Launcher, GOG Galaxy) and **adding a game by hand**, described below. They are not in
-> v0.1.0 and have not been tried on a real Windows PC or a real Deck yet, nor has the Game Mode plugin (Decky).
+> **SaveSync has not been tried on a real Windows PC or a real Steam Deck yet**, nor has its Game Mode plugin (Decky).
+> Retrieval right before you play is a trial feature, off by default.
 
 ## The app
 
