@@ -6,7 +6,7 @@ Application de bureau qui **sauvegarde automatiquement les saves de vos jeux PC*
 propre serveur [SaveSync-Server](https://github.com/Corrosive35/SaveSync-Server). Elle garde leurs versions et remet
 tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamOS compris.
 
-> **État : version 0.3.0, stable**, à utiliser avec SaveSync-Server 0.3.0. L'application avec son interface graphique
+> **État : version 0.3.1, stable**, à utiliser avec SaveSync-Server 0.3.1. L'application avec son interface graphique
 > fonctionne de bout en bout : trouver et relier votre serveur, sauvegarder chaque jeu à sa fermeture, consulter ses
 > versions, restaurer et annuler, et tout restaurer sur un nouvel appareil. La commande `savesync` (voir
 > [La commande savesync](#la-commande-savesync)) fait la même chose depuis un terminal.
