@@ -467,7 +467,14 @@ fn saved_games_of_a_proton_prefix_is_a_root_of_its_own() {
     let saved = prefix.join("pfx/drive_c/users/steamuser/Saved Games");
     fs::create_dir_all(&saved).unwrap();
     let (roots, _) = roots(&d.host, &d.game(GAME));
-    assert!(roots.iter().any(|r| r.dir == saved && r.depth == usize::MAX));
+    let found: Vec<(&Path, usize)> = roots.iter().map(|r| (r.dir.as_path(), r.depth)).collect();
+    assert!(
+        roots
+            .iter()
+            .any(|r| real(&r.dir) == real(&saved) && r.depth == usize::MAX),
+        "{} introuvable parmi {found:?}",
+        saved.display()
+    );
 }
 
 #[test]
