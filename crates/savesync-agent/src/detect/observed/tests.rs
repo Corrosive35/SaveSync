@@ -971,3 +971,31 @@ fn cost_on_a_large_profile() {
     );
     eprintln!("COUT {:?} dossiers {:?}", walked.stats, walked.folders());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_game_folder_reached_under_two_names_is_proposed_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = tmp.path().join("disque");
+    fs::create_dir_all(&disk).unwrap();
+    let link = tmp.path().join("lien");
+    std::os::unix::fs::symlink(&disk, &link).unwrap();
+    let tree = SteamTree::windows(&link);
+    let host = Host::Windows(tree.windows_dirs());
+    let state = LocalState::open(&tree.windows_dirs().roaming_app_data.join("SaveSync")).unwrap();
+    let d = Device::with(tmp, tree, host, state);
+    let install = disk.join("C/Users/Ana/AppData/Local/Programs/Hollow");
+    write_files(&install, &[("Hollow.exe", b"MZ")]);
+    let exe = install.join("Hollow.exe");
+    d.tree
+        .shortcut(12_345, 3_000_000_021, "Hollow", &exe.display().to_string());
+    let part = Part::hour_ago();
+    touch(&install.join("Saves/a.sav"), part.during());
+    d.play("nonsteam:hollow", &part);
+    d.look(&part);
+    let found = d.suggested("nonsteam:hollow");
+    let shown: Vec<(&Path, &str)> = found.iter().map(|s| (s.folder.as_path(), s.pattern.as_str())).collect();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(found[0].pattern, "<base>/Saves");
+    assert!(has_suggestions(&d.state, &d.game("nonsteam:hollow")));
+}

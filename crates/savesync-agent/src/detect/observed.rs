@@ -1032,6 +1032,10 @@ pub fn suggestions(
             continue;
         }
         c.reason = None;
+        // Le même dossier relevé sous deux écritures : la première ligne, la mieux classée, suffit.
+        if found.iter().any(|s: &Suggestion| s.folder == checked.folder) {
+            continue;
+        }
         found.push(Suggestion {
             folder: checked.folder,
             pattern: checked.pattern,
