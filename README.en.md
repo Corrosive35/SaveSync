@@ -11,8 +11,8 @@ in place on a fresh install. For Windows 10/11 and Linux, SteamOS included.
 > undoing, and restoring everything on a new device. The `savesync` command (see
 > [The savesync command](#the-savesync-command)) does the same from a terminal.
 >
-> **SaveSync has not been tried on a real Windows PC or a real Steam Deck yet**, nor has its Game Mode plugin (Decky).
-> Retrieval right before you play is a trial feature, off by default.
+> The app is tried on PCs running Windows and Bazzite, and its Game Mode plugin (Decky) on a PC running Bazzite. **It has
+> not been tried on a real Steam Deck yet.** Retrieval right before you play is a trial feature, off by default.
 
 ## The app
 

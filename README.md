@@ -11,8 +11,9 @@ tout en place sur une nouvelle installation. Pour Windows 10/11 et Linux, SteamO
 > versions, restaurer et annuler, et tout restaurer sur un nouvel appareil. La commande `savesync` (voir
 > [La commande savesync](#la-commande-savesync)) fait la même chose depuis un terminal.
 >
-> **SaveSync n'a pas encore été essayé sur un vrai PC Windows ni sur un vrai Steam Deck**, pas plus que son plugin du
-> mode Jeu (Decky). La récupération juste avant de jouer est une fonction en essai, désactivée par défaut.
+> L'application est essayée sur des PC sous Windows et sous Bazzite, et son plugin du mode Jeu (Decky) sur un PC sous
+> Bazzite. **Elle n'a pas encore été essayée sur un vrai Steam Deck.** La récupération juste avant de jouer est une
+> fonction en essai, désactivée par défaut.
 
 ## L'application
 
